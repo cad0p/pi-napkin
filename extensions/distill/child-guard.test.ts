@@ -216,6 +216,21 @@ describe("bash fence — git mutations stay inside the owned trees", () => {
     expect(blockReason(`git -C ${WORKTREE}/sub push`)).toBeUndefined();
   });
 
+  test("cd is tracked across segments, so a bare git is judged at the new cwd", () => {
+    expect(blockReason(`cd ${WORKTREE} && git commit -m x`)).toBeUndefined();
+    expect(blockReason(`cd ${WORKTREE} && git -C . push`)).toBeUndefined();
+    expect(
+      blockReason(`cd ${WORKTREE}/notes && git merge --no-edit origin/main`),
+    ).toBeUndefined();
+    expect(blockReason(`cd ${ELSEWHERE} && git push`)).toBeDefined();
+    expect(
+      blockReason(`cd ${VAULT} && cd ${ELSEWHERE} && git commit -m x`),
+    ).toBeDefined();
+    // A `cd` with no usable target leaves the directory unknown: fail closed.
+    expect(blockReason("cd && git push")).toBeDefined();
+    expect(blockReason("cd - && git push")).toBeDefined();
+  });
+
   test("relative -C values resolve against the previous -C (git semantics)", () => {
     expect(blockReason(`git -C ${WORKTREE} -C . push`)).toBeUndefined();
     expect(blockReason(`git -C ${ELSEWHERE} -C ../../etc push`)).toBeDefined();
@@ -263,6 +278,27 @@ describe("bash fence — binaries that act on the world", () => {
     expect(blockReason(`sh -lc 'gh pr view 1'`)).toBeDefined();
     expect(blockReason("eval gh pr view 1")).toBeDefined();
     expect(blockReason(`bash -c "napkin overview"`)).toBeUndefined();
+  });
+
+  test("the command word survives redirections, assignments and launchers", () => {
+    // Each of these used to hide `gh` behind a token the scanner read as
+    // the command word (an operator, an env assignment, a wrapper operand).
+    for (const command of [
+      ">/dev/null gh pr comment 1 --body hi",
+      "2>/dev/null gh pr view 1",
+      "env PATH=/usr/bin gh pr comment 1",
+      "env -i A=b gh pr view 1",
+      "xargs gh pr view",
+      "nice gh pr comment 1",
+      "timeout 30 gh run list",
+      "sudo -u root -E gh pr merge 1",
+      "LC_ALL=C GH_HOST=x gh api graphql",
+    ]) {
+      expect(blockReason(command)).toBeDefined();
+    }
+    // The same shapes with a harmless command stay open.
+    expect(blockReason(">/dev/null napkin overview")).toBeUndefined();
+    expect(blockReason("env A=b napkin search x")).toBeUndefined();
   });
 
   test("does not refuse a forbidden binary that is merely an argument", () => {

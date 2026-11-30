@@ -130,12 +130,22 @@ const WRAPPER_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
   "--chdir",
 ]);
 
-/** Wrappers whose first non-option operand is a value, not the command. */
-const WRAPPERS_WITH_OPERAND: ReadonlySet<string> = new Set([
-  "timeout",
-  "nice",
-  "xargs",
-]);
+/**
+ * Wrappers whose first non-option operand is a VALUE, not the command.
+ * `timeout 30 gh ...` needs the duration skipped; `nice gh ...` and
+ * `xargs gh ...` do NOT — for those the next word IS the command, and
+ * skipping it would fail open.
+ */
+const WRAPPERS_WITH_OPERAND: ReadonlySet<string> = new Set(["timeout"]);
+
+/** A leading `NAME=value` shell assignment. */
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** A redirection operator on its own (`>`, `2>>`, `<`, `&>`, `<<<` ...). */
+const REDIRECT_OPERATOR = /^[0-9]*(?:>>|>|<|&>|>\||<<<|<<)$/;
+
+/** A redirection operator fused with its target (`>/dev/null`, `2>log`). */
+const REDIRECT_FUSED = /^[0-9]*(?:>>|>|<|&>|>\|)\S+$/;
 
 /** Shells that can re-enter the fence through `-c`. */
 const NESTED_SHELLS: ReadonlySet<string> = new Set([
@@ -299,9 +309,33 @@ export function splitShellSegments(command: string): string[][] {
 
 interface SegmentScanContext {
   roots: readonly string[];
-  /** Working directory the bash tool runs in (`ctx.cwd`). */
+  /**
+   * Working directory the next segment runs in: `ctx.cwd` to start, then
+   * whatever a `cd`/`pushd` segment in the same command line established.
+   * An empty string means "unknown" and makes a bare `git` mutation fail
+   * closed.
+   */
   cwd: string;
   depth: number;
+}
+
+/**
+ * Drop redirections and their targets so `>/dev/null gh pr comment` reads
+ * as `gh pr comment`. Without this the operator became the "command word"
+ * and a forbidden binary one token later was never inspected.
+ */
+function stripRedirections(tokens: readonly string[]): string[] {
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (REDIRECT_OPERATOR.test(token)) {
+      i += 1;
+      continue;
+    }
+    if (REDIRECT_FUSED.test(token)) continue;
+    kept.push(token);
+  }
+  return kept;
 }
 
 /** Refusal reason for one shell segment, or undefined when it may run. */
@@ -309,38 +343,51 @@ function scanSegment(
   tokens: readonly string[],
   context: SegmentScanContext,
 ): string | undefined {
+  const words = stripRedirections(tokens);
   let idx = 0;
-  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
-    idx += 1;
-  }
-  while (idx < tokens.length) {
-    const wrapper = basename(tokens[idx]);
+  // Loop (not a single pass) so assignments AFTER a wrapper are skipped
+  // too: `env PATH=/x gh ...` and `env -i A=b gh ...` must still read as
+  // `gh`, not as the assignment.
+  for (;;) {
+    while (idx < words.length && ASSIGNMENT.test(words[idx])) idx += 1;
+    if (idx >= words.length) return undefined;
+    const wrapper = basename(words[idx]);
     if (!WRAPPERS.has(wrapper)) break;
     idx += 1;
-    while (idx < tokens.length && tokens[idx].startsWith("-")) {
-      const option = tokens[idx];
+    while (idx < words.length && words[idx].startsWith("-")) {
+      const option = words[idx];
       idx += 1;
       if (
         WRAPPER_OPTIONS_WITH_VALUE.has(option) &&
-        idx < tokens.length &&
-        !tokens[idx].startsWith("-")
+        idx < words.length &&
+        !words[idx].startsWith("-")
       ) {
         idx += 1;
       }
     }
     if (
       WRAPPERS_WITH_OPERAND.has(wrapper) &&
-      idx < tokens.length &&
-      !tokens[idx].startsWith("-")
+      idx < words.length &&
+      !words[idx].startsWith("-")
     ) {
       idx += 1;
     }
   }
-  if (idx >= tokens.length) return undefined;
+  if (idx >= words.length) return undefined;
 
-  const word = tokens[idx];
+  const word = words[idx];
   const command = basename(word);
-  const args = tokens.slice(idx + 1);
+  const args = words.slice(idx + 1);
+
+  // Track `cd`/`pushd` so a later segment's bare `git` is judged against the
+  // directory the agent actually moved to. `cd` with no (or an option-ish)
+  // target leaves the cwd unknown, which fails closed for gated git.
+  if (command === "cd" || command === "pushd") {
+    const target = args.find((arg) => !arg.startsWith("-"));
+    context.cwd =
+      target === undefined ? "" : path.resolve(context.cwd || ".", target);
+    return undefined;
+  }
 
   if (command === "eval") {
     return scanCommand(args.join(" "), {
@@ -393,9 +440,12 @@ function scanCommand(
   if (context.depth > MAX_NESTING_DEPTH) {
     return "nested shell deeper than the fence allows";
   }
+  let cwd = context.cwd;
   for (const tokens of splitShellSegments(command)) {
-    const reason = scanSegment(tokens, context);
+    const segmentContext: SegmentScanContext = { ...context, cwd };
+    const reason = scanSegment(tokens, segmentContext);
     if (reason) return reason;
+    cwd = segmentContext.cwd;
   }
   return undefined;
 }
