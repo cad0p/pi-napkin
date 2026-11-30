@@ -17,6 +17,7 @@
  * origin/main, where this module does not exist.
  */
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, test } from "vitest";
 import {
@@ -94,6 +95,7 @@ describe("tool allow-list — vault work only", () => {
     "write",
     "edit",
     "bash",
+    "codemode",
     "kb_search",
     "kb_read",
     "kb_outline",
@@ -111,7 +113,6 @@ describe("tool allow-list — vault work only", () => {
     "timer",
     "heartbeat",
     "navigate_tree",
-    "codemode",
     "tool_search",
     "mcp__dev-radius__search",
     "grep",
@@ -130,20 +131,20 @@ describe("tool allow-list — vault work only", () => {
     });
   }
 
-  test("refuses a subagent/timer call a codemode script issued", () => {
-    // pi marks calls another tool made with `parentToolCallId`; the fence
-    // does not care who issued the call, only which tool it is.
-    const nested = {
-      toolName: "Agent",
-      input: { prompt: "you are the parent session, continue the board" },
-      parentToolCallId: "call_1/1",
-    };
+  test("allows the outer codemode call (the harness's only top-level tool)", () => {
+    // In a codemode harness the child has no other top-level tool. A
+    // script's own calls are judged as they arrive, so the outer call
+    // must pass or every distill in that harness would do nothing.
     expect(
-      evaluateDistillChildToolCall(nested, { cwd: PARENT_CWD }, ROOTS),
-    ).toEqual({
-      block: true,
-      reason: DISTILL_CHILD_BLOCK_REASON,
-    });
+      evaluateDistillChildToolCall(
+        {
+          toolName: "codemode",
+          input: { code: "return tools.bash({ command: 'napkin overview' })" },
+        },
+        { cwd: PARENT_CWD },
+        ROOTS,
+      ),
+    ).toBeUndefined();
   });
 
   test("blocks bash with a missing command instead of letting it through", () => {
@@ -178,6 +179,152 @@ describe("tool allow-list — vault work only", () => {
       ).toBeUndefined();
     }
   });
+});
+
+describe("nested calls a codemode script makes", () => {
+  /**
+   * pi's real event shape for a call another tool made
+   * (`AgentSession._executeNestedToolCall` -> `NestedToolCallRunner`):
+   * the id is `<callerId>/<n>` and `parentToolCallId` is the outer call's
+   * id. The fence judges these by the nested tool's own name.
+   */
+  function nested(toolName: string, input: unknown, n = 1) {
+    return {
+      type: "tool_call" as const,
+      toolCallId: `call_codemode/${n}`,
+      toolName,
+      input,
+      parentToolCallId: "call_codemode",
+    };
+  }
+
+  for (const toolName of [
+    "Agent",
+    "SendMessage",
+    "get_subagent_result",
+    "timer",
+    "heartbeat",
+    "navigate_tree",
+    "tool_search",
+    "mcp__dev-radius__search",
+  ]) {
+    test(`refuses a nested ${toolName}`, () => {
+      expect(
+        evaluateDistillChildToolCall(
+          nested(toolName, { prompt: "continue the board", id: "lane-1" }),
+          { cwd: PARENT_CWD },
+          ROOTS,
+        ),
+      ).toEqual({ block: true, reason: DISTILL_CHILD_BLOCK_REASON });
+    });
+  }
+
+  test("allows nested vault work through bash, read, write and kb tools", () => {
+    for (const [toolName, input] of [
+      ["bash", { command: "napkin search distill" }],
+      ["bash", { command: `git -C ${WORKTREE} commit -m "distill: capture"` }],
+      ["bash", { command: `git -C ${WORKTREE} push origin HEAD:main` }],
+      ["read", { path: `${WORKTREE}/note.md` }],
+      ["write", { path: `${WORKTREE}/note.md`, content: "x" }],
+      ["kb_search", { query: "distill" }],
+    ] as const) {
+      expect(
+        evaluateDistillChildToolCall(
+          nested(toolName, input),
+          { cwd: PARENT_CWD },
+          ROOTS,
+        ),
+      ).toBeUndefined();
+    }
+  });
+
+  test("refuses a nested bash that leaves the vault", () => {
+    for (const command of [
+      "gh pr comment 14273 --body hi",
+      `git -C ${ELSEWHERE} push origin HEAD:main`,
+      "systemd-run --unit=probe /bin/true",
+    ]) {
+      const result = evaluateDistillChildToolCall(
+        nested("bash", { command }),
+        { cwd: PARENT_CWD },
+        ROOTS,
+      );
+      expect(result?.block).toBe(true);
+      expect(result?.reason).toContain(DISTILL_CHILD_BLOCK_REASON);
+    }
+  });
+});
+
+describe("pi nested-call plumbing (version pin)", () => {
+  // "Allow codemode, judge what it calls" only holds on a pi that runs a
+  // script's calls through the same tool pipeline, emitting `tool_call`
+  // with `parentToolCallId`. Two versions bracket the repo's range:
+  //   - 0.80.10 (the installed dep) has NO codemode and NO nested-call
+  //     plumbing (`dist/core/nested-tool-calls.js` absent), so the
+  //     allowance is inert there;
+  //   - 1.6.1 (the owner's runtime) has both: `_executeNestedToolCall`
+  //     calls `runToolCall` with `beforeToolCall: (context) =>
+  //     this._beforeToolCall(context, parentId)`, which emits `tool_call`
+  //     with `parentToolCallId`, and a `block` returns an immediate error
+  //     result inside pi-agent-core's `prepareToolCall` instead of
+  //     executing.
+  // The invariant pinned here is the coupling: a pi cannot ship codemode
+  // without the plumbing that lets a hook judge what the script calls.
+  const PI_PKG = path.join(
+    __dirname,
+    "..",
+    "..",
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+  );
+  const piFile = (...segments: string[]): string =>
+    fs.readFileSync(path.join(PI_PKG, ...segments), "utf-8");
+  const hasFile = (...segments: string[]): boolean =>
+    fs.existsSync(path.join(PI_PKG, ...segments));
+
+  const hasCodemode = hasFile("dist", "extensions", "codemode", "tool.js");
+  const hasNestedCalls = hasFile("dist", "core", "nested-tool-calls.js");
+
+  test("codemode and nested tool_call plumbing ship together", () => {
+    expect(hasCodemode).toBe(hasNestedCalls);
+  });
+
+  test.runIf(hasNestedCalls)(
+    "agent-session routes a script's calls through beforeToolCall with a parent id",
+    () => {
+      const source = piFile("dist", "core", "agent-session.js");
+      expect(source).toContain(
+        "_executeNestedToolCall(parentToolCallId, name, args",
+      );
+      expect(source).toContain(
+        "beforeToolCall: (context) => this._beforeToolCall(context, parentId)",
+      );
+      expect(source).toContain(
+        "...(parentToolCallId ? { parentToolCallId } : {})",
+      );
+    },
+  );
+
+  // The id template as pi's source spells it, assembled from pieces so the
+  // assertion itself is not an interpolated template literal.
+  const NESTED_ID_TEMPLATE = [
+    "`",
+    "$",
+    "{callerId}/",
+    "$",
+    "{scope.nextId++}",
+    "`",
+  ].join("");
+
+  test.runIf(hasNestedCalls)(
+    "nested-tool-calls ids a nested call <callerId>/<n>",
+    () => {
+      expect(piFile("dist", "core", "nested-tool-calls.js")).toContain(
+        NESTED_ID_TEMPLATE,
+      );
+    },
+  );
 });
 
 describe("bash fence — git mutations stay inside the owned trees", () => {

@@ -131,7 +131,7 @@ describe("distill child fence — registered by the extension factory", () => {
       "timer",
       "heartbeat",
       "navigate_tree",
-      "codemode",
+      "tool_search",
       "mcp__dev-radius__search",
     ]) {
       expect(await callTool(handler, toolName, {})).toEqual({
@@ -141,15 +141,69 @@ describe("distill child fence — registered by the extension factory", () => {
     }
   });
 
-  test("a call a codemode script issued is refused as well", async () => {
+  test("the outer codemode call is allowed: it is the harness's only top-level tool", async () => {
     armChildEnv();
     const handler = requireHandler();
-    expect(await callTool(handler, "Agent", { prompt: "go" }, "tc1/1")).toEqual(
-      { block: true, reason: REASON },
-    );
     expect(
-      await callTool(handler, "heartbeat", { action: "start" }, "tc1/2"),
-    ).toEqual({ block: true, reason: REASON });
+      await callTool(handler, "codemode", {
+        code: "return tools.bash({ command: 'napkin overview' })",
+      }),
+    ).toBeUndefined();
+  });
+
+  test("what a codemode script calls is judged as it arrives (nested events)", async () => {
+    // pi's shape for a call another tool made: id `<callerId>/<n>`,
+    // `parentToolCallId` set. Refusing the outer call would stop every
+    // distill in a codemode harness; refusing the nested call stops only
+    // the act.
+    armChildEnv();
+    const handler = requireHandler();
+
+    for (const toolName of [
+      "Agent",
+      "heartbeat",
+      "timer",
+      "SendMessage",
+      "navigate_tree",
+    ]) {
+      expect(
+        await callTool(handler, toolName, { prompt: "go" }, "call_codemode/1"),
+      ).toEqual({ block: true, reason: REASON });
+    }
+
+    expect(
+      await callTool(
+        handler,
+        "bash",
+        { command: "napkin search distill" },
+        "call_codemode/2",
+      ),
+    ).toBeUndefined();
+    expect(
+      await callTool(
+        handler,
+        "bash",
+        { command: `git -C ${WORKTREE} push origin HEAD:main` },
+        "call_codemode/3",
+      ),
+    ).toBeUndefined();
+    expect(
+      await callTool(
+        handler,
+        "read",
+        { path: `${WORKTREE}/note.md` },
+        "call_codemode/4",
+      ),
+    ).toBeUndefined();
+
+    const gh = await callTool(
+      handler,
+      "bash",
+      { command: "gh pr comment 1 --body hi" },
+      "call_codemode/5",
+    );
+    expect(gh?.block).toBe(true);
+    expect(gh?.reason).toContain(REASON);
   });
 
   test("vault work still passes: read/write/edit/napkin tools", async () => {
@@ -220,7 +274,13 @@ describe("distill child fence — registered by the extension factory", () => {
   test("without the flag nothing is blocked (the parent is untouched)", async () => {
     disarmChildEnv();
     const handler = loadExtension();
-    for (const toolName of ["Agent", "heartbeat", "codemode", "SendMessage"]) {
+    for (const toolName of [
+      "Agent",
+      "heartbeat",
+      "codemode",
+      "tool_search",
+      "SendMessage",
+    ]) {
       expect(await callTool(handler, toolName, {})).toBeUndefined();
     }
     expect(

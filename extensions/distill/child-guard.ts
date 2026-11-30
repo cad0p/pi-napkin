@@ -17,10 +17,25 @@
  * identical and calls are refused here, at call time.
  *
  * What is allowed: the vault work the distill prompt actually needs —
- * `read`, `write`, `edit`, `bash` (fenced per command below), and the
- * napkin knowledge tools. Everything else (subagents, messages between
- * agents, timers, heartbeats, tree navigation, MCP tools, codemode and
- * anything a codemode script calls) is refused.
+ * `read`, `write`, `edit`, `bash` (fenced per command below), the napkin
+ * knowledge tools, and `codemode`. Everything else (subagents, messages
+ * between agents, timers, heartbeats, tree navigation, MCP tools,
+ * `tool_search`) is refused.
+ *
+ * Why `codemode` is allowed while the tools it can call are not: in a
+ * codemode harness the model's only top-level tools ARE `codemode` and
+ * `tool_search`, so refusing `codemode` would leave a distill child with
+ * nothing it could do — every distill in such a harness would silently
+ * produce no notes. And it is not a way around the fence: pi runs calls a
+ * script makes through the same tool pipeline, emitting `tool_call` with
+ * `parentToolCallId` set and the child's id shaped `<callerId>/<n>`
+ * (`AgentSession._executeNestedToolCall` → `runToolCall` →
+ * `beforeToolCall`), and a `block` there returns an immediate error
+ * result instead of executing (`prepareToolCall` in
+ * `@earendil-works/pi-agent-core`). So the guard allows the outer
+ * `codemode` call and judges each nested call on its own name and
+ * command. `distill-child-fence.test.ts` drives those events in pi's
+ * real shape and pins the pi source that emits them.
  *
  * Stated boundary: this is a command-shape fence, not a sandbox. It reads
  * one command line — quotes, redirections, env assignments, launchers,
@@ -66,16 +81,20 @@ export const DISTILL_CHILD_WORKTREE_ENV = "NAPKIN_DISTILL_WORKTREE";
 export const DISTILL_CHILD_VAULT_ENV = "NAPKIN_DISTILL_VAULT";
 
 /**
- * Tools the child may still call: the four that do vault work plus the
- * napkin knowledge tools (`kb_*`). Every other name — `Agent`,
- * `SendMessage`, `get_subagent_result`, `timer`, `heartbeat`,
- * `navigate_tree`, `codemode`, `tool_search`, MCP tools — is refused.
+ * Tools the child may call by name: the four that do vault work, plus
+ * `codemode` — the harness in which it is the model's only top-level
+ * tool. Nested calls a codemode script makes arrive as their own
+ * `tool_call` events (`parentToolCallId` set) and are judged by THIS
+ * set, so `Agent`, `SendMessage`, `get_subagent_result`, `timer`,
+ * `heartbeat`, `navigate_tree`, `tool_search` and MCP tools stay
+ * refused whether the model calls them directly or through a script.
  */
 const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read",
   "write",
   "edit",
   "bash",
+  "codemode",
 ]);
 
 /**
