@@ -11,6 +11,9 @@ importers:
       '@cad0p/napkin':
         specifier: 0.14.0-20261120.4
         version: 0.14.0-20261120.4
+      '@cad0p/unbash-walker':
+        specifier: 0.1.0-20260904.0
+        version: 0.1.0-20260904.0
       '@earendil-works/pi-coding-agent':
         specifier: '>=0.74.0'
         version: 0.80.10(ws@8.21.1)(zod@4.4.3)
@@ -20,6 +23,9 @@ importers:
       '@sinclair/typebox':
         specifier: ^0.34.49
         version: 0.34.52
+      unbash:
+        specifier: ^4.0.11
+        version: 4.0.12
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.3.14
@@ -223,6 +229,10 @@ packages:
 
   '@cad0p/unbash-walker@0.1.0':
     resolution: {integrity: sha512-DVtmALxhJDd2PegCgQ8tPzd8kpb8WuILRhi5a1bTwJyrqb9GQTs6V3t3/SVogcNeoNY+AVdR4RPM+qv0bwTmbg==}
+    engines: {node: '>=22'}
+
+  '@cad0p/unbash-walker@0.1.0-20260904.0':
+    resolution: {integrity: sha512-FWstcWAriXgYnLJZcyj1E2ExRvYDku3CARRorQX1ROVFRjbjfN4QaiQ1LumpXbPa4MtoZAAqnX+yc1m2LM8ZUw==}
     engines: {node: '>=22'}
 
   '@earendil-works/pi-agent-core@0.80.10':
@@ -1302,6 +1312,10 @@ packages:
     resolution: {integrity: sha512-FeFPZ/WFT0mbRCuydiZzpPFlrYN8ZUpphQKoq4EeElVIYjYyGzPMxQR/simUwCOJIyVhpFk4RbtyO7RuMpMnHA==}
     engines: {node: '>=14'}
 
+  unbash@4.0.12:
+    resolution: {integrity: sha512-PnKvRX+Fbxl/usVlTr/31tXIOVAH+8OdC9qaxUQcvurwEnoc3Vk/ipi2Ce8IjMxzK9byfSGdsUBjqqJGc1o5lw==}
+    engines: {node: '>=14'}
+
   undici-types@6.21.0:
     resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
 
@@ -1690,6 +1704,10 @@ snapshots:
   '@cad0p/unbash-walker@0.1.0':
     dependencies:
       unbash: 3.0.0
+
+  '@cad0p/unbash-walker@0.1.0-20260904.0':
+    dependencies:
+      unbash: 4.0.12
 
   '@earendil-works/pi-agent-core@0.80.10(ws@8.21.1)(zod@4.4.3)':
     dependencies:
@@ -2612,6 +2630,8 @@ snapshots:
   typescript@5.9.3: {}
 
   unbash@3.0.0: {}
+
+  unbash@4.0.12: {}
 
   undici-types@6.21.0: {}
 
