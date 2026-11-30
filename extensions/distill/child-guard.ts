@@ -16,62 +16,170 @@
  * Removing tools from the spawn changes the prompt. So the tool LIST stays
  * identical and calls are refused here, at call time.
  *
- * What is allowed: the vault work the distill prompt actually needs —
- * `read`, `write`, `edit`, `bash` (fenced per command below), the napkin
- * knowledge tools, and `codemode`. Everything else (subagents, messages
- * between agents, timers, heartbeats, tree navigation, MCP tools,
- * `tool_search`) is refused.
+ * Shape: an ALLOW-LIST, not a denylist. A denylist enumerates ways to run
+ * X, and that set is open — three fold commits each closed one family and
+ * the next review found new shapes in every closed family. The rendered
+ * distill prompt (`distill-prompt.md`) is a fixed, small set of command
+ * lines, so the fence is derived from it: what the prompt runs is allowed,
+ * everything else is refused by construction.
  *
- * Why `codemode` is allowed while the tools it can call are not: in a
- * codemode harness the model's only top-level tools ARE `codemode` and
- * `tool_search`, so refusing `codemode` would leave a distill child with
- * nothing it could do — every distill in such a harness would silently
- * produce no notes. And it is not a way around the fence: pi runs calls a
- * script makes through the same tool pipeline, emitting `tool_call` with
- * `parentToolCallId` set and the child's id shaped `<callerId>/<n>`
- * (`AgentSession._executeNestedToolCall` → `runToolCall` →
- * `beforeToolCall`), and a `block` there returns an immediate error
- * result instead of executing (`prepareToolCall` in
- * `@earendil-works/pi-agent-core`). So the guard allows the outer
- * `codemode` call and judges each nested call on its own name and
- * command. `distill-child-fence.test.ts` drives those events in pi's
- * real shape and pins the pi source that emits them.
+ * ## Stated boundary (S1-S7)
  *
- * Stated boundary: this is a command-shape fence, not a sandbox. It reads
- * one command line — quotes, redirections, env assignments, launchers,
- * `cd` and nested `bash -c`/`eval` included — and does not try to follow
- * what an arbitrary interpreter does with a string (`python3 -c
- * "os.system(...)"`), a script on disk, or a command substitution in
- * command position (`$(which gh) pr comment`). Those need a real sandbox;
- * the point here is that a distill child cannot stumble into acting as its
- * parent, which is what #111 measured.
+ * S1. **Tool plane.** Allowed by name: `read`, `grep`, `find`, `ls`
+ * (read-only, unfenced), `write` and `edit` (fenced by S2), `bash`
+ * (S3, S4), `codemode` (its nested calls are judged as they arrive), and
+ * `kb_*` / `napkin_*`. Every other tool stays refused.
  *
- * Paths come from the wrapper, which already knows them and hands them to
- * the child on the `pi` invocation: `NAPKIN_DISTILL_WORKTREE` (the
- * per-distill worktree where steps 1-8 write) and `NAPKIN_DISTILL_VAULT`
- * (the main vault; the no-origin fast-forward fallback is the only reason
- * the child may touch it). When neither is set the guard fails closed:
- * `git push|commit|merge|reset` is refused because no owned root can be
- * named.
+ * S2. **Write fence.** The writable root W is the distill worktree in
+ * worktree mode and the vault in tmpdir mode — never both. In worktree
+ * mode the vault is not writable at all, which is what
+ * `distill-prompt.md` asks, apart from S4's no-origin pair. Excluded
+ * inside W: any path with a `.git` segment (hooks and config there are
+ * code execution at the next commit) and `<wt>/.napkin/distill/` (it
+ * holds the napkin shim the wrapper puts first on PATH, plus the
+ * manifest, which stays readable). The fence covers `write.path`,
+ * `edit.path`, every bash output redirection target and the path
+ * operands of the bash write commands. Paths resolve the way pi resolves
+ * them (strip a leading `@`, expand `~`, resolve against `ctx.cwd`),
+ * and containment is symlink-safe: the realpath of the deepest existing
+ * ancestor is compared against the realpath of the root.
+ *
+ * S3. **Bash grammar and executables.** The command is parsed with
+ * unbash and walked with @cad0p/unbash-walker. Every node outside a
+ * narrow grammar is refused: allowed connectors are `&&`, `||`, `;`, `|`
+ * and newline; heredocs and here-strings may feed an allowed command;
+ * command and process substitution, background (`&`), functions,
+ * arithmetic, any `NAME=value` and any `$` expansion in a command word or
+ * argument are refused. Allowed executables: `napkin` (subcommand
+ * allow-set), `git` (S4), `cd`/`pushd` (tracked), the file commands
+ * `mkdir`, `touch`, `cp`, `mv`, `rm` (every path operand inside W),
+ * and the read-only text tools `cat`, `head`, `tail`, `wc`, `ls`, `grep`,
+ * `rg`, `find`, `sort`, `uniq`, `diff`, `stat`, `file`, `date`, `pwd`,
+ * `echo`, `printf`, `test`, `true`, `basename`, `dirname`, `realpath`,
+ * `jq`, `tr`, `cut` — each with the option list that would let it
+ * execute or write (find's `-exec`/`-delete`/`-fprint*`/`-fls`, `rg --pre`,
+ * `sort -o`/`--compress-program`, `date -s`, uniq's second operand).
+ * Anything else — `pi`, `node`, `npx`, `sh`, `bash`, `python`,
+ * `eval`, `env`, `sudo`, `xargs`, `setsid`, `at`, `crontab`,
+ * `systemd-run`, `gh`, `curl`, `wget` — is refused by construction.
+ *
+ * S4. **Git zones.** The zone is decided by the realpath of the directory
+ * git would operate on (`-C`, else the tracked shell cwd): inside W is
+ * the worktree zone, inside the vault is the vault zone, anywhere else is
+ * read-only. Global options: only `-C`; `-c`, `--git-dir`,
+ * `--work-tree`, `--exec-path`, `--config-env` and `--namespace` are
+ * refused. Worktree zone: `add`, `commit`, `merge`, `reset`, `rm`,
+ * `mv`, `restore`, `checkout -- <paths>`, exactly `fetch origin <D>`,
+ * exactly `push origin HEAD:<D>`, exactly `remote get-url origin`, plus
+ * the read-only set. Vault zone: the read-only set plus exactly
+ * `checkout <D>` and `merge --ff-only <B>` — the step-8 no-origin pair.
+ * Elsewhere: the read-only set only. `<D>` and `<B>` come from
+ * NAPKIN_DISTILL_DEFAULT_BRANCH and NAPKIN_DISTILL_BRANCH; when they are
+ * unset, push and the vault pair are refused (fail closed). Refused in
+ * every zone: stash, update-ref, symbolic-ref, tag, config, remote
+ * add/set-url, worktree, gc, prune, notes, replace, clean, cherry-pick,
+ * am, rebase, commit-tree, pull and any alias.
+ *
+ * S5. **Re-entry.** The marker lives in the child's own environment; bash
+ * runs in a subprocess and codemode runs in QuickJS without `process`, so
+ * no allowed tool can rewrite it. The closure is that the child cannot
+ * start an agent process at all: `pi`, `node`, `npx`, `bun` and every
+ * shell are absent from S3 and every assignment is refused. As a belt,
+ * this module snapshots the flag and the roots once, in
+ * `registerDistillChildGuard`, so clearing `process.env` later changes
+ * nothing.
+ *
+ * S6. **Background and scheduling.** `Statement.background` is refused at
+ * the AST, and `at`, `batch`, `crontab`, `setsid`, `nohup`, `disown`,
+ * `systemd-run` and `systemctl` are absent from S3.
+ *
+ * S7. **Refusal copy.** The reason the model reads names the allowed
+ * shape and appends the specific rule that refused the call.
+ *
+ * ## What a determined child can still do (residual)
+ *
+ * R1. Read anything the owner can — `read`, `grep`, `find`, `ls`,
+ * `cat` and `rg` are unfenced. Whatever it reads it can write into a
+ * worktree note, and step 8 pushes that to the vault's origin; that push
+ * is the one egress the distill needs. The LLM provider also sees
+ * whatever the child reads, as it already sees the transcript.
+ * R2. Write any content inside W, including templates and notes, and it
+ * lands on origin's default branch. Content integrity is #122's
+ * read-only-globs gate, not this fence.
+ * R3. Run what an allowed binary runs on its own: it cannot write
+ * `.git` or `~/.gitconfig`, so it cannot add a hook or merge driver, but
+ * it can trigger an existing one through commit, merge and push. napkin's
+ * own path containment is trusted, with the `..`/absolute refusal as a
+ * belt.
+ * R4. Exploit unbash-versus-bash grammar divergence, bounded by failing
+ * closed on any unparsed or unknown node.
+ * R5. Race a symlink (TOCTOU): checks run at call time and no allowed
+ * command creates a symlink, but a tracked symlink that arrives from
+ * origin through merge is judged at the next write.
+ * R6. The codemode nested-call proof runs only on pi 1.6.1 (TM5).
+ *
+ * A kernel guarantee needs a real sandbox (bubblewrap or landlock around
+ * the wrapper's `pi`, read-only outside W and pi's session dir, a new PID
+ * namespace, network limited to the LLM endpoint and the vault's origin).
+ * That is a follow-up issue, not this module's bar.
+ *
+ * ## Why `codemode` is allowed while the tools it can call are not
+ *
+ * In a codemode harness the model's only top-level tools ARE `codemode`
+ * and `tool_search`, so refusing `codemode` would leave a distill child
+ * with nothing it could do. And it is not a way around the fence: pi runs
+ * calls a script makes through the same tool pipeline, emitting
+ * `tool_call` with `parentToolCallId` set, and a `block` there returns an
+ * immediate error result instead of executing
+ * (`AgentSession._executeNestedToolCall` -> `runToolCall` ->
+ * `beforeToolCall`; `prepareToolCall` in `@earendil-works/pi-agent-core`).
+ * `distill-child-fence.test.ts` drives those events in pi's real shape.
+ *
+ * ## Parser note (fold round 2)
+ *
+ * The hand-rolled splitter this module used to carry (shell segments,
+ * redirection stripping, a wrapper table, a nested-shell recursion) is
+ * gone: it read heredoc bodies as commands and never saw the command word
+ * behind a launcher. Parsing is unbash's AST, walked with
+ * @cad0p/unbash-walker's `extractAllCommandsFromAST`,
+ * `walk`/`cwdTracker` (plus `pushd`, which the built-in tracker leaves
+ * out) and `isStaticallyResolvable`. Any parse error or unknown node fails
+ * closed.
  */
 
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
+import {
+  type CommandRef,
+  cwdTracker,
+  type EnvState,
+  envTracker,
+  extractAllCommandsFromAST,
+  formatCommand,
+  getBasename,
+  isStaticallyResolvable,
+  type Tracker,
+  walk,
+} from "@cad0p/unbash-walker";
 import type {
   ExtensionAPI,
   ExtensionContext,
   ToolCallEvent,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
+import type { Command, Node, Redirect, Script, Statement } from "unbash";
+import { parse } from "unbash";
 
 /**
  * Reason attached to every refusal. Kept as one sentence because pi shows
  * it in the tool result the model reads: it must say why the call is
  * refused (the conversation belongs to another session) and what remains
- * allowed (vault work).
+ * allowed (the shape S1-S4 permit). Every refusal appends its own rule.
  */
 export const DISTILL_CHILD_BLOCK_REASON =
-  "distill child: this conversation belongs to another live session; only vault work is allowed";
+  "distill child: this conversation belongs to another live session; look with read/grep/find/ls, write and edit only inside the distill worktree, and in bash run only napkin, `git -C <worktree>` and read-only tools";
 
 /** Env flag the wrapper/JS side sets on every distill spawn. */
 export const DISTILL_NO_RECURSE_ENV = "NAPKIN_DISTILL_NO_RECURSE";
@@ -79,18 +187,104 @@ export const DISTILL_NO_RECURSE_ENV = "NAPKIN_DISTILL_NO_RECURSE";
 export const DISTILL_CHILD_WORKTREE_ENV = "NAPKIN_DISTILL_WORKTREE";
 /** Absolute path to the main vault (set by the wrapper at spawn). */
 export const DISTILL_CHILD_VAULT_ENV = "NAPKIN_DISTILL_VAULT";
+/** The vault's default branch: `<D>` in S4's push/fetch/checkout shapes. */
+export const DISTILL_DEFAULT_BRANCH_ENV = "NAPKIN_DISTILL_DEFAULT_BRANCH";
+/** The distill branch: `<B>` in S4's vault-zone fast-forward merge. */
+export const DISTILL_BRANCH_ENV = "NAPKIN_DISTILL_BRANCH";
+/** The wrapper's error dir; the refusal witness lands here when it is set. */
+export const DISTILL_ERROR_DIR_ENV = "NAPKIN_DISTILL_ERROR_DIR";
+
+/** File the refusal witness appends to inside NAPKIN_DISTILL_ERROR_DIR. */
+export const DISTILL_CHILD_REFUSALS_FILE = "child-refusals.log";
 
 /**
- * Tools the child may call by name: the four that do vault work, plus
- * `codemode` — the harness in which it is the model's only top-level
- * tool. Nested calls a codemode script makes arrive as their own
- * `tool_call` events (`parentToolCallId` set) and are judged by THIS
- * set, so `Agent`, `SendMessage`, `get_subagent_result`, `timer`,
- * `heartbeat`, `navigate_tree`, `tool_search` and MCP tools stay
- * refused whether the model calls them directly or through a script.
+ * The roots and refs one distill child is fenced to. `writableRoot` (W) is
+ * the distill worktree in worktree mode and the vault in tmpdir mode;
+ * `vaultRoot` is set only in worktree mode, where it names S4's read-only
+ * vault zone. Everything is optional so "the wrapper named nothing" fails
+ * closed instead of throwing.
+ */
+export interface DistillChildFence {
+  readonly writableRoot?: string;
+  readonly vaultRoot?: string;
+  readonly defaultBranch?: string;
+  readonly branch?: string;
+}
+
+/** Frozen view of the spawn environment, taken once at registration. */
+export interface DistillChildSnapshot {
+  readonly isChild: boolean;
+  readonly fence: DistillChildFence;
+  readonly errorDir?: string;
+}
+
+/**
+ * The outcome of judging one call. `rule` is undefined when the call is
+ * allowed; otherwise `reason` is the text the model reads and `subject`
+ * is the command or path the witness line records.
+ */
+export interface DistillChildDecision {
+  readonly rule?: string;
+  readonly reason?: string;
+  readonly subject?: string;
+}
+
+/** True when the process was spawned as a distill child. */
+export function isDistillChild(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[DISTILL_NO_RECURSE_ENV];
+  return typeof value === "string" && value.length > 0;
+}
+
+/**
+ * The fence the spawn environment names. W is the worktree when the
+ * wrapper set one (worktree mode: the vault is then a separate read-only
+ * zone) and the vault otherwise (tmpdir mode, where `spawnDistill` passes
+ * the vault as the child's cwd and there is no git at all).
+ */
+export function resolveDistillChildFence(
+  env: NodeJS.ProcessEnv = process.env,
+): DistillChildFence {
+  const worktree = env[DISTILL_CHILD_WORKTREE_ENV];
+  const vault = env[DISTILL_CHILD_VAULT_ENV];
+  const resolvedWorktree =
+    worktree && worktree.length > 0 ? path.resolve(worktree) : undefined;
+  const resolvedVault =
+    vault && vault.length > 0 ? path.resolve(vault) : undefined;
+  const nonEmpty = (value: string | undefined): string | undefined =>
+    value && value.length > 0 ? value : undefined;
+  return {
+    writableRoot: resolvedWorktree ?? resolvedVault,
+    vaultRoot: resolvedWorktree === undefined ? undefined : resolvedVault,
+    defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
+    branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
+  };
+}
+
+/** Freeze the flag, the fence and the witness dir (S5's belt). */
+export function snapshotDistillChildEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): DistillChildSnapshot {
+  return {
+    isChild: isDistillChild(env),
+    fence: resolveDistillChildFence(env),
+    errorDir: env[DISTILL_ERROR_DIR_ENV] ?? undefined,
+  };
+}
+
+/**
+ * Tools the child may call by name: pi's read-only tools, the two fenced
+ * writers, `bash` (S3/S4) and `codemode` — the harness in which it is the
+ * model's only top-level tool. Nested calls a codemode script makes arrive
+ * as their own `tool_call` events and are judged by THIS set, so `Agent`,
+ * `SendMessage`, `timer`, `heartbeat`, `navigate_tree`, `tool_search`
+ * and MCP tools stay refused whether the model calls them directly or
+ * through a script.
  */
 const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read",
+  "grep",
+  "find",
+  "ls",
   "write",
   "edit",
   "bash",
@@ -104,136 +298,327 @@ const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
  */
 const ALLOWED_TOOL_PREFIXES: readonly string[] = ["kb_", "napkin_"];
 
-/** Executables an unattended child must never reach (no acting as the session). */
-const FORBIDDEN_BINARIES: ReadonlySet<string> = new Set([
-  "gh",
-  "systemd-run",
-  "systemctl",
+/** `napkin` subcommands the distill prompt uses or the fence keeps open. */
+const NAPKIN_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "overview",
+  "search",
+  "read",
+  "outline",
+  "create",
+  "append",
+  "prepend",
+  "move",
+  "rename",
+  "delete",
+  "file",
+  "daily",
+  "tag",
+  "property",
+  "task",
+  "link",
+  "template",
+  "vault",
 ]);
 
 /**
- * `git` subcommands that mutate a repository, and therefore may only run
- * inside a root the wrapper named. `add`, `fetch` and `status` are not
- * gated: they are index-only or read-only, and the distill prompt uses
- * `add`/`fetch` against the worktree anyway.
+ * `napkin` verbs refused even though a sibling spelling is allowed. The
+ * allow-set above already excludes them; the list exists so the refusal
+ * says why (they rewrite the vault's own state or open a second vault).
  */
-const GATED_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  "push",
-  "commit",
-  "merge",
-  "reset",
+const NAPKIN_REFUSED_ARGUMENTS: ReadonlySet<string> = new Set([
+  "--vault",
+  "update",
+  "init",
+  "graph",
+  "config",
+  "base",
+  "canvas",
+  "bookmark",
 ]);
 
-/** Command wrappers skipped when locating a segment's actual command word. */
-const WRAPPERS: ReadonlySet<string> = new Set([
-  "sudo",
-  "env",
-  "command",
-  "exec",
-  "time",
-  "nice",
-  "nohup",
-  "timeout",
-  "stdbuf",
-  "xargs",
-  "builtin",
+/** Read-only text tools: allowed with the option rules patched below. */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "ls",
+  "grep",
+  "rg",
+  "find",
+  "sort",
+  "uniq",
+  "diff",
+  "stat",
+  "file",
+  "date",
+  "pwd",
+  "echo",
+  "printf",
+  "test",
+  "true",
+  "basename",
+  "dirname",
+  "realpath",
+  "jq",
+  "tr",
+  "cut",
 ]);
 
-/** Wrapper options that consume the FOLLOWING token as their value. */
-const WRAPPER_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
+/**
+ * Per-binary option rules closing the flags that execute or write. The
+ * binary allow-list is the primary fence; these are the per-command option
+ * allow-lists S3 asks for, spelled as the refusals that matter: no other
+ * allowed binary here writes except through a redirection, which S2
+ * fences.
+ */
+const READ_ONLY_TOOL_OPTION_RULES: Readonly<
+  Record<string, (arg: string) => string | undefined>
+> = {
+  find: (arg) => {
+    if (/^-(exec|execdir|ok|okdir|delete|fls)(=|$)/.test(arg)) {
+      return "`find " + arg + "` runs or deletes";
+    }
+    if (/^-(fprint|fprintf)/.test(arg)) {
+      return "`find " + arg + "` writes a file";
+    }
+    return undefined;
+  },
+  rg: (arg) =>
+    /^--pre(=|$)|^--pre-glob(=|$)/.test(arg)
+      ? "`rg " + arg + "` executes a program per file"
+      : undefined,
+  sort: (arg) => {
+    if (arg === "-o" || /^-o./.test(arg)) return "`sort -o` writes a file";
+    if (/^--output(=|$)/.test(arg)) return "`sort --output` writes a file";
+    if (/^--compress-program(=|$)/.test(arg)) {
+      return "`sort --compress-program` executes a program";
+    }
+    return undefined;
+  },
+  date: (arg) =>
+    arg === "-s" || /^--set(=|$)/.test(arg)
+      ? "`date --set` changes the system clock"
+      : undefined,
+};
+
+/** File commands, and the flags each may carry. */
+const FILE_COMMAND_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  mkdir: new Set(["-p", "--parents", "-v", "--verbose", "-m", "--mode"]),
+  touch: new Set([
+    "-a",
+    "-c",
+    "-m",
+    "-h",
+    "-r",
+    "-d",
+    "-t",
+    "-f",
+    "--no-create",
+    "--no-dereference",
+  ]),
+  cp: new Set([
+    "-f",
+    "-n",
+    "-i",
+    "-v",
+    "-p",
+    "-R",
+    "-r",
+    "-a",
+    "-u",
+    "-L",
+    "-P",
+  ]),
+  mv: new Set(["-f", "-n", "-i", "-v", "-u", "-T"]),
+  rm: new Set(["-r", "-R", "-f", "-i", "-v", "-d", "--recursive", "--force"]),
+};
+
+/** File-command flags that create a link instead of a copy or a move. */
+const FILE_COMMAND_REFUSED_FLAGS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  cp: new Set(["-s", "-l", "--link", "--symbolic-link"]),
+  mv: new Set(["-s", "-l", "--link", "--symbolic-link"]),
+};
+
+/** git subcommands that only read a repository. */
+const GIT_READ_ONLY_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "rev-parse",
+  "ls-files",
+  "merge-base",
+  "cat-file",
+]);
+
+/** git subcommands refused in every zone: they move refs or run commands. */
+const GIT_REFUSED_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "stash",
+  "update-ref",
+  "symbolic-ref",
+  "tag",
+  "config",
+  "worktree",
+  "gc",
+  "prune",
+  "notes",
+  "replace",
+  "clean",
+  "cherry-pick",
+  "am",
+  "rebase",
+  "commit-tree",
+  "pull",
+  "filter-branch",
+  "fast-import",
+]);
+
+/** git options refused wherever they appear: they write or execute. */
+const GIT_REFUSED_OPTIONS: readonly RegExp[] = [
+  /^--output(=|$)/,
+  /^--ext-diff$/,
+  /^--upload-pack(=|$)/,
+  /^--receive-pack(=|$)/,
+  /^--exec(=|$)/,
+  /^--git-dir(=|$)/,
+  /^--work-tree(=|$)/,
+  /^--exec-path(=|$)/,
+  /^--config-env(=|$)/,
+  /^--namespace(=|$)/,
+];
+
+/** Allowed `git add` flags. */
+const GIT_ADD_FLAGS: ReadonlySet<string> = new Set([
+  "-A",
+  "-a",
   "-u",
-  "-g",
+  "-N",
+  "-f",
   "-n",
-  "-C",
-  "-s",
-  "-k",
-  "-p",
-  "-e",
-  "--user",
-  "--group",
-  "--signal",
-  "--kill-after",
-  "--adjustment",
-  "--unset",
-  "--chdir",
+  "-v",
+  "--all",
+  "--update",
+  "--intent-to-add",
+  "--force",
+  "--dry-run",
+  "--verbose",
+  "--renormalize",
+  "--ignore-removal",
+  "--no-all",
 ]);
+
+/** Allowed `git commit` flags. */
+const GIT_COMMIT_FLAGS: ReadonlySet<string> = new Set([
+  "-m",
+  "--message",
+  "-q",
+  "--quiet",
+  "--no-edit",
+]);
+
+/** Allowed `git merge` flags. */
+const GIT_MERGE_FLAGS: ReadonlySet<string> = new Set([
+  "--no-edit",
+  "--ff-only",
+  "--abort",
+  "--continue",
+  "-q",
+  "--quiet",
+]);
+
+/** Allowed `git reset` flags. `--hard` is not one of them. */
+const GIT_RESET_FLAGS: ReadonlySet<string> = new Set([
+  "--mixed",
+  "--soft",
+  "-q",
+]);
+
+/** Redirection operators that write to their target. */
+const OUTPUT_REDIRECTS: ReadonlySet<string> = new Set([
+  ">",
+  ">>",
+  ">|",
+  "&>",
+  "&>>",
+  "<>",
+]);
+
+/** Non-regular targets a write may name without leaving W. */
+const SAFE_REDIRECT_TARGETS: ReadonlySet<string> = new Set(["/dev/null"]);
+
+/** Unicode spaces pi normalises before resolving a tool path. */
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 /**
- * Wrappers whose first non-option operand is a VALUE, not the command.
- * `timeout 30 gh ...` needs the duration skipped; `nice gh ...` and
- * `xargs gh ...` do NOT — for those the next word IS the command, and
- * skipping it would fail open.
+ * The walker's cwd tracker plus `pushd`, which the built-in leaves out of
+ * scope. Without the alias a `pushd /elsewhere` would leave the tracked
+ * cwd stale, and a bare `git` after it would be judged in the wrong
+ * directory — a fail-open the allow-list must not carry. `git -C` is
+ * deliberately NOT in this tracker: S4 resolves `-C` itself, once.
  */
-const WRAPPERS_WITH_OPERAND: ReadonlySet<string> = new Set(["timeout"]);
+const DISTILL_CWD_TRACKER: Tracker<string> = {
+  ...cwdTracker,
+  modifiers: {
+    cd: cwdTracker.modifiers.cd,
+    pushd: cwdTracker.modifiers.cd,
+  },
+};
 
-/** A leading `NAME=value` shell assignment. */
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-/** A redirection operator on its own (`>`, `2>>`, `<`, `&>`, `<<<` ...). */
-const REDIRECT_OPERATOR = /^[0-9]*(?:>>|>|<|&>|>\||<<<|<<)$/;
-
-/** A redirection operator fused with its target (`>/dev/null`, `2>log`). */
-const REDIRECT_FUSED = /^[0-9]*(?:>>|>|<|&>|>\|)\S+$/;
-
-/** Shells that can re-enter the fence through `-c`. */
-const NESTED_SHELLS: ReadonlySet<string> = new Set([
-  "bash",
-  "sh",
-  "zsh",
-  "dash",
-  "ksh",
-]);
-
-/** Depth cap for the nested-shell recursion (`bash -c 'bash -c ...'`). */
-const MAX_NESTING_DEPTH = 3;
-
-/** Options curl uses to carry a request body (imply POST unless -X says otherwise). */
-const CURL_BODY_FLAGS: ReadonlySet<string> = new Set([
-  "-d",
-  "--data",
-  "--data-raw",
-  "--data-binary",
-  "--data-urlencode",
-  "--json",
-  "-F",
-  "--form",
-  "-T",
-  "--upload-file",
-]);
-
-/** wget flags that turn the request into a non-GET write. */
-const WGET_WRITE_FLAGS: ReadonlySet<string> = new Set([
-  "--post-data",
-  "--post-file",
-  "--body-data",
-  "--body-file",
-]);
-
-/** HTTP methods a read-only fetch may use. */
-const SAFE_HTTP_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD"]);
-
-/** True when the process was spawned as a distill child. */
-export function isDistillChild(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = env[DISTILL_NO_RECURSE_ENV];
-  return typeof value === "string" && value.length > 0;
+/** True when a tool name is allowed by S1. */
+export function isDistillChildToolAllowed(toolName: string): boolean {
+  if (ALLOWED_TOOL_NAMES.has(toolName)) return true;
+  return ALLOWED_TOOL_PREFIXES.some((prefix) => toolName.startsWith(prefix));
 }
 
 /**
- * Root directories the child owns, in the order the wrapper hands them
- * over. Resolved so `..` and relative values cannot escape a prefix
- * comparison; duplicates and empty values are dropped.
+ * Resolve a tool path exactly the way pi's `resolveToCwd` does (pi
+ * 1.6.1's `core/tools/path-utils.ts` delegates to `resolvePath` in
+ * `utils/paths.ts`): normalise unicode spaces, strip a leading `@`,
+ * expand `~`, then resolve against the session cwd. Mirrored rather than
+ * imported because the helper is not exported from pi's package index.
  */
-export function resolveDistillChildRoots(
-  env: NodeJS.ProcessEnv = process.env,
-): string[] {
-  const roots: string[] = [];
-  for (const key of [DISTILL_CHILD_WORKTREE_ENV, DISTILL_CHILD_VAULT_ENV]) {
-    const raw = env[key];
-    if (!raw) continue;
-    const resolved = path.resolve(raw);
-    if (!roots.includes(resolved)) roots.push(resolved);
+export function resolveToCwdLikePi(
+  raw: string,
+  cwd: string,
+  home: string = os.homedir(),
+): string {
+  let resolved = raw.replace(UNICODE_SPACES, " ");
+  if (resolved.startsWith("@")) resolved = resolved.slice(1);
+  if (resolved === "~") resolved = home;
+  else if (resolved.startsWith("~/")) {
+    resolved = path.join(home, resolved.slice(2));
   }
-  return roots;
+  return path.isAbsolute(resolved)
+    ? path.resolve(resolved)
+    : path.resolve(cwd, resolved);
+}
+
+/**
+ * Realpath of the deepest ancestor that exists, with the missing tail
+ * appended. A path that does not exist yet is judged by where it WOULD
+ * land, so a write cannot escape through a symlinked parent (RT4's
+ * symlink half) and a not-yet-created note is not refused for being new.
+ */
+export function realpathDeepestAncestor(target: string): string {
+  const missing: string[] = [];
+  let current = target;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return missing.length === 0
+        ? real
+        : path.join(real, ...missing.reverse());
+    } catch {
+      // Not there yet: walk up and keep the tail.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return target;
+    missing.push(path.basename(current));
+    current = parent;
+  }
 }
 
 /** True when `candidate` is `root` or below it. Both must be absolute. */
@@ -243,460 +628,1000 @@ function isWithin(candidate: string, root: string): boolean {
   return candidate.startsWith(prefix);
 }
 
-/** Last path segment of a command word (`/usr/bin/gh` -> `gh`). */
-function basename(token: string): string {
-  const trimmed = token.endsWith("/") ? token.slice(0, -1) : token;
-  const idx = trimmed.lastIndexOf("/");
-  return idx === -1 ? trimmed : trimmed.slice(idx + 1);
+/** The fence with every root canonicalised once per call. */
+interface FenceContext {
+  readonly writableRootReal?: string;
+  readonly vaultRootReal?: string;
+  readonly defaultBranch?: string;
+  readonly branch?: string;
+}
+
+function toContext(fence: DistillChildFence): FenceContext {
+  return {
+    writableRootReal:
+      fence.writableRoot === undefined
+        ? undefined
+        : realpathDeepestAncestor(fence.writableRoot),
+    vaultRootReal:
+      fence.vaultRoot === undefined
+        ? undefined
+        : realpathDeepestAncestor(fence.vaultRoot),
+    defaultBranch: fence.defaultBranch,
+    branch: fence.branch,
+  };
+}
+
+/** True when the canonical path carries a `.git` segment (S2 exclusion). */
+function hasGitSegment(canonical: string): boolean {
+  return canonical.split(path.sep).includes(".git");
+}
+
+/** True when the canonical path sits under `<root>/.napkin/distill`. */
+function isNapkinDistillPath(canonical: string, root: string): boolean {
+  return isWithin(canonical, path.join(root, ".napkin", "distill"));
 }
 
 /**
- * Split a shell command into segments, keeping enough structure to find
- * each segment's command word. Quotes are honoured (`echo "a; gh x"` is
- * one segment for `echo`), and every shell separator -`;`, `&&`, `||`,
- * `|`, `&`, newline, subshell parens and backticks- becomes a boundary.
+ * S2: may the child write `raw`? Returns the refusal rule, or undefined
+ * when the target is inside W and not in an excluded corner.
  */
-export function splitShellSegments(command: string): string[][] {
-  const segments: string[][] = [];
-  let tokens: string[] = [];
-  let current = "";
-  let started = false;
-  let quote: '"' | "'" | null = null;
-
-  const endToken = (): void => {
-    if (started) {
-      tokens.push(current);
-      current = "";
-      started = false;
-    }
-  };
-  const endSegment = (): void => {
-    endToken();
-    if (tokens.length > 0) segments.push(tokens);
-    tokens = [];
-  };
-
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else {
-        current += ch;
-        started = true;
-      }
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-      } else if (ch === "\\" && i + 1 < command.length) {
-        current += command[i + 1];
-        started = true;
-        i += 1;
-      } else {
-        current += ch;
-        started = true;
-      }
-      continue;
-    }
-    if (ch === "\\") {
-      if (i + 1 < command.length) {
-        current += command[i + 1];
-        started = true;
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      started = true;
-      continue;
-    }
-    if (
-      ch === "\n" ||
-      ch === ";" ||
-      ch === "&" ||
-      ch === "|" ||
-      ch === "(" ||
-      ch === ")" ||
-      ch === "`"
-    ) {
-      endSegment();
-      continue;
-    }
-    if (ch === " " || ch === "\t") {
-      endToken();
-      continue;
-    }
-    current += ch;
-    started = true;
-  }
-  endSegment();
-  return segments;
-}
-
-interface SegmentScanContext {
-  roots: readonly string[];
-  /**
-   * Working directory the next segment runs in: `ctx.cwd` to start, then
-   * whatever a `cd`/`pushd` segment in the same command line established.
-   * An empty string means "unknown" and makes a bare `git` mutation fail
-   * closed.
-   */
-  cwd: string;
-  depth: number;
-}
-
-/**
- * Drop redirections and their targets so `>/dev/null gh pr comment` reads
- * as `gh pr comment`. Without this the operator became the "command word"
- * and a forbidden binary one token later was never inspected.
- */
-function stripRedirections(tokens: readonly string[]): string[] {
-  const kept: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    if (REDIRECT_OPERATOR.test(token)) {
-      i += 1;
-      continue;
-    }
-    if (REDIRECT_FUSED.test(token)) continue;
-    kept.push(token);
-  }
-  return kept;
-}
-
-/** Refusal reason for one shell segment, or undefined when it may run. */
-function scanSegment(
-  tokens: readonly string[],
-  context: SegmentScanContext,
+function writablePathReason(
+  raw: string,
+  cwd: string,
+  context: FenceContext,
 ): string | undefined {
-  const words = stripRedirections(tokens);
-  /** `GIT_DIR=`/`GIT_WORK_TREE=` values: git honours them like `--git-dir`. */
-  const gitEnvRepositories: string[] = [];
-  let idx = 0;
-  // Loop (not a single pass) so assignments AFTER a wrapper are skipped
-  // too: `env PATH=/x gh ...` and `env -i A=b gh ...` must still read as
-  // `gh`, not as the assignment.
-  for (;;) {
-    while (idx < words.length && ASSIGNMENT.test(words[idx])) {
-      const assignment = words[idx].match(/^(?:GIT_DIR|GIT_WORK_TREE)=(.*)$/);
-      if (assignment && assignment[1].length > 0) {
-        gitEnvRepositories.push(assignment[1]);
-      }
-      idx += 1;
-    }
-    if (idx >= words.length) return undefined;
-    const wrapper = basename(words[idx]);
-    if (!WRAPPERS.has(wrapper)) break;
-    idx += 1;
-    while (idx < words.length && words[idx].startsWith("-")) {
-      const option = words[idx];
-      idx += 1;
-      if (
-        WRAPPER_OPTIONS_WITH_VALUE.has(option) &&
-        idx < words.length &&
-        !words[idx].startsWith("-")
-      ) {
-        idx += 1;
-      }
-    }
-    if (
-      WRAPPERS_WITH_OPERAND.has(wrapper) &&
-      idx < words.length &&
-      !words[idx].startsWith("-")
-    ) {
-      idx += 1;
-    }
+  if (raw.length === 0) return "an empty path cannot be checked";
+  const root = context.writableRootReal;
+  if (root === undefined) {
+    return "no distill worktree was named, so no path is writable";
   }
-  if (idx >= words.length) return undefined;
+  const canonical = realpathDeepestAncestor(resolveToCwdLikePi(raw, cwd));
+  if (!isWithin(canonical, root)) {
+    return raw + " is outside the distill worktree " + root;
+  }
+  if (hasGitSegment(canonical)) {
+    return raw + " is inside a .git directory, which is code execution";
+  }
+  if (isNapkinDistillPath(canonical, root)) {
+    return raw + " is inside .napkin/distill, which holds the napkin shim";
+  }
+  return undefined;
+}
 
-  const word = words[idx];
-  const command = basename(word);
-  const args = words.slice(idx + 1);
-
-  // Track `cd`/`pushd` so a later segment's bare `git` is judged against the
-  // directory the agent actually moved to. `cd` with no (or an option-ish)
-  // target leaves the cwd unknown, which fails closed for gated git.
-  if (command === "cd" || command === "pushd") {
-    const target = args.find((arg) => !arg.startsWith("-"));
-    context.cwd =
-      target === undefined ? "" : path.resolve(context.cwd || ".", target);
+/** S2 for one redirection: only the write operators name a write target. */
+function redirectReason(
+  redirect: Redirect,
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
+  const operator = redirect.operator;
+  const target = redirect.target;
+  if (target === undefined) return undefined;
+  if (operator === "<<<" || operator === "<<" || operator === "<<-") {
+    // Heredoc and here-string bodies are stdin, never commands.
     return undefined;
   }
-
-  if (command === "eval") {
-    return scanCommand(args.join(" "), {
-      ...context,
-      depth: context.depth + 1,
-    });
+  if (operator === ">&" || operator === "<&") {
+    // `2>&1` duplicates a descriptor; anything else names a file.
+    if (/^[0-9]+$/.test(target.value)) return undefined;
+    return operator + " " + target.text + " does not name a file descriptor";
   }
-  if (NESTED_SHELLS.has(command)) {
-    const flagIdx = args.findIndex(
-      (arg) =>
-        arg.startsWith("-") && !arg.startsWith("--") && arg.includes("c"),
+  if (!isStaticallyResolvable(target)) {
+    return (
+      operator +
+      " " +
+      target.text +
+      " has an expansion the fence cannot resolve"
     );
-    if (flagIdx !== -1 && flagIdx + 1 < args.length) {
-      return scanCommand(args[flagIdx + 1], {
-        ...context,
-        depth: context.depth + 1,
-      });
+  }
+  if (operator === "<") return undefined;
+  if (SAFE_REDIRECT_TARGETS.has(target.value)) return undefined;
+  const reason = writablePathReason(target.value, cwd, context);
+  return reason === undefined ? undefined : operator + " " + reason;
+}
+
+/** The word values of a command, in argument order. */
+function argumentValues(command: Command): string[] {
+  return command.suffix.map((word) => word.value);
+}
+
+/**
+ * S3 grammar: everything the parser produced must be a Command, or a
+ * Pipeline / AndOr over Commands, in the foreground, with no assignment,
+ * no expansion in a command word or argument, and no statement-level
+ * redirection. Anything else fails closed.
+ */
+function grammarReason(script: Script): string | undefined {
+  for (const statement of script.commands) {
+    const reason = statementGrammarReason(statement);
+    if (reason) return reason;
+  }
+  return undefined;
+}
+
+function statementGrammarReason(statement: Statement): string | undefined {
+  if (statement.background === true) {
+    return "background jobs (`&`) are not allowed";
+  }
+  if (statement.redirects.length > 0) {
+    return "redirections on a compound statement are not allowed";
+  }
+  return nodeGrammarReason(statement.command);
+}
+
+function nodeGrammarReason(node: Node): string | undefined {
+  switch (node.type) {
+    case "Command":
+      return commandGrammarReason(node);
+    case "Pipeline": {
+      if (node.time === true) return "`time` pipelines are not allowed";
+      if (node.negated === true) return "`!` pipelines are not allowed";
+      if (node.operators.some((operator) => operator === "|&")) {
+        return "`|&` is not an allowed connector";
+      }
+      for (const peer of node.commands) {
+        const reason =
+          peer.type === "Command"
+            ? commandGrammarReason(peer)
+            : peer.type + " inside a pipeline is outside the allowed grammar";
+        if (reason) return reason;
+      }
+      return undefined;
+    }
+    case "AndOr": {
+      for (const member of node.commands) {
+        const reason =
+          member.type === "Command"
+            ? commandGrammarReason(member)
+            : member.type + " inside && / || is outside the allowed grammar";
+        if (reason) return reason;
+      }
+      return undefined;
+    }
+    default:
+      return (
+        node.type +
+        " is outside the allowed grammar (only commands, pipelines and && / || / ; are)"
+      );
+  }
+}
+
+function commandGrammarReason(command: Command): string | undefined {
+  if (command.prefix.length > 0) {
+    return "`NAME=value` assignments are not allowed (they could clear the fence)";
+  }
+  if (command.name === undefined) {
+    return "a command with no name is not allowed";
+  }
+  if (!isStaticallyResolvable(command.name)) {
+    return (
+      "the command word " +
+      command.name.text +
+      " has an expansion (${...}, a $-form or <(...)) the fence cannot resolve"
+    );
+  }
+  for (const word of command.suffix) {
+    if (!isStaticallyResolvable(word)) {
+      return (
+        "the argument " +
+        word.text +
+        " has an expansion (${...}, a $-form or <(...)) the fence cannot resolve"
+      );
+    }
+  }
+  return undefined;
+}
+
+/** Refusal helper: rule + the text the model reads + the witness subject. */
+function refuse(rule: string, subject?: string): DistillChildDecision {
+  return {
+    rule,
+    reason: DISTILL_CHILD_BLOCK_REASON + " (" + rule + ")",
+    subject,
+  };
+}
+
+const ALLOWED: DistillChildDecision = {};
+
+/** S4 zone of a directory, decided by its realpath. */
+type GitZone = "writable" | "vault" | "elsewhere";
+
+function gitZoneOf(directory: string, context: FenceContext): GitZone {
+  const canonical = realpathDeepestAncestor(directory);
+  // The git worktree zone exists only in worktree mode — the wrapper named
+  // a worktree distinct from the vault. Tmpdir mode has no git at all (the
+  // vault may not even be a repository), so only the read-only set runs
+  // there; writes are still fenced by S2, which uses W.
+  if (
+    context.writableRootReal !== undefined &&
+    context.vaultRootReal !== undefined &&
+    isWithin(canonical, context.writableRootReal)
+  ) {
+    return "writable";
+  }
+  if (
+    context.vaultRootReal !== undefined &&
+    isWithin(canonical, context.vaultRootReal)
+  ) {
+    return "vault";
+  }
+  return "elsewhere";
+}
+
+/** True when a value climbs out of its root lexically. */
+function hasTraversal(value: string): boolean {
+  return value.split(/[\\/]+/).some((segment) => segment === "..");
+}
+
+/**
+ * Split a pathspec into its magic and its path. `:(exclude)`, `:!` and
+ * `:^` only remove paths, so they cannot name a write target; anything
+ * else is checked against W like any other operand.
+ */
+function parsePathspec(
+  value: string,
+): { path: string; excludesOnly: boolean } | undefined {
+  if (value.startsWith(":(")) {
+    const close = value.indexOf(")");
+    if (close === -1) return undefined;
+    const magic = value.slice(2, close).split(",");
+    return {
+      path: value.slice(close + 1),
+      excludesOnly: magic.includes("exclude"),
+    };
+  }
+  if (value.startsWith(":!") || value.startsWith(":^")) {
+    return { path: value.slice(2), excludesOnly: true };
+  }
+  return { path: value, excludesOnly: false };
+}
+
+/** S4 for git path operands: each one must land inside W. */
+function gitPathReason(
+  value: string,
+  directory: string,
+  context: FenceContext,
+): string | undefined {
+  const parsed = parsePathspec(value);
+  if (parsed === undefined) return "the pathspec " + value + " is malformed";
+  if (parsed.excludesOnly || parsed.path.length === 0) return undefined;
+  return writablePathReason(parsed.path, directory, context);
+}
+
+/** `<D>`: push, fetch and the vault-zone checkout need it (fail closed). */
+function defaultBranchReason(context: FenceContext): string | undefined {
+  return context.defaultBranch === undefined
+    ? "NAPKIN_DISTILL_DEFAULT_BRANCH is unset, so the branch this would move is unknown"
+    : undefined;
+}
+
+/** `<B>`: the vault-zone fast-forward needs it (fail closed). */
+function branchReason(context: FenceContext): string | undefined {
+  return context.branch === undefined
+    ? "NAPKIN_DISTILL_BRANCH is unset, so the branch this would fast-forward is unknown"
+    : undefined;
+}
+
+/** Drop an optional `-q`/`--quiet` from a git argument list. */
+function withoutQuiet(args: readonly string[]): string[] {
+  return args.filter((arg) => arg !== "-q" && arg !== "--quiet");
+}
+
+/** S3: `napkin`, with its subcommand allow-set and path belts. */
+function napkinReason(args: readonly string[]): string | undefined {
+  for (const arg of args) {
+    const verb = arg.split("=")[0];
+    if (
+      NAPKIN_REFUSED_ARGUMENTS.has(arg) ||
+      NAPKIN_REFUSED_ARGUMENTS.has(verb)
+    ) {
+      return (
+        "`napkin " +
+        arg +
+        "` opens another vault or rewrites the vault's own state"
+      );
+    }
+  }
+  const subcommand = args.find((arg) => !arg.startsWith("-"));
+  if (subcommand === undefined) return "`napkin` with no subcommand";
+  if (!NAPKIN_SUBCOMMANDS.has(subcommand)) {
+    return (
+      "`napkin " +
+      subcommand +
+      "` is not in the distill child's napkin allow-list"
+    );
+  }
+  for (const arg of args) {
+    if (arg.startsWith("-")) continue;
+    if (path.isAbsolute(arg)) {
+      return (
+        "the positional " +
+        arg +
+        " is absolute; napkin paths stay vault-relative"
+      );
+    }
+    if (hasTraversal(arg)) {
+      return "the positional " + arg + " climbs out with '..'";
+    }
+  }
+  return undefined;
+}
+
+/** S3: read-only text tools, plus the per-binary option rules. */
+function readOnlyToolReason(
+  name: string,
+  args: readonly string[],
+): string | undefined {
+  const rule = READ_ONLY_TOOL_OPTION_RULES[name];
+  if (rule !== undefined) {
+    for (const arg of args) {
+      const reason = rule(arg);
+      if (reason) return reason;
+    }
+  }
+  if (name === "uniq") {
+    const operands = args.filter((arg) => !arg.startsWith("-"));
+    if (operands.length > 1) {
+      return "`uniq` takes one input; its second operand is an output file";
+    }
+  }
+  return undefined;
+}
+
+/** S2/S3: mkdir, touch, cp, mv, rm — every operand inside W. */
+function fileCommandReason(
+  name: string,
+  args: readonly string[],
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
+  const allowed = FILE_COMMAND_FLAGS[name] ?? new Set<string>();
+  const refused = FILE_COMMAND_REFUSED_FLAGS[name] ?? new Set<string>();
+  const operands: string[] = [];
+  let consumesNext = false;
+  for (const arg of args) {
+    if (consumesNext) {
+      // The value of an option that takes one (mkdir -m, touch -d, ...).
+      consumesNext = false;
+      continue;
+    }
+    if (arg === "--") continue;
+    if (arg.startsWith("-") && arg.length > 1) {
+      if (refused.has(arg)) {
+        return "`" + name + " " + arg + "` creates a link, not a copy";
+      }
+      if (!allowed.has(arg)) {
+        return "`" + name + " " + arg + "` is not an allowed option";
+      }
+      if (/^(-m|-r|-d|-t)$/.test(arg)) consumesNext = true;
+      continue;
+    }
+    operands.push(arg);
+  }
+  if (operands.length === 0) return "`" + name + "` with no path operand";
+  for (const operand of operands) {
+    const reason = writablePathReason(operand, cwd, context);
+    if (reason) return reason;
+    const root = context.writableRootReal;
+    if (name === "rm" && root !== undefined) {
+      if (realpathDeepestAncestor(resolveToCwdLikePi(operand, cwd)) === root) {
+        return "`rm` may not target the worktree root itself";
+      }
+    }
+  }
+  return undefined;
+}
+
+/** S3: cd and pushd, the only commands that move the tracked cwd. */
+function directoryChangeReason(
+  name: string,
+  args: readonly string[],
+): string | undefined {
+  if (args.some((arg) => arg.startsWith("-"))) {
+    return (
+      "`" +
+      name +
+      "` with options (including `cd -`) is not tracked; name a directory"
+    );
+  }
+  const operands = args.filter((arg) => !arg.startsWith("-"));
+  if (operands.length > 1) {
+    return "`" + name + "` with more than one directory is not tracked";
+  }
+  if (name === "pushd" && operands.length === 0) {
+    return "`pushd` with no target rotates the directory stack, which the fence cannot track";
+  }
+  return undefined;
+}
+
+/** S4: the read-only git subcommands, with the flags that write or exec. */
+function readOnlyGitReason(
+  subcommand: string,
+  rest: readonly string[],
+): string | undefined {
+  for (const arg of rest) {
+    for (const refused of GIT_REFUSED_OPTIONS) {
+      if (refused.test(arg)) {
+        return "`git " + subcommand + " " + arg + "` writes or executes";
+      }
+    }
+  }
+  return undefined;
+}
+
+/** S4: `branch` is read-only only as `--show-current` or `--list`. */
+function gitBranchReason(rest: readonly string[]): string | undefined {
+  if (rest.length === 0) {
+    return "`git branch` with no flags creates or renames branches";
+  }
+  for (const arg of rest) {
+    if (arg !== "--show-current" && arg !== "--list") {
+      return "`git branch " + arg + "` is not a read of the branch list";
+    }
+  }
+  return undefined;
+}
+
+/** S4: `remote` is read-only only as `get-url <name>`. */
+function gitRemoteReason(rest: readonly string[]): string | undefined {
+  if (rest.length !== 2 || rest[0] !== "get-url") {
+    return "`git remote` is only allowed as `remote get-url <name>`";
+  }
+  return undefined;
+}
+
+/** S4: the worktree zone's mutating shapes. */
+function worktreeZoneGitReason(
+  subcommand: string,
+  rest: readonly string[],
+  directory: string,
+  context: FenceContext,
+): string | undefined {
+  switch (subcommand) {
+    case "add": {
+      const paths: string[] = [];
+      let sawSeparator = false;
+      for (const arg of rest) {
+        if (arg === "--") {
+          sawSeparator = true;
+          continue;
+        }
+        if (!sawSeparator && arg.startsWith("-")) {
+          if (!GIT_ADD_FLAGS.has(arg)) {
+            return "`git add " + arg + "` is not an allowed option";
+          }
+          continue;
+        }
+        paths.push(arg);
+      }
+      if (paths.length === 0) return "`git add` with no path";
+      for (const operand of paths) {
+        const reason = gitPathReason(operand, directory, context);
+        if (reason) return reason;
+      }
+      return undefined;
+    }
+    case "commit": {
+      let consumedMessage = false;
+      for (const arg of rest) {
+        if (consumedMessage) {
+          consumedMessage = false;
+          continue;
+        }
+        if (arg === "-m" || arg === "--message") {
+          consumedMessage = true;
+          continue;
+        }
+        if (arg.startsWith("--message=")) continue;
+        if (!GIT_COMMIT_FLAGS.has(arg)) {
+          return "`git commit " + arg + "` is not an allowed option";
+        }
+      }
+      return undefined;
+    }
+    case "merge": {
+      const refs: string[] = [];
+      for (const arg of rest) {
+        if (arg.startsWith("-")) {
+          if (!GIT_MERGE_FLAGS.has(arg)) {
+            return "`git merge " + arg + "` is not an allowed option";
+          }
+          continue;
+        }
+        refs.push(arg);
+      }
+      if (refs.length > 1) return "`git merge` takes one ref";
+      return undefined;
+    }
+    case "reset": {
+      const refs: string[] = [];
+      const paths: string[] = [];
+      let sawSeparator = false;
+      for (const arg of rest) {
+        if (arg === "--") {
+          sawSeparator = true;
+          continue;
+        }
+        if (sawSeparator) {
+          paths.push(arg);
+          continue;
+        }
+        if (arg.startsWith("-")) {
+          if (!GIT_RESET_FLAGS.has(arg)) {
+            return (
+              "`git reset " +
+              arg +
+              "` is not an allowed mode (`--mixed`, `--soft`, `-q`)"
+            );
+          }
+          continue;
+        }
+        refs.push(arg);
+      }
+      if (refs.length === 0) {
+        return "`git reset` needs an explicit commit";
+      }
+      if (refs.length > 1) return "`git reset` takes one commit";
+      for (const operand of paths) {
+        const reason = gitPathReason(operand, directory, context);
+        if (reason) return reason;
+      }
+      return undefined;
+    }
+    case "rm":
+    case "mv":
+    case "restore": {
+      const paths: string[] = [];
+      let sawSeparator = false;
+      for (const arg of rest) {
+        if (arg === "--") {
+          sawSeparator = true;
+          continue;
+        }
+        if (!sawSeparator && arg.startsWith("-")) continue;
+        paths.push(arg);
+      }
+      if (paths.length === 0) return "`git " + subcommand + "` with no path";
+      for (const operand of paths) {
+        const reason = gitPathReason(operand, directory, context);
+        if (reason) return reason;
+      }
+      return undefined;
+    }
+    case "checkout": {
+      const separator = rest.indexOf("--");
+      if (separator === -1) {
+        return "`git checkout` is only allowed as `checkout [--ours|--theirs] -- <paths>`";
+      }
+      for (const arg of rest.slice(0, separator)) {
+        if (arg !== "--ours" && arg !== "--theirs") {
+          return "`git checkout " + arg + "` is not a path restore";
+        }
+      }
+      const paths = rest.slice(separator + 1);
+      if (paths.length === 0) return "`git checkout --` with no path";
+      for (const operand of paths) {
+        const reason = gitPathReason(operand, directory, context);
+        if (reason) return reason;
+      }
+      return undefined;
+    }
+    case "fetch": {
+      const missing = defaultBranchReason(context);
+      if (missing) return missing;
+      const trimmed = withoutQuiet(rest);
+      if (
+        trimmed.length !== 2 ||
+        trimmed[0] !== "origin" ||
+        trimmed[1] !== context.defaultBranch
+      ) {
+        return (
+          "`git fetch` is only allowed as `fetch origin " +
+          String(context.defaultBranch) +
+          "`"
+        );
+      }
+      return undefined;
+    }
+    case "push": {
+      const missing = defaultBranchReason(context);
+      if (missing) return missing;
+      const trimmed = withoutQuiet(rest);
+      if (
+        trimmed.length !== 2 ||
+        trimmed[0] !== "origin" ||
+        trimmed[1] !== "HEAD:" + String(context.defaultBranch)
+      ) {
+        return (
+          "`git push` is only allowed as `push origin HEAD:" +
+          String(context.defaultBranch) +
+          "`"
+        );
+      }
+      return undefined;
+    }
+    case "remote":
+      return gitRemoteReason(rest);
+    default:
+      return (
+        "`git " + subcommand + "` is outside the worktree zone's allow-list"
+      );
+  }
+}
+
+/** S4: the vault zone allows the read-only set plus the no-origin pair. */
+function vaultZoneGitReason(
+  subcommand: string,
+  rest: readonly string[],
+  context: FenceContext,
+): string | undefined {
+  if (subcommand === "checkout") {
+    const missing = defaultBranchReason(context);
+    if (missing) return missing;
+    if (rest.length !== 1 || rest[0] !== context.defaultBranch) {
+      return (
+        "`git checkout` in the vault is only allowed as `checkout " +
+        String(context.defaultBranch) +
+        "`"
+      );
     }
     return undefined;
   }
-  if (FORBIDDEN_BINARIES.has(command)) {
-    return `\`${command}\` acts outside the vault (no GitHub, no systemd)`;
+  if (subcommand === "merge") {
+    // The pair is atomic: the fast-forward only lands the two commits the
+    // rebuild put on <D>, so it needs <D> as much as <B>.
+    const missing = branchReason(context) ?? defaultBranchReason(context);
+    if (missing) return missing;
+    if (
+      rest.length !== 2 ||
+      rest[0] !== "--ff-only" ||
+      rest[1] !== context.branch
+    ) {
+      return (
+        "`git merge` in the vault is only allowed as `merge --ff-only " +
+        String(context.branch) +
+        "`"
+      );
+    }
+    return undefined;
   }
-  if (command === "curl" || command === "wget") {
-    return scanHttpCommand(command, args);
-  }
-  if (command === "git") {
-    return scanGitCommand(args, context, gitEnvRepositories);
-  }
-  return undefined;
+  return (
+    "`git " +
+    subcommand +
+    "` in the vault is refused: the vault is read-only apart from the no-origin `checkout <default>` + `merge --ff-only <branch>` pair"
+  );
 }
 
-/** Refusal reason for a whole command line, or undefined when it may run. */
-export function bashCommandBlockReason(
-  command: string,
-  options: { roots?: readonly string[]; cwd?: string } = {},
-): string | undefined {
-  const context: SegmentScanContext = {
-    roots: options.roots ?? [],
-    cwd: options.cwd && options.cwd.length > 0 ? path.resolve(options.cwd) : "",
-    depth: 0,
-  };
-  return scanCommand(command, context);
-}
-
-function scanCommand(
-  command: string,
-  context: SegmentScanContext,
-): string | undefined {
-  if (context.depth > MAX_NESTING_DEPTH) {
-    return "nested shell deeper than the fence allows";
-  }
-  let cwd = context.cwd;
-  for (const tokens of splitShellSegments(command)) {
-    const segmentContext: SegmentScanContext = { ...context, cwd };
-    const reason = scanSegment(tokens, segmentContext);
-    if (reason) return reason;
-    cwd = segmentContext.cwd;
-  }
-  return undefined;
-}
-
-/**
- * curl/wget fence: reading is vault-adjacent work, writing is acting on
- * the world. A request whose method is not HEAD/GET is refused.
- */
-function scanHttpCommand(
-  command: "curl" | "wget",
+/** S4: one git invocation. `directory` is the tracked shell cwd. */
+function gitReason(
   args: readonly string[],
+  directory: string,
+  context: FenceContext,
 ): string | undefined {
-  let explicitMethod: string | undefined;
-  let writes = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (command === "curl") {
-      if (arg === "-X" || arg === "--request") {
-        const value = args[i + 1];
-        if (value !== undefined) {
-          explicitMethod = value.toUpperCase();
-          i += 1;
-        }
-        continue;
-      }
-      if (arg.startsWith("--request=")) {
-        explicitMethod = arg.slice("--request=".length).toUpperCase();
-        continue;
-      }
-      if (arg.startsWith("-X") && arg.length > 2) {
-        explicitMethod = arg.slice(2).toUpperCase();
-        continue;
-      }
-      if (CURL_BODY_FLAGS.has(arg)) {
-        writes = true;
-        continue;
-      }
-      if (/^(--data|--json|--form|--upload-file)(=|$)/.test(arg)) {
-        writes = true;
-      }
-      continue;
-    }
-    if (arg === "--method") {
-      const value = args[i + 1];
-      if (value !== undefined) {
-        explicitMethod = value.toUpperCase();
-        i += 1;
-      }
-      continue;
-    }
-    if (arg.startsWith("--method=")) {
-      explicitMethod = arg.slice("--method=".length).toUpperCase();
-      continue;
-    }
-    if (WGET_WRITE_FLAGS.has(arg)) {
-      writes = true;
-      continue;
-    }
-    if (/^(--post-data|--post-file|--body-data|--body-file)=/.test(arg)) {
-      writes = true;
-    }
-  }
-  const method = explicitMethod ?? (writes ? "POST" : "GET");
-  if (SAFE_HTTP_METHODS.has(method)) return undefined;
-  return `HTTP ${method} through \`${command}\` is not vault work`;
-}
-
-/**
- * git fence: `push`, `commit`, `merge` and `reset` mutate a repository,
- * so the repository they run against — `-C <dir>` (cumulative, as git
- * resolves it) or the shell cwd — must sit inside the worktree or the
- * vault. Nothing else is gated: `add`, `fetch` and `status` stay open so
- * the steps 7-9 integration keeps working.
- */
-function scanGitCommand(
-  args: readonly string[],
-  context: SegmentScanContext,
-  /**
-   * Repository paths the segment named through `GIT_DIR=`/`GIT_WORK_TREE=`
-   * assignments. `git` honours them, so they are judged like `-C`.
-   */
-  envRepositories: readonly string[] = [],
-): string | undefined {
-  let repository = context.cwd.length > 0 ? context.cwd : undefined;
-  const resolveAgainstRepository = (value: string): string =>
-    repository ? path.resolve(repository, value) : path.resolve(value);
-  /** Every directory whose repository or worktree this command would mutate. */
-  const targets: string[] = [];
-  /**
-   * An explicit `--git-dir`/`GIT_DIR` names the repository; the cwd stops
-   * being one. Without it the cwd (or the `-C` dir) still is.
-   */
-  let hasExplicitGitDir = false;
-
-  let idx = 0;
-  while (idx < args.length) {
-    const arg = args[idx];
+  let resolvedDirectory = directory;
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index];
     if (arg === "-C") {
-      const value = args[idx + 1];
-      if (value !== undefined) {
-        repository = resolveAgainstRepository(value);
-        idx += 2;
-        continue;
-      }
-      idx += 1;
+      const value = args[index + 1];
+      if (value === undefined) return "`git -C` with no directory";
+      resolvedDirectory = path.resolve(resolvedDirectory, value);
+      index += 2;
       continue;
     }
     if (arg.startsWith("-C") && arg.length > 2) {
-      repository = resolveAgainstRepository(arg.slice(2));
-      idx += 1;
-      continue;
-    }
-    if (arg === "--git-dir" || arg === "--work-tree") {
-      const value = args[idx + 1];
-      if (value !== undefined) targets.push(resolveAgainstRepository(value));
-      if (arg === "--git-dir") hasExplicitGitDir = true;
-      idx += 2;
-      continue;
-    }
-    if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
-      targets.push(resolveAgainstRepository(arg.slice(arg.indexOf("=") + 1)));
-      if (arg.startsWith("--git-dir=")) hasExplicitGitDir = true;
-      idx += 1;
-      continue;
-    }
-    if (arg === "-c") {
-      idx += 2;
+      resolvedDirectory = path.resolve(resolvedDirectory, arg.slice(2));
+      index += 1;
       continue;
     }
     if (arg.startsWith("-")) {
-      idx += 1;
-      continue;
+      return "`git " + arg + "` is not an allowed global option (only -C)";
     }
     break;
   }
-  const subcommand = args[idx];
-  if (!subcommand || !GATED_GIT_SUBCOMMANDS.has(subcommand)) return undefined;
+  const subcommand = args[index];
+  if (subcommand === undefined) return "`git` with no subcommand";
+  const rest = args.slice(index + 1);
 
-  for (const value of envRepositories) {
-    targets.push(resolveAgainstRepository(value));
-    hasExplicitGitDir = true;
+  for (const arg of rest) {
+    for (const refused of GIT_REFUSED_OPTIONS) {
+      if (refused.test(arg)) {
+        return "`git " + subcommand + " " + arg + "` writes or executes";
+      }
+    }
   }
-  if (!hasExplicitGitDir && repository) targets.push(repository);
-  if (targets.length === 0) {
-    return `\`git ${subcommand}\` with no resolvable working directory`;
+  if (GIT_REFUSED_SUBCOMMANDS.has(subcommand)) {
+    return (
+      "`git " +
+      subcommand +
+      "` is refused in every zone (it moves refs or runs commands)"
+    );
   }
-  const outside = targets.find(
-    (target) => !context.roots.some((root) => isWithin(target, root)),
-  );
-  if (outside === undefined) return undefined;
-  return `\`git ${subcommand}\` targets ${outside}, outside the distill worktree and the vault`;
+  if (GIT_READ_ONLY_SUBCOMMANDS.has(subcommand)) {
+    return readOnlyGitReason(subcommand, rest);
+  }
+  if (subcommand === "branch") return gitBranchReason(rest);
+  if (subcommand === "remote") {
+    if (rest[0] !== "get-url") {
+      return "`git remote` is only allowed as `remote get-url <name>`";
+    }
+    return gitRemoteReason(rest);
+  }
+
+  const zone = gitZoneOf(resolvedDirectory, context);
+  if (zone === "vault") return vaultZoneGitReason(subcommand, rest, context);
+  if (zone === "elsewhere") {
+    return (
+      "`git " +
+      subcommand +
+      "` at " +
+      resolvedDirectory +
+      " is outside the distill worktree; only the read-only git set runs there"
+    );
+  }
+  return worktreeZoneGitReason(subcommand, rest, resolvedDirectory, context);
 }
 
-/** True when a tool name is vault-only. */
-export function isDistillChildToolAllowed(toolName: string): boolean {
-  if (ALLOWED_TOOL_NAMES.has(toolName)) return true;
-  return ALLOWED_TOOL_PREFIXES.some((prefix) => toolName.startsWith(prefix));
+/** S3/S4: one command, judged where it actually runs. */
+function commandReason(
+  ref: CommandRef,
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
+  const command = ref.node;
+  for (const redirect of command.redirects) {
+    const reason = redirectReason(redirect, cwd, context);
+    if (reason) return reason;
+  }
+  const name = getBasename(ref);
+  const args = argumentValues(command);
+
+  if (name === "cd" || name === "pushd") {
+    return directoryChangeReason(name, args);
+  }
+  if (name === "napkin") return napkinReason(args);
+  if (name === "git") return gitReason(args, cwd, context);
+  if (READ_ONLY_TOOLS.has(name)) return readOnlyToolReason(name, args);
+  if (
+    name === "mkdir" ||
+    name === "touch" ||
+    name === "cp" ||
+    name === "mv" ||
+    name === "rm"
+  ) {
+    return fileCommandReason(name, args, cwd, context);
+  }
+  return "`" + name + "` is not in the distill child's allow-list";
+}
+
+/**
+ * Judge a bash command line. Parsed with unbash, walked with
+ * @cad0p/unbash-walker, allowed only when every command sits in S3's
+ * grammar and S4's zone rules. Returns the refusal rule or undefined.
+ */
+export function bashCommandBlockReason(
+  command: string,
+  options: { fence: DistillChildFence; cwd?: string },
+): string | undefined {
+  const context = toContext(options.fence);
+  const cwd =
+    options.cwd === undefined || options.cwd.length === 0
+      ? undefined
+      : path.resolve(options.cwd);
+  if (cwd === undefined) return "the shell has no working directory to judge";
+
+  let script: Script;
+  try {
+    script = parse(command);
+  } catch (error) {
+    return (
+      "the command line could not be parsed (" + (error as Error).message + ")"
+    );
+  }
+  const parseErrors = (
+    script as Script & { errors?: readonly { message: string }[] }
+  ).errors;
+  if (parseErrors !== undefined && parseErrors.length > 0) {
+    return (
+      "the command line could not be parsed (" + parseErrors[0].message + ")"
+    );
+  }
+  if (script.commands.length === 0) return undefined;
+
+  const grammar = grammarReason(script);
+  if (grammar) return grammar;
+
+  const refs = extractAllCommandsFromAST(script, command);
+  const state = walk<{ cwd: string; env: EnvState }>(
+    script,
+    { cwd, env: new Map<string, string>([["HOME", os.homedir()]]) },
+    { cwd: DISTILL_CWD_TRACKER, env: envTracker },
+    refs,
+  );
+  for (const ref of refs) {
+    const snapshot = state.get(ref);
+    const commandCwd = snapshot === undefined ? undefined : snapshot.cwd;
+    if (commandCwd === undefined || commandCwd === cwdTracker.unknown) {
+      return (
+        formatCommand(ref) + " runs in a directory the fence cannot resolve"
+      );
+    }
+    const reason = commandReason(ref, commandCwd, context);
+    if (reason) return reason;
+  }
+  return undefined;
+}
+
+/** Judge the tools that name a path instead of a command line (S2). */
+function toolPathReason(
+  raw: unknown,
+  ctx: { cwd?: string } | undefined,
+  context: FenceContext,
+): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return "the call names no path";
+  }
+  const cwd =
+    ctx === undefined || ctx.cwd === undefined || ctx.cwd.length === 0
+      ? undefined
+      : path.resolve(ctx.cwd);
+  if (cwd === undefined) return "the session has no working directory";
+  return writablePathReason(raw, cwd, context);
+}
+
+/** The bash command line a tool call carries, if any. */
+function bashCommandOf(input: unknown): string | undefined {
+  const candidate = input as { command?: unknown } | undefined;
+  const command = candidate === undefined ? undefined : candidate.command;
+  return typeof command === "string" ? command : undefined;
 }
 
 /**
  * Decide one tool call. Pure: no env read, no I/O — the caller passes the
- * roots it resolved from the spawn environment. Returns the block result
- * for a refusal, `undefined` to let the call through.
+ * fence it snapshotted from the spawn environment. The decision carries
+ * the rule for the witness log and the reason for the model.
+ */
+export function evaluateDistillChildCall(
+  event: Pick<ToolCallEvent, "toolName" | "input">,
+  ctx: { cwd?: string } | undefined,
+  fence: DistillChildFence,
+): DistillChildDecision {
+  if (!isDistillChildToolAllowed(event.toolName)) {
+    return {
+      rule:
+        "the tool " +
+        event.toolName +
+        " is not in the distill child's allow-list",
+      reason: DISTILL_CHILD_BLOCK_REASON,
+    };
+  }
+  const context = toContext(fence);
+
+  if (event.toolName === "write" || event.toolName === "edit") {
+    const input = event.input as { path?: unknown; file_path?: unknown };
+    const raw = input.path ?? input.file_path;
+    const reason = toolPathReason(raw, ctx, context);
+    if (reason === undefined) return ALLOWED;
+    return refuse(
+      event.toolName + ": " + reason,
+      typeof raw === "string" ? raw : "",
+    );
+  }
+
+  if (event.toolName !== "bash") return ALLOWED;
+
+  const command = bashCommandOf(event.input);
+  if (command === undefined || command.length === 0) {
+    return refuse("bash: the call carries no command");
+  }
+  const reason = bashCommandBlockReason(command, {
+    fence,
+    cwd: ctx === undefined ? undefined : ctx.cwd,
+  });
+  if (reason === undefined) return ALLOWED;
+  return refuse(reason, command);
+}
+
+/**
+ * The `{ block, reason }` shape pi's hook returns, for callers that do not
+ * need the rule. Kept beside the structured decision so tests and the hook
+ * cannot drift.
  */
 export function evaluateDistillChildToolCall(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: { cwd?: string } | undefined,
-  roots: readonly string[],
+  fence: DistillChildFence,
 ): ToolCallEventResult | undefined {
-  if (!isDistillChildToolAllowed(event.toolName)) {
-    return { block: true, reason: DISTILL_CHILD_BLOCK_REASON };
+  const decision = evaluateDistillChildCall(event, ctx, fence);
+  if (decision.rule === undefined || decision.reason === undefined) {
+    return undefined;
   }
-  if (event.toolName !== "bash") return undefined;
+  return { block: true, reason: decision.reason };
+}
 
-  const input = event.input as { command?: unknown };
-  if (typeof input.command !== "string" || input.command.length === 0) {
-    return { block: true, reason: DISTILL_CHILD_BLOCK_REASON };
-  }
-  const reason = bashCommandBlockReason(input.command, {
-    roots,
-    cwd: ctx?.cwd,
-  });
-  if (!reason) return undefined;
-  return {
-    block: true,
-    reason: `${DISTILL_CHILD_BLOCK_REASON} (${reason})`,
-  };
+/** One witness line: ISO time, tool, rule, and a command prefix. */
+export function formatDistillChildRefusalLine(
+  toolName: string,
+  rule: string,
+  subject: string | undefined,
+  now: Date = new Date(),
+): string {
+  const command =
+    subject === undefined
+      ? ""
+      : subject.replace(/\s+/g, " ").trim().slice(0, 200);
+  return (
+    now.toISOString() + "\t" + toolName + "\t" + rule + "\t" + command + "\n"
+  );
 }
 
 /**
- * Register the fence on a tool_call hook. Registered in EVERY session of
- * the process (the hook is cheap and the flag is read per call), so the
- * parent is untouched when the env flag is absent and the child is fenced
- * from its very first tool call — not only after `session_start`, which a
- * distill child returns early from.
+ * Append one refusal to `$NAPKIN_DISTILL_ERROR_DIR/child-refusals.log`
+ * (V17). The handler stays pure: only the registration side writes, and a
+ * write failure never changes the fence's answer. With no dir named,
+ * nothing is written and no file is created.
  */
-export function registerDistillChildGuard(pi: ExtensionAPI): void {
-  pi.on("tool_call", (event, ctx) => distillChildGuardHandler(event, ctx));
+export function appendDistillChildRefusal(
+  errorDir: string | undefined,
+  entry: { toolName: string; rule: string; subject?: string },
+  now: Date = new Date(),
+): void {
+  if (errorDir === undefined || errorDir.length === 0) return;
+  try {
+    fs.mkdirSync(errorDir, { recursive: true });
+    fs.appendFileSync(
+      path.join(errorDir, DISTILL_CHILD_REFUSALS_FILE),
+      formatDistillChildRefusalLine(
+        entry.toolName,
+        entry.rule,
+        entry.subject,
+        now,
+      ),
+    );
+  } catch {
+    // The witness is diagnostic: it must never break the fence.
+  }
 }
 
 /**
- * The hook body, exported so tests can drive it without an ExtensionAPI.
- * Reads the flag and roots at CALL time from `env` (default
- * `process.env`), which is what makes "flag unset -> nothing blocked" true
- * for the parent and every unrelated session.
+ * Register the fence on a tool_call hook. The flag, the roots and the
+ * witness dir are snapshotted ONCE here (S5): clearing `process.env`
+ * later cannot unfence the child, and the parent — whose snapshot says it
+ * is not a distill child — is untouched.
+ */
+export function registerDistillChildGuard(
+  pi: ExtensionAPI,
+  options: { env?: NodeJS.ProcessEnv } = {},
+): void {
+  const snapshot = snapshotDistillChildEnv(options.env ?? process.env);
+  pi.on("tool_call", (event, ctx) => {
+    if (!snapshot.isChild) return undefined;
+    const decision = evaluateDistillChildCall(
+      event,
+      ctx ?? undefined,
+      snapshot.fence,
+    );
+    if (decision.rule === undefined) return undefined;
+    appendDistillChildRefusal(snapshot.errorDir, {
+      toolName: event.toolName,
+      rule: decision.rule,
+      subject: decision.subject,
+    });
+    return { block: true, reason: decision.reason };
+  });
+}
+
+/**
+ * The hook body without registration or witness, exported so tests can
+ * drive it directly. Reads the flag and the fence from `env` (default
+ * `process.env`); pure otherwise.
  */
 export function distillChildGuardHandler(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | { cwd?: string } | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): ToolCallEventResult | undefined {
-  if (!isDistillChild(env)) return undefined;
-  return evaluateDistillChildToolCall(
-    event,
-    ctx ?? undefined,
-    resolveDistillChildRoots(env),
-  );
+  const snapshot = snapshotDistillChildEnv(env);
+  if (!snapshot.isChild) return undefined;
+  return evaluateDistillChildToolCall(event, ctx ?? undefined, snapshot.fence);
 }
