@@ -109,6 +109,13 @@
 #
 # Environment:
 #   NAPKIN_DISTILL_NO_RECURSE=1  exported so the nested `pi` won't auto-distill
+#   NAPKIN_DISTILL_WORKTREE      absolute path to <worktree>, set on the child
+#                                `pi` invocation only. The distill extension's
+#                                tool_call fence (#111) treats it as one of the
+#                                two roots the child may act on.
+#   NAPKIN_DISTILL_VAULT         absolute path to <vault>, same fence: the only
+#                                other root the child may reach (no-origin
+#                                fast-forward fallback in step 8).
 #
 # Testing hooks:
 #   NAPKIN_DISTILL_PI_BIN        path to a stub `pi` binary (integration tests).
@@ -1244,7 +1251,15 @@ if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
   #
   # TIMEOUT_BIN is detected at wrapper start (resolves to either
   # `timeout` on Linux or `gtimeout` on macOS-with-Homebrew-coreutils).
+  # NAPKIN_DISTILL_WORKTREE / NAPKIN_DISTILL_VAULT name the only two trees
+  # the child may act on (#111). The distill extension's tool_call fence
+  # reads them to decide whether a git/HTTP/systemd command stays inside
+  # the distill's own worktree or the vault it distills into; without them
+  # the fence fails closed. Both are paths this wrapper already received
+  # as argv (arg 2 vault, arg 3 worktree).
   NAPKIN_DISTILL_NO_RECURSE=1 \
+    NAPKIN_DISTILL_WORKTREE="$WORKTREE" \
+    NAPKIN_DISTILL_VAULT="$VAULT" \
     "$TIMEOUT_BIN" --foreground -k "$TIMEOUT_KILL_GRACE_SECS" "$MAX_DURATION_SECS" \
       "$PI_BIN" "${pi_args[@]}" > /dev/null 2> "$pi_stderr" || AGENT_RC=$?
   # Write stderr to error log on non-zero exit so post-mortem inspection

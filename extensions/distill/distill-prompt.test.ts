@@ -263,6 +263,19 @@ describe("distill-prompt.md — content invariants", () => {
     expect(template.length).toBeGreaterThan(0);
   });
 
+  test("template opens with the copy-not-yours paragraph (#111)", () => {
+    // A distill child is a full agent running on a FORK of the parent
+    // session, so it reads the parent's transcript — pending instructions,
+    // ticks and timers included — as if it were its own. Before anything
+    // else the prompt must say that the conversation is a copy it does not
+    // own and that the distill is its only task.
+    const firstParagraph = template.split("\n\n")[0];
+    expect(firstParagraph).toMatch(/copy of another live session/i);
+    expect(firstParagraph).toMatch(/do not continue it/i);
+    expect(firstParagraph).toMatch(/heartbeat, tick or timer/i);
+    expect(firstParagraph).toMatch(/only task is the distill below/i);
+  });
+
   test("template contains all 4 required placeholders", () => {
     expect(template).toContain("{{worktreePath}}");
     expect(template).toContain("{{vaultPath}}");
