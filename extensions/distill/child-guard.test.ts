@@ -236,6 +236,20 @@ describe("bash fence — git mutations stay inside the owned trees", () => {
     expect(blockReason(`git -C ${ELSEWHERE} -C ../../etc push`)).toBeDefined();
   });
 
+  test("--git-dir/--work-tree and GIT_DIR= are judged like -C", () => {
+    expect(blockReason(`git --git-dir=${ELSEWHERE}/.git push`)).toBeDefined();
+    expect(
+      blockReason(`git --work-tree=${ELSEWHERE} commit -m x`),
+    ).toBeDefined();
+    expect(blockReason(`GIT_DIR=${ELSEWHERE}/.git git push`)).toBeDefined();
+    expect(
+      blockReason(`GIT_DIR=${WORKTREE}/.git git commit -m x`),
+    ).toBeUndefined();
+    expect(
+      blockReason(`git --git-dir=${VAULT}/.git push origin HEAD:main`),
+    ).toBeUndefined();
+  });
+
   test("add/fetch/status are not gated (steps 7-9 need them)", () => {
     expect(blockReason(`git -C ${ELSEWHERE} add -A`)).toBeUndefined();
     expect(

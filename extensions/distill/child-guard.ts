@@ -22,6 +22,15 @@
  * agents, timers, heartbeats, tree navigation, MCP tools, codemode and
  * anything a codemode script calls) is refused.
  *
+ * Stated boundary: this is a command-shape fence, not a sandbox. It reads
+ * one command line — quotes, redirections, env assignments, launchers,
+ * `cd` and nested `bash -c`/`eval` included — and does not try to follow
+ * what an arbitrary interpreter does with a string (`python3 -c
+ * "os.system(...)"`), a script on disk, or a command substitution in
+ * command position (`$(which gh) pr comment`). Those need a real sandbox;
+ * the point here is that a distill child cannot stumble into acting as its
+ * parent, which is what #111 measured.
+ *
  * Paths come from the wrapper, which already knows them and hands them to
  * the child on the `pi` invocation: `NAPKIN_DISTILL_WORKTREE` (the
  * per-distill worktree where steps 1-8 write) and `NAPKIN_DISTILL_VAULT`
@@ -344,12 +353,20 @@ function scanSegment(
   context: SegmentScanContext,
 ): string | undefined {
   const words = stripRedirections(tokens);
+  /** `GIT_DIR=`/`GIT_WORK_TREE=` values: git honours them like `--git-dir`. */
+  const gitEnvRepositories: string[] = [];
   let idx = 0;
   // Loop (not a single pass) so assignments AFTER a wrapper are skipped
   // too: `env PATH=/x gh ...` and `env -i A=b gh ...` must still read as
   // `gh`, not as the assignment.
   for (;;) {
-    while (idx < words.length && ASSIGNMENT.test(words[idx])) idx += 1;
+    while (idx < words.length && ASSIGNMENT.test(words[idx])) {
+      const assignment = words[idx].match(/^(?:GIT_DIR|GIT_WORK_TREE)=(.*)$/);
+      if (assignment && assignment[1].length > 0) {
+        gitEnvRepositories.push(assignment[1]);
+      }
+      idx += 1;
+    }
     if (idx >= words.length) return undefined;
     const wrapper = basename(words[idx]);
     if (!WRAPPERS.has(wrapper)) break;
@@ -415,7 +432,7 @@ function scanSegment(
     return scanHttpCommand(command, args);
   }
   if (command === "git") {
-    return scanGitCommand(args, context);
+    return scanGitCommand(args, context, gitEnvRepositories);
   }
   return undefined;
 }
@@ -523,17 +540,30 @@ function scanHttpCommand(
 function scanGitCommand(
   args: readonly string[],
   context: SegmentScanContext,
+  /**
+   * Repository paths the segment named through `GIT_DIR=`/`GIT_WORK_TREE=`
+   * assignments. `git` honours them, so they are judged like `-C`.
+   */
+  envRepositories: readonly string[] = [],
 ): string | undefined {
   let repository = context.cwd.length > 0 ? context.cwd : undefined;
+  const resolveAgainstRepository = (value: string): string =>
+    repository ? path.resolve(repository, value) : path.resolve(value);
+  /** Every directory whose repository or worktree this command would mutate. */
+  const targets: string[] = [];
+  /**
+   * An explicit `--git-dir`/`GIT_DIR` names the repository; the cwd stops
+   * being one. Without it the cwd (or the `-C` dir) still is.
+   */
+  let hasExplicitGitDir = false;
+
   let idx = 0;
   while (idx < args.length) {
     const arg = args[idx];
     if (arg === "-C") {
       const value = args[idx + 1];
       if (value !== undefined) {
-        repository = repository
-          ? path.resolve(repository, value)
-          : path.resolve(value);
+        repository = resolveAgainstRepository(value);
         idx += 2;
         continue;
       }
@@ -541,19 +571,25 @@ function scanGitCommand(
       continue;
     }
     if (arg.startsWith("-C") && arg.length > 2) {
-      const value = arg.slice(2);
-      repository = repository
-        ? path.resolve(repository, value)
-        : path.resolve(value);
+      repository = resolveAgainstRepository(arg.slice(2));
       idx += 1;
       continue;
     }
-    if (arg === "-c" || arg === "--git-dir" || arg === "--work-tree") {
+    if (arg === "--git-dir" || arg === "--work-tree") {
+      const value = args[idx + 1];
+      if (value !== undefined) targets.push(resolveAgainstRepository(value));
+      if (arg === "--git-dir") hasExplicitGitDir = true;
       idx += 2;
       continue;
     }
     if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
+      targets.push(resolveAgainstRepository(arg.slice(arg.indexOf("=") + 1)));
+      if (arg.startsWith("--git-dir=")) hasExplicitGitDir = true;
       idx += 1;
+      continue;
+    }
+    if (arg === "-c") {
+      idx += 2;
       continue;
     }
     if (arg.startsWith("-")) {
@@ -564,13 +600,20 @@ function scanGitCommand(
   }
   const subcommand = args[idx];
   if (!subcommand || !GATED_GIT_SUBCOMMANDS.has(subcommand)) return undefined;
-  if (!repository) {
+
+  for (const value of envRepositories) {
+    targets.push(resolveAgainstRepository(value));
+    hasExplicitGitDir = true;
+  }
+  if (!hasExplicitGitDir && repository) targets.push(repository);
+  if (targets.length === 0) {
     return `\`git ${subcommand}\` with no resolvable working directory`;
   }
-  if (context.roots.some((root) => isWithin(repository, root))) {
-    return undefined;
-  }
-  return `\`git ${subcommand}\` targets ${repository}, outside the distill worktree and the vault`;
+  const outside = targets.find(
+    (target) => !context.roots.some((root) => isWithin(target, root)),
+  );
+  if (outside === undefined) return undefined;
+  return `\`git ${subcommand}\` targets ${outside}, outside the distill worktree and the vault`;
 }
 
 /** True when a tool name is vault-only. */
