@@ -928,3 +928,57 @@ git -C "${s.vault}" commit -m "distill: x" >/dev/null
     }
   });
 });
+
+describe("distill-wrapper.sh child-fence env exports (#111 S4)", () => {
+  // The fence judges every push, fetch and vault checkout/merge against
+  // two refs it cannot infer from the prompt text: <D> (the vault's
+  // default branch) and <B> (the distill branch). The wrapper has both as
+  // argv (arg 8 and arg 3) and must hand them to the child on the same
+  // invocation that carries the roots; with them unset the fence refuses
+  // push and the no-origin pair, which would break every distill.
+
+  test("the wrapper exports both branch vars on the child's pi invocation", () => {
+    const wrapper = fs.readFileSync(DISTILL_WRAPPER_SCRIPT, "utf-8");
+    expect(wrapper).toContain(
+      'NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH"',
+    );
+    expect(wrapper).toContain('NAPKIN_DISTILL_BRANCH="$BRANCH"');
+    // Both must ride the same env prefix as the roots, or a child could
+    // see the roots without the refs and refuse its own push.
+    // The LAST occurrence: the header comment documents the same name.
+    const prefixStart = wrapper.lastIndexOf("NAPKIN_DISTILL_NO_RECURSE=1 ");
+    expect(prefixStart).toBeGreaterThan(-1);
+    const prefix = wrapper.slice(prefixStart, prefixStart + 900);
+    expect(prefix).toContain('NAPKIN_DISTILL_WORKTREE="$WORKTREE"');
+    expect(prefix).toContain('NAPKIN_DISTILL_VAULT="$VAULT"');
+    expect(prefix).toContain('NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH"');
+    expect(prefix).toContain('NAPKIN_DISTILL_BRANCH="$BRANCH"');
+  });
+
+  test("a real wrapper run hands the child both branches", () => {
+    const s = makeWrapperScaffold("napkin-distill-fence-env-");
+    try {
+      const sentinel = path.join(s.root, "fence-env-sentinel.txt");
+      writePiStub(
+        s,
+        [
+          "printf 'DEFAULT_BRANCH=%s\\nBRANCH=%s\\n'",
+          '"${NAPKIN_DISTILL_DEFAULT_BRANCH-unset}"',
+          '"${NAPKIN_DISTILL_BRANCH-unset}"',
+          "> " + JSON.stringify(sentinel),
+        ].join(" "),
+      );
+      const pathHandle = withNapkinOnPath();
+      try {
+        const r = runWrapperWithStub(s);
+        const captured = fs.readFileSync(sentinel, "utf-8");
+        expect(captured).toContain("DEFAULT_BRANCH=main");
+        expect(captured).toContain("BRANCH=" + r.workspace.branchName);
+      } finally {
+        pathHandle.restore();
+      }
+    } finally {
+      fs.rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+});

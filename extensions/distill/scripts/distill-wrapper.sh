@@ -1253,13 +1253,22 @@ if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
   # `timeout` on Linux or `gtimeout` on macOS-with-Homebrew-coreutils).
   # NAPKIN_DISTILL_WORKTREE / NAPKIN_DISTILL_VAULT name the only two trees
   # the child may act on (#111). The distill extension's tool_call fence
-  # reads them to decide whether a git/HTTP/systemd command stays inside
-  # the distill's own worktree or the vault it distills into; without them
-  # the fence fails closed. Both are paths this wrapper already received
-  # as argv (arg 2 vault, arg 3 worktree).
+  # reads them to decide whether a git/napkin command stays inside the
+  # distill's own worktree or the vault it distills into; without them the
+  # fence fails closed. Both are paths this wrapper already received as
+  # argv (arg 2 vault, arg 3 worktree).
+  #
+  # NAPKIN_DISTILL_DEFAULT_BRANCH / NAPKIN_DISTILL_BRANCH are the two refs
+  # the fence judges every push, fetch and vault checkout/merge against
+  # (S4): the prompt may push exactly `origin HEAD:$DEFAULT_BRANCH`, fetch
+  # exactly `origin $DEFAULT_BRANCH`, and fast-forward the vault only onto
+  # `$BRANCH`. They are argv 8 and 3, so the child never has to infer them
+  # from the prompt text; with them unset the fence refuses those shapes.
   NAPKIN_DISTILL_NO_RECURSE=1 \
     NAPKIN_DISTILL_WORKTREE="$WORKTREE" \
     NAPKIN_DISTILL_VAULT="$VAULT" \
+    NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+    NAPKIN_DISTILL_BRANCH="$BRANCH" \
     "$TIMEOUT_BIN" --foreground -k "$TIMEOUT_KILL_GRACE_SECS" "$MAX_DURATION_SECS" \
       "$PI_BIN" "${pi_args[@]}" > /dev/null 2> "$pi_stderr" || AGENT_RC=$?
   # Write stderr to error log on non-zero exit so post-mortem inspection
