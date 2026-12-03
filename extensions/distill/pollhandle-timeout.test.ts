@@ -140,7 +140,70 @@ function createVault(
 function countWorktrees(vault: string): number {
   const d = resolveCacheRoot(vault);
   if (!fs.existsSync(d)) return 0;
-  return fs.readdirSync(d).length;
+  // #173: the cache root also holds `<suffix>.request.json` run-state
+  // records alongside the worktree directories — count only the
+  // worktree-shaped entries (the bare `<hex>-<epoch>` branch suffix).
+  return fs.readdirSync(d).filter((n) => /^[0-9a-f]{6}-\d+$/.test(n)).length;
+}
+
+/** Count the queued/in-flight run-state request files in the cache root. */
+function countRequestFiles(vault: string): number {
+  const d = resolveCacheRoot(vault);
+  if (!fs.existsSync(d)) return 0;
+  return fs.readdirSync(d).filter((n) => n.endsWith(".request.json")).length;
+}
+
+/**
+ * Wait for the detached build helper + wrapper (issue #173) to finish
+ * building the workspace AND halt at the NAPKIN_DISTILL_HALT_AFTER_META
+ * test hook. Deterministic signal: the worktree's meta.json exists and
+ * the wrapper pid it records is dead — the helper writes meta.json with
+ * the wrapper shell's pid while the wrapper is still alive, so a dead
+ * pid means the wrapper exited (at the halt hook, which clears the EXIT
+ * trap and leaves the worktree on disk for the test to observe).
+ *
+ * Throws after `timeoutMs` so a genuinely broken build surfaces as a
+ * test failure instead of a silent hang.
+ */
+async function waitForHaltedBuild(
+  vault: string,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const cacheRoot = resolveCacheRoot(vault);
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (fs.existsSync(cacheRoot)) {
+      for (const entry of fs.readdirSync(cacheRoot)) {
+        if (!/^[0-9a-f]{6}-\d+$/.test(entry)) continue;
+        const metaPath = path.join(
+          cacheRoot,
+          entry,
+          NAPKIN_MARKER,
+          "distill",
+          "meta.json",
+        );
+        try {
+          if (!fs.existsSync(metaPath)) continue;
+          const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as {
+            pid?: number;
+          };
+          if (typeof meta.pid !== "number" || meta.pid <= 0) continue;
+          try {
+            process.kill(meta.pid, 0);
+            // Wrapper still alive — keep waiting.
+          } catch {
+            return; // ESRCH — wrapper exited at the halt hook.
+          }
+        } catch {
+          // meta.json mid-write — retry next tick.
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(
+    `build helper/wrapper did not reach the HALT_AFTER_META hook within ${timeoutMs}ms`,
+  );
 }
 
 describe("runDistillWith pollHandle timeout (G8)", () => {
@@ -256,12 +319,17 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    // Fire the auto-distill tick → spawns worktree A + registers pollHandle.
+    // Fire the auto-distill tick → writes the run-state request and
+    // spawns the detached wrapper (which registers pollHandle).
     const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    // #173: the spawn is non-blocking — the only synchronous artifact is
+    // the queued run-state request file. The worktree is built later by
+    // the detached helper inside the wrapper's process.
+    expect(countRequestFiles(vault)).toBe(1);
+    expect(countWorktrees(vault)).toBe(0);
 
     // The 2-second poll loop starts immediately after spawn. It's the
     // LAST captured interval with ms === 2000.
@@ -269,6 +337,17 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       .reverse()
       .find((i) => i.ms === 2000);
     expect(pollInterval).toBeDefined();
+
+    // Wait for the detached build to finish and the wrapper to halt at
+    // the HALT_AFTER_META hook: the worktree then exists on disk and the
+    // wrapper is no longer running — the deterministic mid-run state the
+    // timeout branch needs (pre-#173 the worktree existed synchronously
+    // at spawn time; the build now happens in the wrapper's own process).
+    // Without this wait the poll ticks below race the helper's
+    // `git worktree add`, and the timeout cleanup would race a
+    // half-built checkout.
+    await waitForHaltedBuild(vault);
+    expect(countWorktrees(vault)).toBe(1);
 
     // Tick #1: target still exists, no timeout yet — poll callback paints
     // status and returns (observable via the elapsed-seconds math not
@@ -292,11 +371,20 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // After timeout, isRunning should be reset so a subsequent auto-tick
     // can spawn a fresh distill. Fire the auto-interval again and assert
-    // a NEW worktree appears.
+    // a NEW run-state request appears (the spawn contract post-#173 —
+    // the first request file is never removed by the timeout cleanup,
+    // so two files means the second spawn went ahead).
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
-  });
+    expect(countRequestFiles(vault)).toBe(2);
+
+    // Teardown determinism: the second distill's wrapper is mid-build
+    // right now. Wait for it to reach the same halt hook so afterEach's
+    // cleanupDistillWorktrees removes a fully-built worktree instead of
+    // racing the helper's checkout (and so the helper never writes its
+    // forensic artifacts into an already-deleted vault).
+    await waitForHaltedBuild(vault);
+  }, 30_000); // two sequential detached workspace builds (~2-4 s each) blow past the 5 s default; 30 s matches the routing-test precedent for wrapper-driving tests
 
   test("no config → production default is 10 minutes", async () => {
     // Sanity check: `config.maxDurationMinutes` is the only knob. With

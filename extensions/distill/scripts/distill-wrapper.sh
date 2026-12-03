@@ -182,24 +182,91 @@ fi
 # budget without waiting the full 30s grace.
 TIMEOUT_KILL_GRACE_SECS="${NAPKIN_DISTILL_TIMEOUT_KILL_GRACE_SECS:-30}"
 
-VAULT="${1:-}"
-WORKTREE="${2:-}"
-BRANCH="${3:-}"
-SESSION_FORK="${4:-}"
-PROMPT="${5:-}"
-ERROR_DIR="${6:-}"
-MODEL="${7:-}"
-DEFAULT_BRANCH="${8:-main}"
-PARENT_CWD="${9:-}"
-# Required: the wrapper hard-fails at startup if absent or empty. The
-# production default (10 minutes) lives JS-side in
-# `getMaxDistillDurationMs` (extensions/distill/index.ts) so there's a
-# single source of truth for the default; duplicating it here would be
-# drift waiting to happen.
-MAX_DURATION_SECS="${10:-}"
-# SEC-2 / CORR-3: explicit cache root the worktree must live under.
-# Required: validated below after the lower-numbered positional args.
-EXPECTED_CACHE_ROOT="${11:-}"
+# --- Mode detection (issue #173) -------------------------------------------
+#
+# Two invocation shapes:
+#   Mode A (positional, pre-#173 contract — the integration tests pin it):
+#     distill-wrapper.sh <vault> <worktree> <branch> <sessionFork> <prompt>
+#       <errorDir> [<model>] [<defaultBranch>] [<parentCwd>] [<maxDurationSecs>]
+#       [<expectedCacheRoot>]
+#   Mode B (request file, production since #173):
+#     distill-wrapper.sh --request <stateFile> <errorDir>
+#
+# In mode B the workspace does NOT exist yet: pi only wrote the run-state
+# request and spawned us, keeping its main-thread block under 10 ms. This
+# script first runs the bundled Node build helper (create-workspace.mjs,
+# resolved next to this script), which performs the sweep, the full health
+# check, `git worktree add`, the session-prefix fork, the session-writes
+# copy + autocommit and the prompt build — the work that used to stall pi
+# for 3-5 s. The helper writes the outcome sidecar + forensic log itself on
+# failure, so a non-zero helper exit needs nothing further from us.
+HELPER_SCRIPT="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/../create-workspace.mjs"
+DISTILL_STATE_FILE=""
+if [ "${1:-}" = "--request" ]; then
+  DISTILL_STATE_FILE="${2:-}"
+  ERROR_DIR="${3:-}"
+  if [ -z "$DISTILL_STATE_FILE" ] || [ -z "$ERROR_DIR" ]; then
+    echo "distill-wrapper: --request mode requires <stateFile> and <errorDir> arguments" >&2
+    exit 2
+  fi
+  # Resolve the node runtime for the helper: prefer the very binary pi
+  # itself runs on (handed down as NAPKIN_DISTILL_NODE — version-manager
+  # and stripped-PATH proof), fall back to PATH lookup.
+  NODE_BIN="${NAPKIN_DISTILL_NODE:-}"
+  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
+    NODE_BIN="$(command -v node || true)"
+  fi
+  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
+    # Last-ditch forensic write without any JSON parsing: the error dir is
+    # a positional argument precisely so this path can still leave a trace.
+    mkdir -p "$ERROR_DIR" 2>/dev/null || true
+    printf '%s\n' "failed:workspace-build" > "$ERROR_DIR/$(date -u +%Y-%m-%dT%H:%M:%SZ)-$$-node-runtime-missing.outcome" 2>/dev/null || true
+    echo "distill-wrapper: no runnable node runtime for the build helper (NAPKIN_DISTILL_NODE='${NAPKIN_DISTILL_NODE:-}')" >&2
+    exit 2
+  fi
+  if [ ! -f "$HELPER_SCRIPT" ]; then
+    echo "distill-wrapper: build helper not found at $HELPER_SCRIPT (broken installation?)" >&2
+    exit 2
+  fi
+  # The helper writes meta.json with this shell's pid as the run's liveness
+  # token — one continuous owner from build through agent phase.
+  export NAPKIN_DISTILL_WRAPPER_PID=$$
+  "$NODE_BIN" "$HELPER_SCRIPT" "$DISTILL_STATE_FILE"
+  helper_rc=$?
+  if [ "$helper_rc" -ne 0 ]; then
+    # The helper already wrote the forensic log + outcome sidecar and
+    # rolled back the partial workspace; nothing further to clean up.
+    exit "$helper_rc"
+  fi
+  # Populate the same variables mode A reads positionally. The helper
+  # (owner of the run-state schema) emits shell-quoted assignments; eval
+  # is safe here because both sides of the channel are this package.
+  env_dump="$("$NODE_BIN" "$HELPER_SCRIPT" --emit-env "$DISTILL_STATE_FILE")" || env_dump=""
+  if [ -z "$env_dump" ]; then
+    echo "distill-wrapper: build helper produced no environment (state file unreadable or build incomplete)" >&2
+    exit 1
+  fi
+  eval "$env_dump"
+else
+  VAULT="${1:-}"
+  WORKTREE="${2:-}"
+  BRANCH="${3:-}"
+  SESSION_FORK="${4:-}"
+  PROMPT="${5:-}"
+  ERROR_DIR="${6:-}"
+  MODEL="${7:-}"
+  DEFAULT_BRANCH="${8:-main}"
+  PARENT_CWD="${9:-}"
+  # Required: the wrapper hard-fails at startup if absent or empty. The
+  # production default (10 minutes) lives JS-side in
+  # `getMaxDistillDurationMs` (extensions/distill/index.ts) so there's a
+  # single source of truth for the default; duplicating it here would be
+  # drift waiting to happen.
+  MAX_DURATION_SECS="${10:-}"
+  # SEC-2 / CORR-3: explicit cache root the worktree must live under.
+  # Required: validated below after the lower-numbered positional args.
+  EXPECTED_CACHE_ROOT="${11:-}"
+fi
 # Treat empty string as "use fallback", not "literal empty branch name".
 if [ -z "$DEFAULT_BRANCH" ]; then
   DEFAULT_BRANCH="main"
@@ -926,6 +993,29 @@ cleanup() {
   # sweep can still prove this wrapper finished instead of relying on pid
   # liveness alone.
   mark_meta_finished
+  # Run-state terminal transition (#173, mode B only): mirror the terminal
+  # signal into the run-state file so the sweep can reclaim crashed builds
+  # and garbage-collect terminal records. Best-effort — the outcome sidecar
+  # and meta.finishedAt remain the primary terminal signals, and a missing
+  # write is covered by the sweep's dead-pid recovery.
+  if [ -n "${DISTILL_STATE_FILE:-}" ] && [ -f "$DISTILL_STATE_FILE" ] && [ -f "$HELPER_SCRIPT" ]; then
+    local term_node="${NAPKIN_DISTILL_NODE:-}"
+    if [ -z "$term_node" ] || ! "$term_node" --version >/dev/null 2>&1; then
+      term_node="$(command -v node || true)"
+    fi
+    if [ -n "$term_node" ]; then
+      local outcome_class=""
+      if [ -f "$OUTCOME_PATH" ]; then
+        outcome_class="$(head -n 1 "$OUTCOME_PATH" 2>/dev/null || true)"
+      fi
+      local new_state="finished"
+      case "$outcome_class" in
+        failed:*|"") new_state="failed" ;;
+        *) new_state="finished" ;;
+      esac
+      "$term_node" "$HELPER_SCRIPT" --transition "$DISTILL_STATE_FILE" "$new_state" "$outcome_class" >/dev/null 2>&1 || true
+    fi
+  fi
   # cd out of the worktree before removing it, otherwise git refuses.
   cd "$VAULT" 2>/dev/null || cd /
   if [ -d "$WORKTREE" ]; then
@@ -1009,7 +1099,10 @@ fi
 # Hard-fail with a clear diagnostic if node is missing or unrunnable
 # rather than letting the meta-missing-startSha hard-fail downstream
 # mislead the user (R13-CI-1 / R13-CC-3).
-REAL_NODE="$(command -v node || true)"
+REAL_NODE="${NAPKIN_DISTILL_NODE:-}"
+if [ -z "$REAL_NODE" ] || ! "$REAL_NODE" --version >/dev/null 2>&1; then
+  REAL_NODE="$(command -v node || true)"
+fi
 if [ -z "$REAL_NODE" ]; then
   log_error "node binary not found on wrapper PATH; required for startSha extraction. Set PATH to include node before launching pi."
   log_error "  PATH=$PATH"

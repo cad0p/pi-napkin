@@ -1,4 +1,6 @@
+import type { spawn } from "node:child_process";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,28 +12,58 @@ import {
   cleanupDistillWorktrees,
   makeFakeUI,
   makeMockExtensionAPI,
+  retryRmSync,
   withNapkinOnPath,
   withoutNapkinOnPath,
 } from "./_test-helpers";
-import { resolveCacheRoot } from "./distill-workspace";
+import {
+  readRunState,
+  resolveCacheRoot,
+  resolveDistillErrorDir,
+  runStatePath,
+  spawnDistillInWorktree,
+} from "./distill-workspace";
 import distillExtension from "./index";
 
 /**
- * Wiring tests for the per-spawn health check (commits 4 / 5).
+ * Wiring tests for the distill vault health check (rewritten for #173).
  *
- * Each test exercises a single spawn entry point (interval tick, manual
- * `/distill`, session_shutdown) on a vault whose health invariants are
- * deliberately broken or healthy, and asserts that the run-time wiring
- * surfaces findings via `ctx.ui.notify` and aborts the spawn when an
- * error finding fires.
+ * Pre-#173 the FULL health check ran synchronously in pi's process at
+ * every spawn entry point (interval tick, manual `/distill`,
+ * session_shutdown), painting error/info notifies and aborting the spawn
+ * on error findings. Since #173 that work lives in the detached build
+ * helper (`create-workspace.ts`, run by the wrapper in `--request` mode):
+ * pi only writes the run-state request and spawns the wrapper, so a
+ * broken vault no longer produces a synchronous notify at all — the
+ * failure surfaces asynchronously through the forensic channels (outcome
+ * sidecar + error log + failures.log ledger), exactly like a wrapper
+ * failure.
  *
- * Health-check side effects are observed indirectly:
- *   - error findings → `ctx.ui.notify(..., "error")` + no worktree dir
- *   - auto-recovered findings → `ctx.ui.notify(..., "info")` + worktree
- *   - healthy vault → no notify of either severity, worktree created
+ * This file pins the contract at the level where it now lives:
+ *
+ *   1. build level — the helper is driven as a child process (tsx running
+ *      the TypeScript source) against a real run-state request written by
+ *      `spawnDistillInWorktree` with a mocked spawn. In-process driving
+ *      is impossible: `failBuild` ends in `process.exit(1)`.
+ *   2. parent level — one test that the extension tick on a broken vault
+ *      neither aborts nor notifies, and that the failure then surfaces
+ *      asynchronously through the outcome sidecar.
+ *   3. session_start level — the FAST-level wiring (surfaceHealthFindings
+ *      at session start, LLM-visible setup notice, suppression) is
+ *      unchanged by #173; those tests are kept verbatim in spirit.
  */
 
 const SUFFICIENTLY_LARGE_INTERVAL_MS = 10_000;
+
+const TSX_BIN = path.resolve(
+  __dirname,
+  "..",
+  "..",
+  "node_modules",
+  ".bin",
+  "tsx",
+);
+const HELPER_TS = path.resolve(__dirname, "create-workspace.ts");
 
 /**
  * Build a subdir-layout vault with `distill.enabled=true` and an initial
@@ -118,7 +150,161 @@ function createSession(dir: string): SessionManager {
   return sm;
 }
 
-describe("per-spawn health-check wiring", () => {
+/** Spawn-shaped fake that never starts a process (spawn-capture seam). */
+function makeNoopSpawnFn(): typeof spawn {
+  return (() => {
+    const emitter = new EventEmitter() as EventEmitter & {
+      unref: () => void;
+      pid: number;
+    };
+    emitter.unref = () => {};
+    emitter.pid = 12345;
+    setImmediate(() => emitter.emit("exit", 0, null));
+    return emitter;
+  }) as unknown as typeof spawn;
+}
+
+/**
+ * Write a real run-state request for `vault` via `spawnDistillInWorktree`
+ * with the spawn mocked out — the schema owner writes the record, so the
+ * tests never hand-duplicate it. Returns the deterministic paths the
+ * detached build will materialise.
+ */
+function queueDistillRequest(
+  vault: string,
+  sessionFile: string,
+  parentCwd: string,
+): {
+  stateFile: string;
+  branchName: string;
+  worktreePath: string;
+} {
+  const result = spawnDistillInWorktree({
+    vault,
+    sessionFile,
+    parentCwd,
+    maxDurationSecs: 600,
+    spawnFn: makeNoopSpawnFn(),
+  });
+  return {
+    stateFile: runStatePath(
+      resolveCacheRoot(vault),
+      result.workspace.branchName,
+    ),
+    branchName: result.workspace.branchName,
+    worktreePath: result.workspace.worktreePath,
+  };
+}
+
+/**
+ * Run the build helper as a child process against the given run-state
+ * file — exactly how the wrapper invokes it in `--request` mode, modulo
+ * the runtime (the tests drive the TS source through tsx so they always
+ * exercise current source, not a potentially stale bundle).
+ * `NAPKIN_DISTILL_WRAPPER_PID` is set explicitly so meta.json's liveness
+ * token is under the test's control.
+ */
+function runBuildHelper(
+  stateFile: string,
+  opts: { wrapperPid?: number } = {},
+): { status: number | null; stdout: string; stderr: string } {
+  const r = spawnSync(TSX_BIN, [HELPER_TS, stateFile], {
+    encoding: "utf-8",
+    timeout: 120_000,
+    env: {
+      ...process.env,
+      NAPKIN_DISTILL_WRAPPER_PID: String(opts.wrapperPid ?? 424_242),
+    },
+  });
+  return {
+    status: r.status,
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? "",
+  };
+}
+
+/**
+ * Assertions shared by every build-failure case: the helper exits 1, the
+ * run-state transitions to failed with the workspace-build terminal
+ * class, the outcome sidecar + forensic log + failures.log ledger line
+ * all land in the vault's error dir, and no worktree or branch survives
+ * (the helper rolls the partial workspace back).
+ */
+function expectBuildFailure(
+  r: { status: number | null },
+  vault: string,
+  req: { stateFile: string; branchName: string; worktreePath: string },
+): void {
+  expect(r.status).toBe(1);
+
+  const state = readRunState(req.stateFile);
+  if (!state) throw new Error("run-state unreadable after failed build");
+  expect(state.state).toBe("failed");
+  expect(state.terminalClass).toBe("failed:workspace-build");
+  expect(typeof state.failureReason).toBe("string");
+
+  const branchShort = req.branchName.replace(/^distill\//, "");
+  const errorDir = resolveDistillErrorDir(vault);
+  const entries = fs.existsSync(errorDir) ? fs.readdirSync(errorDir) : [];
+
+  // Outcome sidecar: first line is the machine-readable class.
+  const outcomes = entries.filter((f) => f.endsWith(`-${branchShort}.outcome`));
+  expect(outcomes).toHaveLength(1);
+  const outcomeRaw = fs.readFileSync(path.join(errorDir, outcomes[0]), "utf-8");
+  expect((outcomeRaw.split("\n")[0] ?? "").trim()).toBe(
+    "failed:workspace-build",
+  );
+
+  // Forensic error log: wrapper-format `.log` for the branch.
+  const logs = entries.filter(
+    (f) => f.endsWith(`-${branchShort}.log`) && !f.endsWith(".warning.log"),
+  );
+  expect(logs).toHaveLength(1);
+  expect(fs.readFileSync(path.join(errorDir, logs[0]), "utf-8")).toContain(
+    "workspace build failed",
+  );
+
+  // failures.log ledger line for the next session_start surfacing.
+  const ledger = fs.readFileSync(path.join(errorDir, "failures.log"), "utf-8");
+  expect(ledger).toContain("failed:workspace-build");
+  expect(ledger).toContain(req.branchName);
+
+  // Rollback: no worktree directory and no distill branch survive.
+  expect(fs.existsSync(req.worktreePath)).toBe(false);
+  const branches = spawnSync(
+    "git",
+    ["-C", vault, "branch", "--list", "distill/*"],
+    { encoding: "utf-8" },
+  ).stdout.trim();
+  expect(branches).toBe("");
+}
+
+/**
+ * Poll the vault's error dir for a `*.outcome` sidecar — the async
+ * completion signal of a detached run (#173). Returns the outcome file
+ * names; throws after `timeoutMs`.
+ */
+async function waitForOutcomeFile(
+  vault: string,
+  timeoutMs = 15_000,
+): Promise<string[]> {
+  const errorDir = resolveDistillErrorDir(vault);
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (fs.existsSync(errorDir)) {
+      const outcomes = fs
+        .readdirSync(errorDir)
+        .filter((f) => f.endsWith(".outcome"));
+      if (outcomes.length > 0) return outcomes;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(
+    `No outcome sidecar appeared in ${resolveDistillErrorDir(vault)} within ${timeoutMs}ms`,
+  );
+}
+
+describe("health-check wiring (#173)", () => {
   let xdgCacheDir: string;
   let pathRestore: { restore: () => void } | null = null;
   const _savedRecurse = process.env.NAPKIN_DISTILL_NO_RECURSE;
@@ -148,13 +334,9 @@ describe("per-spawn health-check wiring", () => {
     // of a worktree dir) before the wrapper has a chance to do anything
     // meaningful.
     process.env.NAPKIN_DISTILL_PI_BIN = "true";
-    // Put `napkin` on PATH so the detached wrapper passes its --version
-    // smoke check and proceeds along the same code path as routing tests.
-    // Without this, the wrapper fails earlier than the routing tests,
-    // narrowing the race window between `git worktree add` and the
-    // wrapper's cleanup trap (per the spec-blind test-architecture
-    // review's note that the worktree-on-disk observation is racy when
-    // the wrapper exits faster than the test asserts).
+    // Put `napkin` on PATH so the detached build helper passes the
+    // napkin-cli-available invariant of its full health check (CI runners
+    // don't have a global install).
     pathRestore = withNapkinOnPath();
 
     // Capture the distill interval (the > 10s one) so the test can
@@ -196,143 +378,91 @@ describe("per-spawn health-check wiring", () => {
     else process.env.TMPDIR = _savedTmpdir;
   });
 
-  function worktreeCount(vault: string): number {
+  /** Count the queued/in-flight run-state request files in the cache root. */
+  function countRequestFiles(vault: string): number {
     const dir = resolveCacheRoot(vault);
     if (!fs.existsSync(dir)) return 0;
-    return fs.readdirSync(dir).length;
+    return fs.readdirSync(dir).filter((n) => n.endsWith(".request.json"))
+      .length;
   }
 
-  /**
-   * Remove every worktree the wrapper may have created for `vault`
-   * before `fs.rmSync(vault)` runs. Idempotent: a no-op when no
-   * worktrees were created (the spawn-aborted tests).
-   */
-  // --- runAutoDistill (interval tick) ------------------------------------
+  // --- build-helper level (the post-#173 home of the full health check) --
 
-  test("runAutoDistill on healthy vault: no error notify, worktree created", async () => {
+  test("build on healthy vault: state running, worktree populated, meta.pid is the wrapper pid", () => {
     const vault = createSubdirVault();
     try {
       const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
+      const sessionFile = sm.getSessionFile();
+      if (!sessionFile) throw new Error("no session file");
+      const req = queueDistillRequest(vault, sessionFile, vault);
+      const wrapperPid = 424_242;
 
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-      // session_start drains its own notifies (block install on a fresh
-      // vault). Clear the buffer so we only see notifies from runAutoDistill.
-      notifyCalls.length = 0;
+      const r = runBuildHelper(req.stateFile, { wrapperPid });
+      expect(r.stderr).toBe("");
+      expect(r.status).toBe(0);
 
-      capturedInterval?.();
+      const state = readRunState(req.stateFile);
+      if (!state) throw new Error("run-state unreadable after build");
+      expect(state.state).toBe("running");
+      expect(state.defaultBranch).toBe("main");
 
-      // Healthy vault on the second pass: gitignore block already in place
-      // from session_start, no findings, no notify.
-      expect(notifyCalls.filter((n) => n.severity === "error")).toEqual([]);
-      expect(notifyCalls.filter((n) => n.severity === "info")).toEqual([]);
-      expect(worktreeCount(vault)).toBe(1);
+      // The workspace the wrapper expects: session fork, meta, prompt.
+      expect(fs.existsSync(req.worktreePath)).toBe(true);
+      const distillDir = path.join(req.worktreePath, NAPKIN_MARKER, "distill");
+      expect(fs.existsSync(path.join(distillDir, "session.jsonl"))).toBe(true);
+      expect(fs.existsSync(path.join(distillDir, "meta.json"))).toBe(true);
+      expect(fs.existsSync(path.join(distillDir, "prompt.txt"))).toBe(true);
+      const meta = JSON.parse(
+        fs.readFileSync(path.join(distillDir, "meta.json"), "utf-8"),
+      ) as { pid?: number };
+      expect(meta.pid).toBe(wrapperPid);
     } finally {
       cleanupDistillWorktrees(vault);
       fs.rmSync(vault, { recursive: true, force: true });
     }
-  });
+  }, 60_000); // tsx child startup + full health check + worktree add — generous ceiling for loaded CI
 
-  test("runAutoDistill on vault with malformed gitignore markers: error notify, no worktree", async () => {
+  test("build on vault with malformed gitignore markers: failed state, forensic artifacts, no worktree", () => {
     const vault = createSubdirVault();
     try {
       const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
+      const sessionFile = sm.getSessionFile();
+      if (!sessionFile) throw new Error("no session file");
 
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-      expect(capturedInterval).not.toBeNull();
-
-      // Synthesise a malformed managed-block by stripping the END marker.
-      // The full-level check at the next interval fires the
-      // gitignore-block-correct error finding.
-      const giPath = path.join(vault, ".gitignore");
-      const gi = fs.readFileSync(giPath, "utf-8");
+      // BEGIN without END: the full-level check's gitignore-block-correct
+      // error finding, which pre-#173 aborted the spawn in pi's process.
       fs.writeFileSync(
-        giPath,
-        gi.replace("# END NAPKIN-DISTILL MANAGED\n", ""),
+        path.join(vault, ".gitignore"),
+        "# BEGIN NAPKIN-DISTILL MANAGED\n.napkin/distill/\n# missing END marker\n",
       );
-      notifyCalls.length = 0;
 
-      capturedInterval?.();
+      const req = queueDistillRequest(vault, sessionFile, vault);
+      const r = runBuildHelper(req.stateFile);
+      expectBuildFailure(r, vault, req);
 
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      // The user-visible prefix and per-finding text are part of the
-      // public contract; pin them by exact-prefix + path + invariant
-      // keyword rather than a single substring match.
-      expect(errors[0].msg.startsWith("Auto-distill cannot proceed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain(giPath);
-      expect(errors[0].msg).toContain("malformed");
-      expect(worktreeCount(vault)).toBe(0);
-    } finally {
-      fs.rmSync(vault, { recursive: true, force: true });
-    }
-  });
-
-  test("runAutoDistill on vault with reset .gitignore: info notify, worktree created", async () => {
-    const vault = createSubdirVault();
-    try {
-      const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
-
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-
-      // Wipe the managed-block content from .gitignore so the next
-      // full-level call detects drift and reinstalls (auto-recovered).
-      // mergeManagedBlock treats this as markersAbsent + zero orphans,
-      // so the recovery label is `installed`.
-      fs.writeFileSync(path.join(vault, ".gitignore"), "# user-only\n");
-      notifyCalls.length = 0;
-
-      capturedInterval?.();
-
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      const infos = notifyCalls.filter((n) => n.severity === "info");
-      expect(errors).toEqual([]);
-      expect(infos).toHaveLength(1);
-      expect(infos[0].msg.startsWith("Auto-distill recovered: ")).toBe(true);
-      expect(infos[0].msg).toContain("(installed)");
-      expect(worktreeCount(vault)).toBe(1);
+      // Pin the failure reason to the health check (not some incidental
+      // later step) — the malformed-markers finding must be named.
+      const state = readRunState(req.stateFile);
+      expect(state?.failureReason).toContain("malformed");
     } finally {
       cleanupDistillWorktrees(vault);
       fs.rmSync(vault, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
-  test("/distill on subdir-layout vault with untracked config.json: tracks it + spawn proceeds (Issue #14)", async () => {
-    // Issue #14: the worktree path requires config.json to be tracked
-    // so `git worktree add HEAD` copies it into the worktree. The
-    // full-level check at /distill stages + commits the file before
-    // worktreeSpawnFn fires, so the spawned wrapper sees a worktree
-    // with config.json present and napkin's findVault resolves the
-    // worktree as a subdir-layout vault.
+  test("build on vault with untracked config.json: auto-recovered, state running, config tracked (Issue #14)", () => {
+    // Issue #14: the worktree path requires config.json to be tracked so
+    // `git worktree add HEAD` copies it into the worktree. The full-level
+    // check inside the helper stages + commits the file before the
+    // worktree is created — an auto-recovered finding, NOT an error, so
+    // the build proceeds.
     const vault = createSubdirVaultWithUntrackedConfig();
     try {
       const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
+      const sessionFile = sm.getSessionFile();
+      if (!sessionFile) throw new Error("no session file");
 
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-
-      // Pre-condition: config.json is NOT tracked after session_start
-      // (fast-level skips the tracking check).
+      // Pre-condition: config.json is NOT tracked.
       const lsBefore = spawnSync(
         "git",
         [
@@ -346,10 +476,13 @@ describe("per-spawn health-check wiring", () => {
       );
       expect(lsBefore.status).not.toBe(0);
 
-      notifyCalls.length = 0;
+      const req = queueDistillRequest(vault, sessionFile, vault);
+      const r = runBuildHelper(req.stateFile);
+      expect(r.stderr).toBe("");
+      expect(r.status).toBe(0);
 
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.commands.distill.handler("", ctx as any);
+      const state = readRunState(req.stateFile);
+      expect(state?.state).toBe("running");
 
       // Post-condition: config.json is now tracked.
       const lsAfter = spawnSync(
@@ -364,23 +497,67 @@ describe("per-spawn health-check wiring", () => {
         { encoding: "utf-8" },
       );
       expect(lsAfter.status).toBe(0);
-
-      // Worktree spawn fired (the auto-recovery is auto-recovered, not
-      // an error, so the spawn was not aborted).
-      expect(worktreeCount(vault)).toBe(1);
-
-      // No error notify fired (the recovery is auto-recovered).
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toEqual([]);
+      expect(fs.existsSync(req.worktreePath)).toBe(true);
     } finally {
       cleanupDistillWorktrees(vault);
       fs.rmSync(vault, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
-  // --- runDistill (manual /distill on subdir-layout) ---------------------
+  test("build with setup.error (.gitignore is a directory): failed state, forensic artifacts, no worktree", () => {
+    // The fixture trick from the pre-#173 tests: `.gitignore` as a
+    // directory makes mergeManagedBlock throw EISDIR on read/write, which
+    // auto-setup translates to `setup.error = "failed to write
+    // scaffolding: ..."` with `findings = []` — the error channel that is
+    // separate from the findings list.
+    const vault = createSubdirVault();
+    try {
+      const sm = createSession(vault);
+      const sessionFile = sm.getSessionFile();
+      if (!sessionFile) throw new Error("no session file");
 
-  test("/distill on subdir-layout vault with malformed gitignore markers: error notify, no worktree", async () => {
+      fs.mkdirSync(path.join(vault, ".gitignore"), { recursive: true });
+
+      const req = queueDistillRequest(vault, sessionFile, vault);
+      const r = runBuildHelper(req.stateFile);
+      expectBuildFailure(r, vault, req);
+
+      const state = readRunState(req.stateFile);
+      expect(state?.failureReason).toContain("failed to write scaffolding");
+    } finally {
+      cleanupDistillWorktrees(vault);
+      fs.rmSync(vault, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("build without napkin on PATH: failed state via the napkin-cli-available invariant", () => {
+    const vault = createSubdirVault();
+    try {
+      const sm = createSession(vault);
+      const sessionFile = sm.getSessionFile();
+      if (!sessionFile) throw new Error("no session file");
+
+      const req = queueDistillRequest(vault, sessionFile, vault);
+      const restorePath = withoutNapkinOnPath();
+      let r: { status: number | null };
+      try {
+        r = runBuildHelper(req.stateFile);
+      } finally {
+        restorePath.restore();
+      }
+      expectBuildFailure(r, vault, req);
+
+      const state = readRunState(req.stateFile);
+      expect(state?.failureReason).toContain("napkin");
+    } finally {
+      cleanupDistillWorktrees(vault);
+      fs.rmSync(vault, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  // --- parent level: the spawn itself is decoupled from the check (#173) --
+
+  test("runAutoDistill on vault with malformed gitignore markers: no abort, no notify — failure surfaces async via the outcome channel", async () => {
     const vault = createSubdirVault();
     try {
       const sm = createSession(vault);
@@ -391,9 +568,11 @@ describe("per-spawn health-check wiring", () => {
       distillExtension(api as never);
       // biome-ignore lint/suspicious/noExplicitAny: mock ctx
       await captured.handlers.session_start({ reason: "new" }, ctx as any);
+      expect(capturedInterval).not.toBeNull();
 
-      // Synthesise malformed markers so the full-level check at /distill
-      // fires the error finding.
+      // Synthesise the malformed managed-block AFTER session_start: the
+      // fast-level check at session_start ran on a healthy vault, so
+      // nothing is suppressed — the tick proceeds to spawn.
       const giPath = path.join(vault, ".gitignore");
       const gi = fs.readFileSync(giPath, "utf-8");
       fs.writeFileSync(
@@ -402,67 +581,34 @@ describe("per-spawn health-check wiring", () => {
       );
       notifyCalls.length = 0;
 
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.commands.distill.handler("", ctx as any);
+      capturedInterval?.();
 
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0].msg.startsWith("Auto-distill cannot proceed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain(giPath);
-      expect(errors[0].msg).toContain("malformed");
-      expect(worktreeCount(vault)).toBe(0);
+      // #173: the parent no longer runs the full health check at spawn
+      // time — no error notify is painted, and the run-state request IS
+      // written (the pre-#173 contract aborted the spawn here).
+      expect(notifyCalls.filter((n) => n.severity === "error")).toEqual([]);
+      expect(countRequestFiles(vault)).toBe(1);
+
+      // The failure surfaces asynchronously: the detached helper's health
+      // check fails the build and writes the `failed:workspace-build`
+      // outcome into the vault's error dir — the same channel the poller
+      // and the session_start ledger read.
+      const outcomes = await waitForOutcomeFile(vault);
+      const errorDir = resolveDistillErrorDir(vault);
+      const firstLine = outcomes
+        .map((f) =>
+          (
+            fs.readFileSync(path.join(errorDir, f), "utf-8").split("\n")[0] ??
+            ""
+          ).trim(),
+        )
+        .sort();
+      expect(firstLine).toEqual(["failed:workspace-build"]);
     } finally {
-      fs.rmSync(vault, { recursive: true, force: true });
+      cleanupDistillWorktrees(vault);
+      retryRmSync(vault);
     }
-  });
-
-  // --- session_shutdown handler ------------------------------------------
-
-  test("session_shutdown on vault with malformed gitignore markers: error notify, no worktree", async () => {
-    const vault = createSubdirVault();
-    try {
-      const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
-
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-
-      // Make a session-file change to bypass the size-dedup guard.
-      sm.appendMessage({ role: "user", content: "more content" });
-
-      // Synthesise malformed markers so the full-level check at shutdown
-      // fires the error finding.
-      const giPath = path.join(vault, ".gitignore");
-      const gi = fs.readFileSync(giPath, "utf-8");
-      fs.writeFileSync(
-        giPath,
-        gi.replace("# END NAPKIN-DISTILL MANAGED\n", ""),
-      );
-      notifyCalls.length = 0;
-
-      await captured.handlers.session_shutdown(
-        { reason: "user-quit" },
-        // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-        ctx as any,
-      );
-
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0].msg.startsWith("Auto-distill cannot proceed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain(giPath);
-      expect(errors[0].msg).toContain("malformed");
-      expect(worktreeCount(vault)).toBe(0);
-    } finally {
-      fs.rmSync(vault, { recursive: true, force: true });
-    }
-  });
+  }, 30_000); // the detached helper build takes seconds; 30s is comfortable CI headroom
 
   // --- session_start handler ---------------------------------------------
   //
@@ -471,6 +617,7 @@ describe("per-spawn health-check wiring", () => {
   // markers and invalid `config.json` fire an error notify and disarm
   // auto-distill (`autoDistillSuppressed = true`) instead of waiting
   // ~`intervalMinutes` for the next tick to surface the same finding.
+  // This wiring is unchanged by #173 — the fast check never moved.
 
   test("session_start on vault with malformed gitignore markers: error notify, autoDistillSuppressed", async () => {
     const vault = createSubdirVault();
@@ -501,24 +648,23 @@ describe("per-spawn health-check wiring", () => {
       expect(errors[0].msg).toContain("malformed");
 
       // setupFailed -> autoDistillSuppressed=true: a subsequent interval
-      // tick MUST NOT spawn a worktree. To pin this assertion to the
-      // suppression flag specifically (and not the recurrence of the
-      // same error finding inside the interval-tick health check), we
-      // repair the .gitignore between session_start and the tick. With
-      // the file healthy at tick time, the only mechanism keeping the
-      // worktree count at 0 is `autoDistillSuppressed = true`; if the
-      // flag were broken, the interval callback would proceed to
-      // spawn.
+      // tick MUST NOT spawn. To pin this assertion to the suppression
+      // flag specifically (and not the recurrence of the same error
+      // finding inside the tick), we repair the .gitignore between
+      // session_start and the tick. With the file healthy at tick time,
+      // the only mechanism keeping the request count at 0 is
+      // `autoDistillSuppressed = true`; if the flag were broken, the
+      // interval callback would proceed to spawn.
       fs.unlinkSync(giPath);
       notifyCalls.length = 0;
 
       capturedInterval?.();
-      expect(worktreeCount(vault)).toBe(0);
+      expect(countRequestFiles(vault)).toBe(0);
       // Defensive: no fresh notify on the tick — the callback short-
-      // circuited on the suppression flag, so neither the health
-      // check nor any spawn ran.
+      // circuited on the suppression flag, so no spawn ran.
       expect(notifyCalls).toEqual([]);
     } finally {
+      cleanupDistillWorktrees(vault);
       fs.rmSync(vault, { recursive: true, force: true });
     }
   });
@@ -526,9 +672,7 @@ describe("per-spawn health-check wiring", () => {
   test("session_start on healthy subdir vault: no error notify, auto-distill armed", async () => {
     // Counterfactual to the malformed-markers test above: when the vault
     // is in a healthy state, session_start fires no error notify and the
-    // next interval tick proceeds to spawn. The fresh-vault first-pass
-    // notifies are deliberately drained from the buffer before the second
-    // assertion so this pins the `setupFailed = false` branch.
+    // next interval tick proceeds to spawn.
     const vault = createSubdirVault();
     try {
       const sm = createSession(vault);
@@ -546,18 +690,35 @@ describe("per-spawn health-check wiring", () => {
       const errors = notifyCalls.filter((n) => n.severity === "error");
       expect(errors).toEqual([]);
 
-      // Drain the install notify and confirm the next interval finds a
-      // healthy vault: zero notifies, worktree created.
+      // Drain the install notify and confirm the next interval tick
+      // proceeds to spawn: zero notifies, run-state request written
+      // (#173 — the spawn's only synchronous artifact).
       notifyCalls.length = 0;
       capturedInterval?.();
       expect(notifyCalls.filter((n) => n.severity === "error")).toEqual([]);
       expect(notifyCalls.filter((n) => n.severity === "info")).toEqual([]);
-      expect(worktreeCount(vault)).toBe(1);
+      expect(countRequestFiles(vault)).toBe(1);
+
+      // Teardown determinism: the tick spawned a real detached wrapper
+      // whose healthy build succeeds end-to-end. Wait for the run to
+      // finish (outcome sidecar — the pi stub writes nothing, so the
+      // class is the success-class `no-content`) instead of racing the
+      // helper's checkout with the vault removal.
+      const outcomes = await waitForOutcomeFile(vault);
+      const errorDir = resolveDistillErrorDir(vault);
+      const classes = outcomes.map((f) =>
+        (
+          fs.readFileSync(path.join(errorDir, f), "utf-8").split("\n")[0] ?? ""
+        ).trim(),
+      );
+      for (const cls of classes) {
+        expect(cls.startsWith("failed:")).toBe(false);
+      }
     } finally {
       cleanupDistillWorktrees(vault);
-      fs.rmSync(vault, { recursive: true, force: true });
+      retryRmSync(vault);
     }
-  });
+  }, 30_000); // real end-to-end detached run — see the parent-decoupling test
 
   test("session_start without napkin on PATH: injects the LLM-visible setup notice", async () => {
     const vault = createSubdirVault();
@@ -591,45 +752,9 @@ describe("per-spawn health-check wiring", () => {
     }
   });
 
-  test("runAutoDistill without napkin on PATH: loud error notify, no worktree", async () => {
-    const vault = createSubdirVault();
-    try {
-      const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
-
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-      expect(capturedInterval).not.toBeNull();
-      notifyCalls.length = 0;
-
-      const restorePath = withoutNapkinOnPath();
-      try {
-        capturedInterval?.();
-      } finally {
-        restorePath.restore();
-      }
-
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0].msg.startsWith("Auto-distill cannot proceed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain("napkin");
-      expect(errors[0].msg).toContain("npm install -g @cad0p/napkin");
-      expect(worktreeCount(vault)).toBe(0);
-    } finally {
-      cleanupDistillWorktrees(vault);
-      fs.rmSync(vault, { recursive: true, force: true });
-    }
-  });
-
   test("session_start on vault with valid config + enabled=false: no error notify, no spawn (regression check)", async () => {
     // A parseable config with `distill.enabled = false` is the explicit
-    // opt-out case.
-    // case. The handler short-circuits with NO error notify (the
+    // opt-out case. The handler short-circuits with NO error notify (the
     // user knows distill is off) and NO auto-init either.
     const vault = createSubdirVault();
     try {
@@ -653,132 +778,7 @@ describe("per-spawn health-check wiring", () => {
 
       expect(notifyCalls.filter((n) => n.severity === "error")).toEqual([]);
       expect(notifyCalls.filter((n) => n.severity === "info")).toEqual([]);
-      expect(worktreeCount(vault)).toBe(0);
-    } finally {
-      fs.rmSync(vault, { recursive: true, force: true });
-    }
-  });
-
-  // --- setup.error surfacing at full-level call sites --------------------
-  //
-  // `setup.error` (populated on fail-soft paths: failed git init/add/commit
-  // or scaffolding-write errors) is a separate channel from
-  // `setup.findings`. Each full-level call site (runAutoDistill,
-  // runDistill, session_shutdown) must surface it via an error notify and
-  // abort the spawn — mirroring session_start's symmetric handling.
-  //
-  // The fixture trick: replace the just-installed `.gitignore` file with
-  // a directory of the same name AFTER session_start. The next full-level
-  // call's `mergeManagedBlock` then hits an EISDIR on `fs.writeFileSync`,
-  // which auto-setup's try/catch translates to `setup.error = "failed to
-  // write scaffolding: ..."` with `findings = []`.
-
-  /**
-   * Replace the file at `giPath` with an empty directory. Forces the
-   * next `mergeManagedBlock` call to throw EISDIR on writeFileSync,
-   * which auto-setup translates to `setup.error = "failed to write
-   * scaffolding: ..."` with no corresponding finding.
-   */
-  function replaceGitignoreWithDirectory(giPath: string): void {
-    if (fs.existsSync(giPath)) fs.rmSync(giPath, { force: true });
-    fs.mkdirSync(giPath, { recursive: true });
-  }
-
-  test("runAutoDistill with setup.error (no findings): error notify, no worktree", async () => {
-    const vault = createSubdirVault();
-    try {
-      const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
-
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-      expect(capturedInterval).not.toBeNull();
-
-      // Replace the just-installed .gitignore with a directory so the
-      // next full-level mergeManagedBlock fails with EISDIR. findings
-      // remain empty; only `setup.error` carries the failure signal.
-      replaceGitignoreWithDirectory(path.join(vault, ".gitignore"));
-      notifyCalls.length = 0;
-
-      capturedInterval?.();
-
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0].msg.startsWith("Auto-distill setup failed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain("failed to write scaffolding");
-      expect(worktreeCount(vault)).toBe(0);
-    } finally {
-      fs.rmSync(vault, { recursive: true, force: true });
-    }
-  });
-
-  test("/distill with setup.error (no findings): error notify, no worktree", async () => {
-    const vault = createSubdirVault();
-    try {
-      const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
-
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-
-      replaceGitignoreWithDirectory(path.join(vault, ".gitignore"));
-      notifyCalls.length = 0;
-
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.commands.distill.handler("", ctx as any);
-
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0].msg.startsWith("Auto-distill setup failed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain("failed to write scaffolding");
-      expect(worktreeCount(vault)).toBe(0);
-    } finally {
-      fs.rmSync(vault, { recursive: true, force: true });
-    }
-  });
-
-  test("session_shutdown with setup.error (no findings): error notify, no worktree", async () => {
-    const vault = createSubdirVault();
-    try {
-      const sm = createSession(vault);
-      const { ui, notifyCalls } = makeFakeUI();
-      const ctx = { cwd: vault, sessionManager: sm, hasUI: true, ui };
-
-      const { api, captured } = makeMockExtensionAPI();
-      distillExtension(api as never);
-      // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-      await captured.handlers.session_start({ reason: "new" }, ctx as any);
-
-      // Make a session-file change so the size-dedup guard does not
-      // short-circuit before the health check runs.
-      sm.appendMessage({ role: "user", content: "more content" });
-
-      replaceGitignoreWithDirectory(path.join(vault, ".gitignore"));
-      notifyCalls.length = 0;
-
-      await captured.handlers.session_shutdown(
-        { reason: "user-quit" },
-        // biome-ignore lint/suspicious/noExplicitAny: mock ctx
-        ctx as any,
-      );
-
-      const errors = notifyCalls.filter((n) => n.severity === "error");
-      expect(errors).toHaveLength(1);
-      expect(errors[0].msg.startsWith("Auto-distill setup failed: ")).toBe(
-        true,
-      );
-      expect(errors[0].msg).toContain("failed to write scaffolding");
-      expect(worktreeCount(vault)).toBe(0);
+      expect(countRequestFiles(vault)).toBe(0);
     } finally {
       fs.rmSync(vault, { recursive: true, force: true });
     }

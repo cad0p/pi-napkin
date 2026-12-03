@@ -25,9 +25,11 @@ import distillExtension from "./index";
  *     otherwise
  *
  * We don't mock the `spawn` function itself \u2014 the wrapper scripts are
- * detached and clean up after themselves when pi isn't in PATH. The test
- * synchronously observes the workspace artifacts (worktree vs tmp dir)
- * created BEFORE spawn returns, so we don't race with the wrapper's trap.
+ * detached and clean up after themselves when pi isn't in PATH. Since
+ * #173 the spawn is non-blocking: the test synchronously observes the
+ * queued run-state request (the only artifact pi writes before spawn
+ * returns), then waits for the detached run's outcome sidecar instead of
+ * racing the transient mid-run worktree.
  *
  * `setInterval` is stubbed so we can capture the interval callback set up
  * by `session_start` and invoke it deterministically instead of waiting.
@@ -140,109 +142,77 @@ function createSeededSession(dir: string): SessionManager {
   return sm;
 }
 
-// POST-R6-CACHE / R7-CI-2: the detached wrapper is observable only by
-// its filesystem effects — the JS test side has no handle to wait on it.
-// `waitForWrapperDone` waits until the wrapper has FULLY EXITED (worktree
-// dir gone AND wrapper pid dead — see below) or a hard timeout. Without
-// this, the routing tests pass on a CI runner that has napkin globally
-// installed even when the wrapper is broken; with this, a wrapper-side
-// failure surfaces in the test output via `assertNoWrapperFailures`.
+// #173: the detached run is observable only through its filesystem
+// signals, and the worktree exists only transiently mid-run (the helper
+// builds it inside the wrapper's process, the trap removes it before
+// exit) — so completion can no longer be pinned to the worktree path the
+// way `waitForWrapperDone` did. The outcome sidecar is the run-finished
+// signal: the wrapper writes one on every exit path (success-class
+// `merged-content` / `merged-local` / `no-content` as well as
+// `failed:*`), and the build helper writes `failed:workspace-build` when
+// the workspace never materialises. Note "no-content" is a SUCCESS-class
+// outcome here — the pi stub (`/usr/bin/true`) writes nothing, and an
+// honest "nothing to distill" run is not a failure. Failures surface as
+// `*.log` files, which `assertNoWrapperFailures` checks.
 //
-// Default timeout 30s (R8-CC-4): the wrapper's `napkin --version` smoke
-// test alone is ~155ms, plus shim install + git ops + cleanup. 30s
-// covers most pathological CI conditions (loaded GitHub Actions free
-// tier, slow filesystems) while still catching genuine hangs. The
-// production timeout (`getMaxDistillDurationMs`) defaults to 10
-// minutes, so 30s is comfortably below.
-//
-// Two-phase completion signal (Flake A root cause, issue #49):
-//   Phase 1 — the worktree dir disappears: the wrapper's EXIT trap's
-//     `git worktree remove --force` / `safe_rm_worktree` ran. This is
-//     NOT the end of the wrapper: the trap first `cd`s into the vault
-//     and then still runs `git -C <vault> worktree prune` and
-//     `git -C <vault> branch -D` — both holding <vault> as cwd — before
-//     exiting. `fs.rmSync(vault)` in afterEach would race those steps;
-//     on macOS a directory that is a live process's cwd cannot be
-//     removed, surfacing as ENOTEMPTY.
-//   Phase 2 — the wrapper pid exits: the pid is read from the worktree's
-//     meta.json the moment the worktree is first visible. The wrapper
-//     rewrites meta.json's `pid` to its own pid ($$) at startup; the
-//     pre-spawn placeholder (`process.pid` of this test process, written
-//     by createDistillWorkspace) is skipped. meta.json lives INSIDE the
-//     worktree, so first-visibility is the only chance to capture the
-//     pid — the trap deletes it along with the worktree.
-//
-// If the pid was never captured (worktree vanished between polls — not
-// expected, the wrapper's minimum lifetime is hundreds of ms), Phase 2
-// is skipped and the afterEach `retryRmSync` net covers the race.
-async function waitForWrapperDone(
-  worktreePath: string,
-  timeoutMs = 30_000,
-): Promise<void> {
+// After the outcome appears the wrapper is inside its EXIT trap tearing
+// the worktree down (a few git invocations, hundreds of ms). For
+// teardown safety (Flake A, issue #49 — afterEach's rmSync must not race
+// a live wrapper holding the vault as cwd) the helper then waits for the
+// wrapper pid recorded in the run-state file to actually exit, best-
+// effort: the state file is the only place the pid survives worktree
+// removal.
+async function waitForOutcomeFile(
+  vault: string,
+  timeoutMs = 15_000,
+): Promise<string[]> {
+  const errorDir = resolveDistillErrorDir(vault);
   const start = Date.now();
-  let wrapperPid: number | null = null;
-
-  // Phase 1: worktree dir disappears + capture the wrapper pid while the
-  // worktree (and its meta.json) still exists.
-  while (fs.existsSync(worktreePath)) {
-    if (wrapperPid === null) {
-      try {
-        const metaPath = path.join(
-          worktreePath,
-          NAPKIN_MARKER,
-          "distill",
-          "meta.json",
-        );
-        if (fs.existsSync(metaPath)) {
-          const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as {
-            pid?: number;
-          };
-          // Skip the pre-spawn placeholder; accept only the wrapper's
-          // own pid.
-          if (
-            typeof meta.pid === "number" &&
-            meta.pid > 0 &&
-            meta.pid !== process.pid
-          ) {
-            wrapperPid = meta.pid;
-          }
-        }
-      } catch {
-        // meta.json mid-rewrite or mid-teardown — retry next tick.
-      }
+  let outcomes: string[] = [];
+  while (Date.now() - start < timeoutMs) {
+    if (fs.existsSync(errorDir)) {
+      outcomes = fs.readdirSync(errorDir).filter((f) => f.endsWith(".outcome"));
+      if (outcomes.length > 0) break;
     }
-    if (Date.now() - start > timeoutMs) {
-      throw new Error(
-        `Wrapper did not finish within ${timeoutMs}ms: ${worktreePath}`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (outcomes.length === 0) {
+    throw new Error(
+      `No outcome sidecar appeared in ${errorDir} within ${timeoutMs}ms`,
+    );
   }
 
-  // Phase 2: wait for the wrapper process itself to exit — this releases
-  // the vault as its cwd, which afterEach's rmSync requires.
+  // Best-effort wrapper-exit wait: read the wrapper pid from any
+  // run-state file in the cache root and wait for it to die so teardown
+  // doesn't race the trap's final git operations. Skipped silently when
+  // the state file or the pid is unreadable — afterEach's retryRmSync is
+  // the backstop.
+  const cacheRoot = resolveCacheRoot(vault);
+  let wrapperPid: number | null = null;
+  try {
+    for (const name of fs.readdirSync(cacheRoot)) {
+      if (!name.endsWith(".request.json")) continue;
+      const raw = fs.readFileSync(path.join(cacheRoot, name), "utf-8");
+      const pid = (JSON.parse(raw) as { wrapperPid?: unknown }).wrapperPid;
+      if (typeof pid === "number" && pid > 0 && pid !== process.pid) {
+        wrapperPid = pid;
+        break;
+      }
+    }
+  } catch {
+    // no readable state file — skip the pid wait
+  }
   if (wrapperPid !== null) {
-    while (true) {
+    while (Date.now() - start < timeoutMs) {
       try {
         process.kill(wrapperPid, 0);
       } catch {
         break; // ESRCH — the wrapper has exited.
       }
-      if (Date.now() - start > timeoutMs) {
-        // Last resort: SIGTERM the wrapper's process group, then fail
-        // loudly — a genuine hang must surface, not silently pass.
-        try {
-          process.kill(-wrapperPid, "SIGTERM");
-        } catch {
-          // pid already dead — nothing to signal.
-        }
-        throw new Error(
-          `Wrapper pid ${wrapperPid} did not exit within ${timeoutMs}ms: ${worktreePath}`,
-        );
-      }
       await new Promise((r) => setTimeout(r, 50));
     }
   }
+  return outcomes;
 }
 
 function assertNoWrapperFailures(vault: string): void {
@@ -396,16 +366,18 @@ describe("runAutoDistill vs runDistill routing (Item 7)", () => {
     ).toBe(0);
 
     // Invoke the interval callback \u2014 this is what the real setInterval would
-    // call on tick. If wiring is correct, it routes to runAutoDistill and
-    // creates a worktree synchronously (before detached spawn returns).
+    // call on tick. If wiring is correct, it routes to runAutoDistill.
     capturedInterval?.();
 
-    // Worktree created under $XDG_CACHE_HOME/napkin-distill/<hash>/. The
-    // directory name is the branch suffix (hex-epoch) from createDistillWorkspace.
+    // #173: the spawn no longer builds anything synchronously — the parent
+    // only writes the run-state request (`<branch-suffix>.request.json`,
+    // state "queued") under $XDG_CACHE_HOME/napkin-distill/<hash>/ and
+    // spawns the detached wrapper; the worktree itself appears only
+    // transiently mid-run inside the wrapper's build helper.
     expect(fs.existsSync(worktreesDir)).toBe(true);
     const entries = fs.readdirSync(worktreesDir);
     expect(entries.length).toBe(1);
-    expect(entries[0]).toMatch(/^[0-9a-f]{6}-\d+$/);
+    expect(entries[0]).toMatch(/^[0-9a-f]{6}-\d+\.request\.json$/);
 
     // R7-CI-2: wait for the detached wrapper to finish and assert it
     // didn't write a forensic error log. With NAPKIN_DISTILL_NO_RECURSE
@@ -414,10 +386,12 @@ describe("runAutoDistill vs runDistill routing (Item 7)", () => {
     // git add/commit/merge with nothing to commit, and exits 0 — the
     // happy path the cleanup trap removes the worktree on. A wrapper-
     // side failure (missing napkin, broken shebang) lands an error log.
-    const wt = path.join(worktreesDir, entries[0]);
-    await waitForWrapperDone(wt);
+    // Completion is observed through the outcome sidecar (#173) — the pi
+    // stub writes nothing, so the expected class is the success-class
+    // "no-content", and the worktree exists only transiently mid-run.
+    await waitForOutcomeFile(vault);
     assertNoWrapperFailures(vault);
-  }, 20_000); // per-test timeout: waitForWrapperDone now waits for the wrapper pid to EXIT (phase 2, Flake A root cause) — the default 5s budget is too tight under CI/loaded-runner conditions; 20s matches the R8-SC-7 / POST-CONV-5 precedent
+  }, 20_000); // per-test timeout: waitForOutcomeFile waits for the outcome sidecar + wrapper pid exit (the Flake A phase-2 equivalent) — the default 5s budget is too tight under CI/loaded-runner conditions; 20s matches the R8-SC-7 / POST-CONV-5 precedent
 
   test("/distill on a git-backed vault creates a worktree (matches auto-distill)", async () => {
     const { api, captured } = makeMockExtensionAPI();
@@ -433,11 +407,13 @@ describe("runAutoDistill vs runDistill routing (Item 7)", () => {
     const ctx = makeCtx();
     await captured.commands.distill.handler("", ctx);
 
+    // #173: same queued-request contract as the interval path — exactly
+    // one `<branch-suffix>.request.json` in the cache root, no worktree.
     const worktreesDir = resolveCacheRoot(vault);
     expect(fs.existsSync(worktreesDir)).toBe(true);
     const entries = fs.readdirSync(worktreesDir);
     expect(entries.length).toBe(1);
-    expect(entries[0]).toMatch(/^[0-9a-f]{6}-\d+$/);
+    expect(entries[0]).toMatch(/^[0-9a-f]{6}-\d+\.request\.json$/);
 
     // No tmp dir was created -- git available routes to worktree.
     const tmpAfter = fs
@@ -447,10 +423,9 @@ describe("runAutoDistill vs runDistill routing (Item 7)", () => {
     expect(newTmpDirs.length).toBe(0);
 
     // R7-CI-2: same wrapper-outcome assertion as the auto-distill test.
-    const wt = path.join(worktreesDir, entries[0]);
-    await waitForWrapperDone(wt);
+    await waitForOutcomeFile(vault);
     assertNoWrapperFailures(vault);
-  }, 20_000); // per-test timeout: see the interval-callback test above (Flake A phase-2 wait)
+  }, 20_000); // per-test timeout: see the interval-callback test above (outcome + wrapper-exit wait)
 
   test("/distill on a non-git vault falls back to tmp dir (tmpdir path)", async () => {
     const { api, captured } = makeMockExtensionAPI();
@@ -710,10 +685,15 @@ describe("runDistillWith failure surfacing (R8-SC-7)", () => {
     );
     expect(failureStatuses.length).toBe(1);
 
-    // Worktree directory cleaned up by the wrapper's trap.
-    expect(
-      fs.existsSync(worktreesDir) ? fs.readdirSync(worktreesDir).length : 0,
-    ).toBe(0);
+    // Worktree directory cleaned up by the wrapper's trap. #173: the
+    // cache root also holds the `<suffix>.request.json` run-state record
+    // (terminal now — it outlives the worktree until the sweep's
+    // terminal-record GC), so emptiness is pinned on the worktree-shaped
+    // entries only.
+    const leftoverWorktrees = fs.existsSync(worktreesDir)
+      ? fs.readdirSync(worktreesDir).filter((n) => /^[0-9a-f]{6}-\d+$/.test(n))
+      : [];
+    expect(leftoverWorktrees).toEqual([]);
   }, 20_000); // vitest per-test timeout (default 5000ms is too tight given the 2s poll interval; 20s is comfortable headroom for slow CI runners under load)
 });
 

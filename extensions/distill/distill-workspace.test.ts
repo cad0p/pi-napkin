@@ -22,9 +22,11 @@ import {
   readSessionId,
   removeDistillWorktree,
   resolveCacheRoot,
+  runStatePath,
   STALE_META_AGE_MS,
   STALE_WORKTREE_MINUTES,
   sweepStaleWorktrees,
+  writeRunStateAtomic,
 } from "./distill-workspace";
 
 /**
@@ -859,6 +861,88 @@ describe("cleanupStaleWorktrees", () => {
       expect(fs.existsSync(w.worktreePath)).toBe(false);
     } finally {
       cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  // #173: since the workspace build runs in the detached helper, a missing
+  // meta.json is the NORMAL state of a build in progress — the sweep
+  // consults the run-state file before the freshness fallback. A
+  // non-terminal state naming a live pid is an owned build (never reaped);
+  // the same state with every recorded pid dead is a crashed build the
+  // sweep reclaims immediately, without waiting out the 60-minute fallback.
+
+  function writeBuildInProgressState(
+    w: ReturnType<typeof createDistillWorkspace>,
+    pids: { wrapperPid: number; buildPid: number; spawnedByPid: number },
+  ): string {
+    const stateFile = runStatePath(resolveCacheRoot(vault), w.branchName);
+    writeRunStateAtomic(stateFile, {
+      version: 1,
+      state: "building",
+      vault,
+      configPath: vault,
+      errorDir: vault,
+      branchName: w.branchName,
+      worktreePath: w.worktreePath,
+      sessionForkPath: w.sessionForkPath,
+      sessionFile: sourceSession,
+      snapshotBytes: 0,
+      parentCwd: sessionDir,
+      maxDurationSecs: 600,
+      cacheRoot: resolveCacheRoot(vault),
+      queuedAt: new Date().toISOString(),
+      spawnedByPid: pids.spawnedByPid,
+      buildPid: pids.buildPid,
+      wrapperPid: pids.wrapperPid,
+    });
+    return stateFile;
+  }
+
+  test("missing-meta worktree with a crashed build (all state pids dead) is reaped even when fresh", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.rmSync(w.metaPath);
+    const stateFile = writeBuildInProgressState(w, {
+      wrapperPid: findDeadPid(),
+      buildPid: findDeadPid(),
+      spawnedByPid: findDeadPid(),
+    });
+
+    try {
+      // No mtime backdating: the pre-#173 freshness rule would keep this
+      // entry for an hour. The dead-pids run-state is the stale-lock
+      // recovery path that reclaims it immediately.
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(1);
+      expect(fs.existsSync(w.worktreePath)).toBe(false);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+      fs.rmSync(stateFile, { force: true });
+    }
+  });
+
+  test("missing-meta worktree whose run-state names a live pid is kept as a build in progress", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.rmSync(w.metaPath);
+    const stateFile = writeBuildInProgressState(w, {
+      wrapperPid: process.pid, // the live test process stands in for the wrapper
+      buildPid: findDeadPid(),
+      spawnedByPid: findDeadPid(),
+    });
+
+    try {
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      expect(result.kept).toEqual([
+        {
+          path: w.worktreePath,
+          branch: w.branchName,
+          reason: "workspace build in progress (state building)",
+        },
+      ]);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+      fs.rmSync(stateFile, { force: true });
     }
   });
 

@@ -31,14 +31,16 @@ import {
   findDistillOutcomeForBranch,
   getDistillState,
   getDistillTouchedFilesPostSquash,
+  readRunState,
+  resolveCacheRoot,
   resolveDistillErrorDir,
+  runStatePath,
   spawnDistillInWorktree,
 } from "./distill-workspace";
 import {
   markDistillFailureLedgerSeen,
   surfaceDistillFailureLedger,
   surfaceHealthFindings,
-  surfaceSetupError,
 } from "./health-notify";
 import { isAutoDistillEligible } from "./session-eligibility";
 import { getSessionTouchedFiles } from "./session-touched-files";
@@ -989,48 +991,29 @@ export default function (pi: ExtensionAPI) {
             fs.existsSync(path.join(vaultInfo.contentPath, ".git")) &&
             sessionFile
           ) {
-            // Full health-check before the shutdown distill spawns. The
-            // shutdown handler is the last chance to surface a notify
-            // before the session ends; an error finding aborts the
-            // spawn (corrupt config, malformed markers, etc.) so the
-            // wrapper doesn't get handed an unusable vault.
-            const setup = ensureVaultReadyForDistill(
-              {
-                contentPath: vaultInfo.contentPath,
-                configPath: vaultInfo.configPath,
-              },
-              "full",
-            );
-            const { hasErrors } = surfaceHealthFindings(ctx, setup.findings);
-            surfaceSetupError(ctx, setup.error);
-            if (!hasErrors && !setup.error) {
-              const modelStr = config.model
-                ? `${config.model.provider}/${config.model.id}`
-                : undefined;
-              let sessionTouchedFiles: string[] = [];
-              try {
-                sessionTouchedFiles = Array.from(
-                  getSessionTouchedFiles(ctx.sessionManager),
-                );
-              } catch {
-                // Best-effort: a session-read failure must not block shutdown distill.
-              }
-              spawnDistillInWorktree({
-                vault: vaultInfo.contentPath,
-                sessionFile,
-                parentCwd: ctx.cwd,
-                sessionTouchedFiles,
-                maxDurationSecs: Math.round(
-                  getMaxDistillDurationMs(config) / 1000,
-                ),
-                model: modelStr,
-              });
-              // Mark this size as "spawned" so if the parent re-enters shutdown
-              // (unlikely but possible with session switch), we don't duplicate.
-              lastSpawnedSize = currentSize;
-            }
-            // On error: do not advance lastSpawnedSize so a subsequent
-            // recovery attempt can re-fire.
+            // #173: the full health check and the touched-files extraction
+            // moved into the detached build helper — they cost 150-350 ms
+            // of the shutdown critical path and the shell prompt is already
+            // waiting. The spawn below is the cheap synchronous minimum
+            // (stat, request write, detached spawn): pi exits immediately
+            // and the helper builds the workspace after pi is gone. Health
+            // failures surface through the forensic log + outcome sidecar +
+            // the next session_start's failure ledger.
+            const modelStr = config.model
+              ? `${config.model.provider}/${config.model.id}`
+              : undefined;
+            spawnDistillInWorktree({
+              vault: vaultInfo.contentPath,
+              sessionFile,
+              parentCwd: ctx.cwd,
+              maxDurationSecs: Math.round(
+                getMaxDistillDurationMs(config) / 1000,
+              ),
+              model: modelStr,
+            });
+            // Mark this size as "spawned" so if the parent re-enters shutdown
+            // (unlikely but possible with session switch), we don't duplicate.
+            lastSpawnedSize = currentSize;
           }
         }
       }
@@ -1354,6 +1337,13 @@ export default function (pi: ExtensionAPI) {
 
     isRunning = true;
     const startTime = Date.now();
+    // #173: the worktree (target) no longer exists at spawn time — the
+    // detached helper builds it over the next seconds-to-minutes. The
+    // pre-#173 completion rule "target disappeared" would fire instantly.
+    // Track whether the target was ever observed; before it appears, only
+    // a terminal probe (outcome sidecar or forensic error log from a
+    // failed build) may complete the run.
+    let targetSeen = false;
 
     if (ctx.hasUI && theme && showStatus) {
       ctx.ui.setStatus(
@@ -1371,14 +1361,44 @@ export default function (pi: ExtensionAPI) {
       const elapsed = Math.floor((Date.now() - startTime) / 1000);
       const timedOut = Date.now() - startTime > getMaxDistillDurationMs(config);
 
-      if (fs.existsSync(target) && !timedOut) {
-        if (ctx.hasUI && theme && showStatus) {
-          ctx.ui.setStatus(
-            "napkin-distill",
-            theme.fg("accent", "●") + theme.fg("dim", ` distill ${elapsed}s`),
-          );
+      const targetExists = fs.existsSync(target);
+      if (targetExists) targetSeen = true;
+
+      if (!timedOut) {
+        if (targetExists) {
+          if (ctx.hasUI && theme && showStatus) {
+            ctx.ui.setStatus(
+              "napkin-distill",
+              theme.fg("accent", "●") + theme.fg("dim", ` distill ${elapsed}s`),
+            );
+          }
+          return;
         }
-        return;
+        if (!targetSeen) {
+          // Build phase (#173): the helper is creating the workspace in
+          // its own process. A terminal artifact already present means the
+          // build FAILED before the worktree ever existed — fall through
+          // to completion handling which surfaces it. Otherwise keep
+          // waiting; the timeout below is the backstop for a build that
+          // dies without writing anything (same cover the pre-#173 design
+          // had for a SIGKILLed wrapper).
+          let buildEnded = false;
+          try {
+            buildEnded = Boolean(checkFailure?.() || checkOutcome?.());
+          } catch {
+            buildEnded = false;
+          }
+          if (!buildEnded) {
+            if (ctx.hasUI && theme && showStatus) {
+              ctx.ui.setStatus(
+                "napkin-distill",
+                theme.fg("accent", "●") +
+                  theme.fg("dim", ` distill: building ${elapsed}s`),
+              );
+            }
+            return;
+          }
+        }
       }
 
       if (pollHandle) {
@@ -1550,20 +1570,11 @@ export default function (pi: ExtensionAPI) {
           path.join(args.vaultContentPath, ".git"),
         );
         if (gitPresent && args.config.enabled) {
-          // Full health-check before the worktree-based spawn. Surfaces
-          // auto-recovered findings as info notifies; aborts the spawn
-          // when any error finding fires (corrupt config, malformed
-          // gitignore markers, etc.).
-          const setup = ensureVaultReadyForDistill(
-            {
-              contentPath: args.vaultContentPath,
-              configPath: args.vaultConfigPath,
-            },
-            "full",
-          );
-          const { hasErrors } = surfaceHealthFindings(args.ctx, setup.findings);
-          surfaceSetupError(args.ctx, setup.error);
-          if (hasErrors || setup.error) return null;
+          // #173: the full health check moved into the detached build
+          // helper — running it here cost 130-160 ms of main-thread block
+          // per spawn. Health-check failures now surface through the
+          // outcome sidecar + forensic log exactly like wrapper failures
+          // (poll-time notify), plus the session_start failure ledger.
           return worktreeSpawnFn(args);
         }
         return tmpdirSpawnFn(args);
@@ -1592,20 +1603,12 @@ export default function (pi: ExtensionAPI) {
         return { ok: true };
       },
       spawnFn: (args) => {
-        // Full health-check before each tick: rewires drift in the
-        // managed gitignore block, re-emits structured findings, aborts
-        // the spawn on any error finding (corrupt config, malformed
-        // markers). Auto-distill always uses the worktree path.
-        const setup = ensureVaultReadyForDistill(
-          {
-            contentPath: args.vaultContentPath,
-            configPath: args.vaultConfigPath,
-          },
-          "full",
-        );
-        const { hasErrors } = surfaceHealthFindings(args.ctx, setup.findings);
-        surfaceSetupError(args.ctx, setup.error);
-        if (hasErrors || setup.error) return null;
+        // #173: the full health check moved into the detached build
+        // helper (it cost 130-160 ms of main-thread block per tick).
+        // Error findings abort the build there and surface through the
+        // outcome sidecar + forensic log + session_start ledger; the
+        // check's auto-recovery work (gitignore repair, seeding) still
+        // runs, just off the main thread.
         return worktreeSpawnFn(args);
       },
     });
@@ -1672,29 +1675,26 @@ export default function (pi: ExtensionAPI) {
       const modelStr = config.model
         ? `${config.model.provider}/${config.model.id}`
         : undefined;
-      let sessionTouchedFiles: string[] = [];
-      try {
-        sessionTouchedFiles = Array.from(
-          getSessionTouchedFiles(c.sessionManager),
-        );
-      } catch {
-        // Best-effort: overlap detection already treats session extraction as
-        // advisory; the distill spawn must not fail because it couldn't read
-        // the parent session's in-memory entries.
-      }
+      // #173: the spawn is now non-blocking — the sweep, full health
+      // check, worktree creation, session fork, touched-files extraction
+      // and prompt build all run in the detached wrapper's helper. This
+      // call only validates cheap gates, snapshots the session byte
+      // length, writes the run-state request and spawns the wrapper.
       const result = spawnDistillInWorktree({
         vault: vaultContentPath,
         sessionFile,
         parentCwd: c.cwd,
-        sessionTouchedFiles,
         maxDurationSecs: Math.round(getMaxDistillDurationMs(config) / 1000),
         model: modelStr,
       });
-      // Capture startSha so the completion handler can diff post-squash
-      // against the main vault's HEAD. The wrapper removes the worktree
-      // (including meta.json) before completion fires, so we have to
-      // capture it here on the JS side.
-      const startSha = result.workspace.startSha;
+      // startSha is unknown at spawn time now — the helper records it in
+      // the run-state file once the worktree exists. The completion
+      // handler reads it back from there; the file outlives the worktree
+      // in the cache root until the sweep's terminal-record GC.
+      const stateFilePath = runStatePath(
+        resolveCacheRoot(vaultContentPath),
+        result.workspace.branchName,
+      );
       // Same for the branch suffix and error dir — needed by the
       // failure-surfacing probe (R7-SC-3) since the worktree is gone
       // by the time we look.
@@ -1710,7 +1710,11 @@ export default function (pi: ExtensionAPI) {
           }
         },
         onComplete: (rctx) => {
-          postOverlapNoticeOnCompletion(rctx, vaultContentPath, startSha);
+          postOverlapNoticeOnCompletion(
+            rctx,
+            vaultContentPath,
+            readRunState(stateFilePath)?.startSha,
+          );
         },
         checkFailure: () => findDistillErrorLogForBranch(errorDir, branchShort),
         checkOutcome: () => findDistillOutcomeForBranch(errorDir, branchShort),
