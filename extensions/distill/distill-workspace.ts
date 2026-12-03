@@ -32,8 +32,8 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { findVault, NAPKIN_MARKER } from "@cad0p/napkin/vault";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
+import { forkSessionPrefix } from "./session-fork";
 
 /**
  * Per-subcommand wall-clock ceiling for `git` invocations from the
@@ -305,6 +305,16 @@ export interface DistillRunState {
   finishedAt?: string;
   /** Outcome sidecar class once terminal (`merged-content`, `failed:x`, …). */
   terminalClass?: string;
+  /**
+   * `dev:ino` of the session file at spawn time (review round-1 finding
+   * 18). pi's session file is append-only in normal operation, but a
+   * wholesale replacement (migration rewrite, manual swap) invalidates
+   * the byte-count snapshot silently — same length or longer, different
+   * content. The helper compares the inode before copying and fails the
+   * build loudly on mismatch: a replaced file is not the file the
+   * distill decided on.
+   */
+  sessionInode?: string;
   /** Vault HEAD at worktree creation — the overlap diff fork point. */
   startSha?: string;
   defaultBranch?: string;
@@ -328,7 +338,10 @@ export function runStatePath(cacheRoot: string, branchName: string): string {
 }
 
 /**
- * Atomically write a run-state record (tmp file + rename, same filesystem).
+ * Atomically write a run-state record (tmp file + rename, same filesystem,
+ * fsync before and after so a crash cannot resurrect a zero-byte or stale
+ * record — review round-1). Mode 0600: the record names session paths and
+ * vault layout, and the cache root itself is 0700.
  * Throws on I/O error — state transitions are load-bearing for the sweep,
  * so a write that cannot land must surface to the caller rather than
  * silently desynchronise the lifecycle.
@@ -338,9 +351,35 @@ export function writeRunStateAtomic(
   state: DistillRunState,
 ): void {
   const tmp = `${statePath}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeSync(fd, `${JSON.stringify(state, null, 2)}\n`);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, statePath);
+  // Best-effort directory fsync so the rename itself is durable. Not every
+  // filesystem supports opening a directory — failure here is not fatal.
+  try {
+    const dfd = fs.openSync(path.dirname(statePath), "r");
+    try {
+      fs.fsyncSync(dfd);
+    } finally {
+      fs.closeSync(dfd);
+    }
+  } catch {
+    // best-effort durability only
+  }
 }
+
+/**
+ * Maximum byte size of a legitimate run-state file. Real requests are
+ * ~1 KB of JSON; a cap refuses pathologically large or adversarially
+ * planted files before JSON.parse can burn memory/CPU in the helper
+ * (review round-1 finding 19).
+ */
+export const RUN_STATE_MAX_BYTES = 1024 * 1024;
 
 /**
  * Read a run-state file. Returns null when the file is missing, unreadable,
@@ -349,6 +388,8 @@ export function writeRunStateAtomic(
  */
 export function readRunState(statePath: string): DistillRunState | null {
   try {
+    const st = fs.statSync(statePath);
+    if (st.size > RUN_STATE_MAX_BYTES) return null;
     const raw = fs.readFileSync(statePath, "utf-8");
     const parsed = JSON.parse(raw) as DistillRunState;
     if (
@@ -370,6 +411,12 @@ export function readRunState(statePath: string): DistillRunState | null {
  * Read-merge-write a run-state transition. Throws when the file cannot be
  * read or written — the helper treats that as a build failure because a
  * lifecycle the sweep cannot observe is unsafe to continue.
+ *
+ * Terminal states are sticky: once a run is `finished` or `failed`, a
+ * late non-terminal write (an orphaned helper's delayed `running`
+ * transition landing after the wrapper trap already recorded the
+ * terminal state — review round-1 finding 13) is refused rather than
+ * resurrecting the run in the lifecycle record.
  */
 export function transitionRunState(
   statePath: string,
@@ -381,9 +428,106 @@ export function transitionRunState(
       `run-state file missing or unreadable at transition: ${statePath}`,
     );
   }
+  if (
+    (current.state === "finished" || current.state === "failed") &&
+    patch.state !== undefined &&
+    patch.state !== "finished" &&
+    patch.state !== "failed"
+  ) {
+    throw new DistillError(
+      `refusing terminal→non-terminal run-state transition (${current.state} → ${patch.state}) at ${statePath}`,
+    );
+  }
   const next = { ...current, ...patch };
   writeRunStateAtomic(statePath, next);
   return next;
+}
+
+/**
+ * Strictly validate a run-state record for consumption by the detached
+ * build helper (review round-1 finding 2). The file lives in a writable
+ * cache directory and drives `git worktree` operations plus recursive
+ * deletion, so nothing in it may be trusted by shape alone:
+ *
+ *   - schema: every required field present, correct type, sane bounds;
+ *   - `branchName` matches the generated `distill/<hex>-<epoch>` shape;
+ *   - every path absolute; `worktreePath`/`sessionForkPath`/`cacheRoot`
+ *     must EQUAL the values independently recomputed from `vault` +
+ *     `branchName` — the file's copies are never trusted;
+ *   - `errorDir` contained in `configPath`.
+ *
+ * Returns a list of violations; empty means valid. Never throws — a
+ * malformed file is data, not an exception.
+ */
+export function validateRunState(state: DistillRunState): string[] {
+  const violations: string[] = [];
+  const need = (cond: boolean, msg: string) => {
+    if (!cond) violations.push(msg);
+  };
+  need(state.version === 1, `version must be 1 (got ${state.version})`);
+  need(
+    ["queued", "building", "running", "finished", "failed"].includes(
+      state.state,
+    ),
+    `unknown state '${state.state}'`,
+  );
+  const abs = (v: unknown): v is string =>
+    typeof v === "string" && path.isAbsolute(v);
+  for (const key of [
+    "vault",
+    "configPath",
+    "errorDir",
+    "worktreePath",
+    "sessionForkPath",
+    "sessionFile",
+    "parentCwd",
+    "cacheRoot",
+  ] as const) {
+    need(abs(state[key]), `${key} must be an absolute path`);
+  }
+  if (!abs(state.vault) || !abs(state.branchName)) return violations;
+  need(
+    /^distill\/[0-9a-f]{6,32}-\d{6,}$/.test(state.branchName),
+    `branchName '${state.branchName}' does not match the generated shape`,
+  );
+  need(
+    Number.isSafeInteger(state.snapshotBytes) && state.snapshotBytes >= 0,
+    `snapshotBytes must be a non-negative safe integer`,
+  );
+  need(
+    Number.isSafeInteger(state.maxDurationSecs) &&
+      state.maxDurationSecs > 0 &&
+      state.maxDurationSecs <= 24 * 3600,
+    `maxDurationSecs must be a positive integer within one day`,
+  );
+  need(
+    Number.isSafeInteger(state.spawnedByPid) && state.spawnedByPid > 0,
+    `spawnedByPid must be a positive integer`,
+  );
+  if (violations.length > 0) return violations;
+  // Recomputed-path equality: the file's copies are assertions, not input.
+  const suffix = state.branchName.slice("distill/".length);
+  const wantCacheRoot = resolveCacheRoot(state.vault);
+  need(
+    state.cacheRoot === wantCacheRoot,
+    `cacheRoot mismatch: file says ${state.cacheRoot}, recomputed ${wantCacheRoot}`,
+  );
+  const wantWorktree = path.join(state.cacheRoot, suffix);
+  need(
+    state.worktreePath === wantWorktree,
+    `worktreePath mismatch: file says ${state.worktreePath}, recomputed ${wantWorktree}`,
+  );
+  const wantFork = path.join(wantWorktree, DISTILL_SUBDIR, "session.jsonl");
+  need(
+    state.sessionForkPath === wantFork,
+    `sessionForkPath mismatch: file says ${state.sessionForkPath}, recomputed ${wantFork}`,
+  );
+  const relErr = path.relative(state.configPath, state.errorDir);
+  need(
+    relErr.length > 0 && !relErr.startsWith("..") && !path.isAbsolute(relErr),
+    `errorDir must live inside configPath`,
+  );
+  return violations;
 }
 
 /**
@@ -965,31 +1109,25 @@ export function createDistillWorkspace(
     const distillDir = path.join(worktreePath, DISTILL_SUBDIR);
     fs.mkdirSync(distillDir, { recursive: true });
 
-    // SessionManager.forkFrom writes to <sessionDir>/<uuid>.jsonl. We want a
-    // deterministic name (`session.jsonl`) so the wrapper script can reference
-    // it without globbing.
+    // The fork is vendored (./session-fork) rather than pi's
+    // SessionManager.forkFrom: the detached build helper runs as a plain
+    // node process where the pi-coding-agent peer is unresolvable in
+    // production installs (pi installs extensions with peer resolution
+    // disabled — review round-1 finding 1). The vendored fork writes the
+    // same artifact — fresh header, verbatim entries — directly at the
+    // deterministic `session.jsonl` name the wrapper references, and
+    // points parentSession at the REAL source session, never at the
+    // transient snapshot prefix copy.
     //
     // Target cwd is the PARENT's cwd, not the worktree path — see the
     // `parentCwd` parameter docstring above for the full rationale.
-    const forkedSm = SessionManager.forkFrom(
-      options.forkSourceFile ?? sourceSessionFile,
-      parentCwd,
-      distillDir,
-    );
-    const forkedFile = forkedSm.getSessionFile();
-    if (!forkedFile) {
-      throw new DistillError(
-        "SessionManager.forkFrom did not produce a session file",
-      );
-    }
-
     const sessionForkPath = path.join(distillDir, "session.jsonl");
-    if (forkedFile !== sessionForkPath) {
-      if (fs.existsSync(sessionForkPath)) {
-        fs.rmSync(sessionForkPath, { force: true });
-      }
-      fs.renameSync(forkedFile, sessionForkPath);
-    }
+    forkSessionPrefix({
+      prefixFile: options.forkSourceFile ?? sourceSessionFile,
+      targetFile: sessionForkPath,
+      cwd: parentCwd,
+      parentSessionPath: sourceSessionFile,
+    });
 
     const metaPath = path.join(distillDir, "meta.json");
     const meta: DistillMeta = {
@@ -1075,7 +1213,7 @@ export function parseWorktreeList(
  * EPERM when it exists but is owned by another user (still "alive" from our
  * perspective — don't clean up someone else's worktree).
  */
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -1116,6 +1254,17 @@ export const STALE_META_AGE_MS = STALE_WORKTREE_MINUTES * 60 * 1000;
  * running for a long time.
  */
 export const WRAPPER_START_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * Maximum age for which a run-state file's pid-liveness evidence is
+ * honoured (review round-1 finding 10). Pids are recycled by the OS; a
+ * dead run whose recorded pid got reused by an unrelated long-lived
+ * process would otherwise be kept — and keep its multi-hundred-MB
+ * worktree — forever. Past this age the sweep evaluates the ordinary
+ * probes regardless of pid evidence. No legitimate build or run takes a
+ * day: the agent budget is minutes.
+ */
+export const RUNSTATE_LIVE_PID_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function hasDistillWrapperStarted(worktreePath: string): boolean {
   return fs.existsSync(
@@ -1341,16 +1490,31 @@ export function sweepStaleWorktrees(
         // the same state with every recorded pid dead is a crashed build
         // the sweep may reclaim immediately (stale-lock recovery) instead
         // of waiting out the 60-minute freshness fallback.
-        const state = readRunState(
-          runStatePath(resolveCacheRoot(vaultPath), entry.branch),
+        const stateFilePath = runStatePath(
+          resolveCacheRoot(vaultPath),
+          entry.branch,
         );
+        const state = readRunState(stateFilePath);
+        // Review round-1 finding 10: pid evidence decays. A recycled pid
+        // belonging to an unrelated long-lived process would otherwise pin
+        // a dead run's debris forever — past 24 h the live-pid exemption
+        // is ignored and the ordinary probes decide. No legitimate build
+        // takes a day.
+        let stateAgeMs = 0;
+        try {
+          stateAgeMs = now - fs.statSync(stateFilePath).mtimeMs;
+        } catch {
+          stateAgeMs = Number.POSITIVE_INFINITY;
+        }
+        const pidEvidenceValid = stateAgeMs < RUNSTATE_LIVE_PID_MAX_AGE_MS;
         if (state && state.state !== "finished" && state.state !== "failed") {
-          finished = runStateHasLivePid(state)
-            ? {
-                ok: false,
-                reason: `workspace build in progress (state ${state.state})`,
-              }
-            : { ok: true };
+          finished =
+            pidEvidenceValid && runStateHasLivePid(state)
+              ? {
+                  ok: false,
+                  reason: `workspace build in progress (state ${state.state})`,
+                }
+              : { ok: true };
         } else if (state) {
           // Terminal state whose meta never landed: the build failed or
           // the wrapper died before writing meta.json — safe to evaluate
@@ -1385,7 +1549,35 @@ export function sweepStaleWorktrees(
         ) {
           finished = { ok: true };
         } else if (!isPidAlive(meta.pid)) {
-          finished = { ok: true };
+          // Review round-1 finding 17: a dead wrapper pid can mean an
+          // orphaned agent still working — the wrapper shell died while
+          // its child pi survived. The dirty/ancestry probes below catch
+          // most of those, but an agent in a momentarily-clean state is
+          // reapable while still in-budget. Consult the run-state: a
+          // non-terminal run whose agent budget (plus kill grace) has not
+          // yet elapsed is kept as possibly-orphaned rather than finished.
+          const stateForOrphan = readRunState(
+            runStatePath(resolveCacheRoot(vaultPath), entry.branch),
+          );
+          const orphanBasis =
+            stateForOrphan?.runningAt ??
+            stateForOrphan?.buildingAt ??
+            stateForOrphan?.queuedAt;
+          const orphanBudgetMs =
+            (stateForOrphan?.maxDurationSecs ?? 600) * 1000 + 90 * 1000;
+          const orphanInBudget =
+            stateForOrphan &&
+            stateForOrphan.state !== "finished" &&
+            stateForOrphan.state !== "failed" &&
+            typeof orphanBasis === "string" &&
+            now - Date.parse(orphanBasis) < orphanBudgetMs;
+          finished = orphanInBudget
+            ? {
+                ok: false,
+                reason:
+                  "wrapper pid dead but run-state non-terminal and within budget (possibly orphaned agent)",
+              }
+            : { ok: true };
         } else if (
           now - mtime > WRAPPER_START_GRACE_MS &&
           !hasDistillWrapperStarted(entry.path)
@@ -1462,19 +1654,35 @@ export function sweepStaleWorktrees(
     try {
       const cacheRoot = resolveCacheRoot(vaultPath);
       for (const name of fs.readdirSync(cacheRoot)) {
-        if (!name.endsWith(".request.json")) continue;
-        const statePath = path.join(cacheRoot, name);
+        // Run-state files plus their transient siblings (review round-1
+        // finding 12): crashed atomic-write temps and leftover session
+        // prefix copies. Same age guard; the prefix copy carries no lock
+        // semantics and tmp files are by definition unfinished writes.
+        const isState = name.endsWith(".request.json");
+        const isTemp = name.includes(".request.json.") && name.endsWith(".tmp");
+        const isPrefix = name.endsWith(".session-prefix.jsonl");
+        if (!isState && !isTemp && !isPrefix) continue;
+        const filePath = path.join(cacheRoot, name);
         let ageMs = 0;
         try {
-          ageMs = now - fs.statSync(statePath).mtimeMs;
+          ageMs = now - fs.statSync(filePath).mtimeMs;
         } catch {
           continue;
         }
         if (ageMs < STALE_META_AGE_MS) continue;
-        const state = readRunState(statePath);
-        if (state && runStateHasLivePid(state)) continue;
+        if (isState) {
+          const state = readRunState(filePath);
+          // Review round-1 finding 10: the live-pid exemption decays after
+          // 24 h — a recycled pid must not pin debris forever.
+          if (
+            state &&
+            ageMs < RUNSTATE_LIVE_PID_MAX_AGE_MS &&
+            runStateHasLivePid(state)
+          )
+            continue;
+        }
         try {
-          fs.rmSync(statePath, { force: true });
+          fs.rmSync(filePath, { force: true });
         } catch {
           // best-effort — a locked or racing file is retried next sweep
         }
@@ -1830,10 +2038,16 @@ export function spawnDistillInWorktree(
   // Snapshot the session byte length BEFORE anything else can yield. This
   // is the whole "snapshot" the design requires: the file is append-only
   // for the session's lifetime, so a byte length at a line boundary pins
-  // exactly the entries this distill decided on.
+  // exactly the entries this distill decided on. The inode is recorded
+  // alongside: a wholesale file replacement (never an append) invalidates
+  // the byte-count contract, and the helper refuses to fork a file that
+  // is not the one the parent snapshotted (review round-1 finding 18).
   let snapshotBytes: number;
+  let sessionInode: string | undefined;
   try {
-    snapshotBytes = fs.statSync(sessionFile).size;
+    const st = fs.statSync(sessionFile);
+    snapshotBytes = st.size;
+    sessionInode = `${st.dev}:${st.ino}`;
   } catch (err) {
     throw new DistillError(
       `session file cannot be stat'ed: ${sessionFile} (${
@@ -1883,9 +2097,19 @@ export function spawnDistillInWorktree(
     cacheRoot,
     queuedAt: new Date().toISOString(),
     spawnedByPid: process.pid,
+    ...(sessionInode ? { sessionInode } : {}),
   };
   try {
+    // 0700: the cache root holds session-content copies (prefix, fork,
+    // state files naming vault layout) — review round-1 finding 16.
+    // chmod after mkdir because recursive mkdir applies the umask to
+    // intermediate components.
     fs.mkdirSync(cacheRoot, { recursive: true });
+    try {
+      fs.chmodSync(cacheRoot, 0o700);
+    } catch {
+      // best-effort on filesystems without posix modes
+    }
     writeRunStateAtomic(statePath, runState);
   } catch (err) {
     throw new DistillError(
@@ -1906,7 +2130,7 @@ export function spawnDistillInWorktree(
   try {
     proc = spawnFn(
       "bash",
-      [DISTILL_WRAPPER_SCRIPT, "--request", statePath, errorDir],
+      [DISTILL_WRAPPER_SCRIPT, "--request", statePath, errorDir, cacheRoot],
       {
         cwd: parentCwd,
         detached: true,
@@ -1937,12 +2161,25 @@ export function spawnDistillInWorktree(
   // If the OS refuses the spawn (ENOMEM/EMFILE/missing bash), Node reports
   // it asynchronously as an error event. The helper never runs in that
   // case, so the queued request would otherwise leak as a phantom
-  // queued-state file in the cache root.
-  proc.once("error", () => {
+  // queued-state file in the cache root. The state file is removed — but
+  // not silently (review round-1 finding 8): a failures.log line keeps the
+  // session_start ledger able to report that this distill never started.
+  proc.once("error", (spawnErr) => {
     try {
       fs.rmSync(statePath, { force: true });
     } catch {
       // Cleanup is best-effort in an already-failing spawn path.
+    }
+    try {
+      fs.mkdirSync(errorDir, { recursive: true });
+      fs.appendFileSync(
+        path.join(errorDir, "failures.log"),
+        `${new Date().toISOString()} failed:spawn-refused branch=${branchName} detail=${String(
+          spawnErr instanceof Error ? spawnErr.message : spawnErr,
+        ).slice(0, 200)}\n`,
+      );
+    } catch {
+      // Forensic append is best-effort in an already-failing spawn path.
     }
   });
   proc.unref();

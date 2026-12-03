@@ -152,6 +152,97 @@
 
 set -uo pipefail
 
+# --- Mode detection (issue #173) -------------------------------------------
+#
+# FIRST statement with side effects, deliberately: every later failure path
+# must already know which invocation shape it is in, so it can write the
+# right forensic artifacts. Two shapes:
+#
+#   Mode A (positional, pre-#173 contract — the integration tests pin it):
+#     distill-wrapper.sh <vault> <worktree> <branch> <sessionFork> <prompt>
+#       <errorDir> [<model>] [<defaultBranch>] [<parentCwd>] [<maxDurationSecs>]
+#       [<expectedCacheRoot>]
+#   Mode B (request file, production since #173):
+#     distill-wrapper.sh --request <stateFile> <errorDir> <cacheRoot>
+#
+# In mode B the workspace does NOT exist yet: pi only wrote the run-state
+# request and spawned us, keeping its main-thread block under 10 ms. This
+# script first runs the bundled Node build helper (create-workspace.mjs,
+# resolved next to this script), which performs the sweep, the full health
+# check, `git worktree add`, the session-prefix fork, the session-writes
+# copy + autocommit and the prompt build — the work that used to stall pi
+# for 3-5 s.
+#
+# Mode B's three positional arguments are the ONLY inputs every early-exit
+# path can rely on (the run-state file may be unreadable, and the node
+# runtime may be missing). The branch suffix and the worktree path are
+# therefore DERIVED here, from the state file name and the cache root,
+# exactly as the helper derives them — so the outcome sidecar this script
+# writes on any pre-helper failure carries a branch suffix the parent
+# poller can match (review round-1 functional finding 5), and the cleanup
+# trap already knows what to remove if the helper dies mid-build.
+DISTILL_MODE="A"
+DISTILL_STATE_FILE=""
+if [ "${1:-}" = "--request" ]; then
+  DISTILL_MODE="B"
+  DISTILL_STATE_FILE="${2:-}"
+  # Positional by design: the helper cannot run and cannot be trusted yet,
+  # so the error dir and cache root must arrive out-of-band.
+  MODE_B_ERROR_DIR="${3:-}"
+  MODE_B_CACHE_ROOT="${4:-}"
+  _state_base="${DISTILL_STATE_FILE##*/}"
+  _state_base="${_state_base%.request.json}"
+  BRANCH="distill/${_state_base}"
+  BRANCH_SHORT="${_state_base}"
+  ERROR_DIR="${MODE_B_ERROR_DIR}"
+  WORKTREE="${MODE_B_CACHE_ROOT:+${MODE_B_CACHE_ROOT}/${_state_base}}"
+  EXPECTED_CACHE_ROOT="${MODE_B_CACHE_ROOT}"
+fi
+
+# meta.json path, defaulted HERE rather than at its old definition point
+# below: the cleanup trap can fire from a mode-B preflight failure, before
+# the worktree (and therefore meta.json) exists, and `set -u` turns an
+# unset META_PATH into a fatal error inside the trap.
+META_PATH=""
+if [ -n "${WORKTREE:-}" ]; then
+  META_PATH="${WORKTREE}/.napkin/distill/meta.json"
+fi
+# The node runtime the wrapper uses for JSON reads and the helper. Empty
+# until resolved; the cleanup trap tolerates that.
+REAL_NODE="${NAPKIN_DISTILL_NODE:-}"
+
+# Forensic early exit for mode B, used by every check that runs BEFORE the
+# build helper (and therefore before the outcome/log helpers below exist).
+# Writes the same artifacts the helper and the trap write, so a run that
+# never reaches the helper is still visible to the parent poller, the
+# ledger and the sweep — instead of dying silently (review round-1
+# adversarial blocking finding 4).
+mode_b_fail() {
+  local reason="$1"
+  local detail="${2:-}"
+  if [ -n "${ERROR_DIR:-}" ] && [ -n "${BRANCH_SHORT:-}" ]; then
+    mkdir -p "$ERROR_DIR" 2>/dev/null || true
+    local ts
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '%s\n%s\n' "failed:${reason}" "${detail}" \
+      > "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.outcome.tmp" 2>/dev/null \
+      && mv "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.outcome.tmp" \
+        "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.outcome" 2>/dev/null || true
+    {
+      printf '%s\n' "# napkin distill error log"
+      printf 'branch: %s\n' "${BRANCH:-unknown}"
+      printf 'worktree: %s\n' "${WORKTREE:-unknown}"
+      printf 'started: %s\n' "$ts"
+      printf 'pid: %s\n' "$$"
+      printf '\n%s wrapper preflight failed (%s): %s\n' "$ts" "$reason" "$detail"
+    } > "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.log" 2>/dev/null || true
+    printf '%s failed:%s branch=%s %s\n' "$ts" "$reason" "${BRANCH:-unknown}" "$detail" \
+      >> "$ERROR_DIR/failures.log" 2>/dev/null || true
+  fi
+  echo "distill-wrapper: ${detail:-preflight failed}" >&2
+  exit 2
+}
+
 # coreutils timeout(1) is required for the agent task's hard wall-clock
 # budget. macOS without `brew install coreutils` doesn't ship `timeout`
 # at all; Homebrew installs it as `gtimeout` by default. Detect both
@@ -163,7 +254,14 @@ set -uo pipefail
 # (CI-A-1, CLEAN-A-1, SEC-A-3).
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 if [ -z "$TIMEOUT_BIN" ]; then
-  echo "distill-wrapper: GNU coreutils timeout(1) not found on PATH (looked for 'timeout' and 'gtimeout'). Install coreutils (e.g. \`brew install coreutils\` on macOS) and re-run." >&2
+  _timeout_msg="distill-wrapper: GNU coreutils timeout(1) not found on PATH (looked for 'timeout' and 'gtimeout'). Install coreutils (e.g. \`brew install coreutils\` on macOS) and re-run."
+  # In mode B the helper has not run yet and the outcome/log helpers below
+  # do not exist, so the forensic path is the preflight one — otherwise a
+  # missing timeout(1) is a silently-dead distill.
+  if [ "$DISTILL_MODE" = "B" ]; then
+    mode_b_fail "workspace-build" "$_timeout_msg"
+  fi
+  echo "$_timeout_msg" >&2
   exit 2
 fi
 
@@ -182,71 +280,19 @@ fi
 # budget without waiting the full 30s grace.
 TIMEOUT_KILL_GRACE_SECS="${NAPKIN_DISTILL_TIMEOUT_KILL_GRACE_SECS:-30}"
 
-# --- Mode detection (issue #173) -------------------------------------------
+# --- Build helper location and mode-B request check ------------------------
 #
-# Two invocation shapes:
-#   Mode A (positional, pre-#173 contract — the integration tests pin it):
-#     distill-wrapper.sh <vault> <worktree> <branch> <sessionFork> <prompt>
-#       <errorDir> [<model>] [<defaultBranch>] [<parentCwd>] [<maxDurationSecs>]
-#       [<expectedCacheRoot>]
-#   Mode B (request file, production since #173):
-#     distill-wrapper.sh --request <stateFile> <errorDir>
-#
-# In mode B the workspace does NOT exist yet: pi only wrote the run-state
-# request and spawned us, keeping its main-thread block under 10 ms. This
-# script first runs the bundled Node build helper (create-workspace.mjs,
-# resolved next to this script), which performs the sweep, the full health
-# check, `git worktree add`, the session-prefix fork, the session-writes
-# copy + autocommit and the prompt build — the work that used to stall pi
-# for 3-5 s. The helper writes the outcome sidecar + forensic log itself on
-# failure, so a non-zero helper exit needs nothing further from us.
+# Mode detection itself already happened at the top of this file (see
+# "Mode detection (issue #173)"); the helper is INVOKED much later, after
+# the cleanup trap is installed, so a helper that dies mid-build still has
+# its partial worktree reclaimed by the trap (review round-1 adversarial
+# blocking finding 4).
 HELPER_SCRIPT="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/../create-workspace.mjs"
-DISTILL_STATE_FILE=""
-if [ "${1:-}" = "--request" ]; then
-  DISTILL_STATE_FILE="${2:-}"
-  ERROR_DIR="${3:-}"
-  if [ -z "$DISTILL_STATE_FILE" ] || [ -z "$ERROR_DIR" ]; then
-    echo "distill-wrapper: --request mode requires <stateFile> and <errorDir> arguments" >&2
-    exit 2
+if [ "$DISTILL_MODE" = "B" ]; then
+  if [ -z "$DISTILL_STATE_FILE" ] || [ -z "$ERROR_DIR" ] || \
+     [ -z "$EXPECTED_CACHE_ROOT" ]; then
+    mode_b_fail "workspace-build" "--request mode requires <stateFile> <errorDir> <cacheRoot>"
   fi
-  # Resolve the node runtime for the helper: prefer the very binary pi
-  # itself runs on (handed down as NAPKIN_DISTILL_NODE — version-manager
-  # and stripped-PATH proof), fall back to PATH lookup.
-  NODE_BIN="${NAPKIN_DISTILL_NODE:-}"
-  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
-    NODE_BIN="$(command -v node || true)"
-  fi
-  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
-    # Last-ditch forensic write without any JSON parsing: the error dir is
-    # a positional argument precisely so this path can still leave a trace.
-    mkdir -p "$ERROR_DIR" 2>/dev/null || true
-    printf '%s\n' "failed:workspace-build" > "$ERROR_DIR/$(date -u +%Y-%m-%dT%H:%M:%SZ)-$$-node-runtime-missing.outcome" 2>/dev/null || true
-    echo "distill-wrapper: no runnable node runtime for the build helper (NAPKIN_DISTILL_NODE='${NAPKIN_DISTILL_NODE:-}')" >&2
-    exit 2
-  fi
-  if [ ! -f "$HELPER_SCRIPT" ]; then
-    echo "distill-wrapper: build helper not found at $HELPER_SCRIPT (broken installation?)" >&2
-    exit 2
-  fi
-  # The helper writes meta.json with this shell's pid as the run's liveness
-  # token — one continuous owner from build through agent phase.
-  export NAPKIN_DISTILL_WRAPPER_PID=$$
-  "$NODE_BIN" "$HELPER_SCRIPT" "$DISTILL_STATE_FILE"
-  helper_rc=$?
-  if [ "$helper_rc" -ne 0 ]; then
-    # The helper already wrote the forensic log + outcome sidecar and
-    # rolled back the partial workspace; nothing further to clean up.
-    exit "$helper_rc"
-  fi
-  # Populate the same variables mode A reads positionally. The helper
-  # (owner of the run-state schema) emits shell-quoted assignments; eval
-  # is safe here because both sides of the channel are this package.
-  env_dump="$("$NODE_BIN" "$HELPER_SCRIPT" --emit-env "$DISTILL_STATE_FILE")" || env_dump=""
-  if [ -z "$env_dump" ]; then
-    echo "distill-wrapper: build helper produced no environment (state file unreadable or build incomplete)" >&2
-    exit 1
-  fi
-  eval "$env_dump"
 else
   VAULT="${1:-}"
   WORKTREE="${2:-}"
@@ -268,9 +314,16 @@ else
   EXPECTED_CACHE_ROOT="${11:-}"
 fi
 # Treat empty string as "use fallback", not "literal empty branch name".
-if [ -z "$DEFAULT_BRANCH" ]; then
+# `:-{}` because `set -u` makes a bare "$DEFAULT_BRANCH" fatal in mode B,
+# where the value arrives later from `--emit-env`.
+if [ -z "${DEFAULT_BRANCH:-}" ]; then
   DEFAULT_BRANCH="main"
 fi
+# The argument-contract checks below are mode A's. In mode B the values
+# arrive from `--emit-env` AFTER the trap is installed and the build has
+# run, so the same checks are re-run there (see "Mode B: build, then
+# populate the shared variables").
+if [ "$DISTILL_MODE" = "A" ]; then
 # parentCwd (arg 9) is required since POST-R6-CACHE: pi spawns at
 # parentCwd to keep the system prompt's `Current working directory:`
 # line byte-identical to the parent's, preserving prompt-cache hits.
@@ -305,20 +358,31 @@ if [ -z "$VAULT" ] || [ -z "$WORKTREE" ] || [ -z "$BRANCH" ] || \
   echo "distill-wrapper: missing required argument" >&2
   exit 2
 fi
+fi
 
 # Validate maxDurationSecs is a positive integer. timeout(1) accepts
 # decimal seconds and unit suffixes (`30s`, `5m`, `1h`); we restrict
 # to integer seconds for predictability and to surface contract drift
-# loud and early.
-case "$MAX_DURATION_SECS" in
-  ''|*[!0-9]*)
-    echo "distill-wrapper: maxDurationSecs (arg 10) must be a positive integer (got '$MAX_DURATION_SECS')" >&2
+# loud and early. A function because both modes must apply it: mode A
+# right here, mode B after `--emit-env` populates the variable.
+validate_max_duration() {
+  case "${MAX_DURATION_SECS:-}" in
+    ''|*[!0-9]*)
+      _msg="distill-wrapper: maxDurationSecs (arg 10) must be a positive integer (got '${MAX_DURATION_SECS:-}')"
+      if [ "$DISTILL_MODE" = "B" ]; then mode_b_fail "workspace-build" "$_msg"; fi
+      echo "$_msg" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$MAX_DURATION_SECS" -le 0 ]; then
+    _msg="distill-wrapper: maxDurationSecs (arg 10) must be > 0 (got '$MAX_DURATION_SECS')"
+    if [ "$DISTILL_MODE" = "B" ]; then mode_b_fail "workspace-build" "$_msg"; fi
+    echo "$_msg" >&2
     exit 2
-    ;;
-esac
-if [ "$MAX_DURATION_SECS" -le 0 ]; then
-  echo "distill-wrapper: maxDurationSecs (arg 10) must be > 0 (got '$MAX_DURATION_SECS')" >&2
-  exit 2
+  fi
+}
+if [ "$DISTILL_MODE" = "A" ]; then
+  validate_max_duration
 fi
 
 # Export so any subprocess (the agent's bash tool, downstream pi
@@ -1060,6 +1124,98 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+
+# --- Mode B: build, then populate the shared variables (issue #173) ---------
+#
+# Runs AFTER the trap above on purpose: the helper can die at any point
+# inside `git worktree add` or the session fork, and the trap's
+# worktree/branch teardown is the only thing that reclaims the debris.
+# WORKTREE and BRANCH are already set (derived from the state-file name
+# and the cache root at the top of this file), so the trap is meaningful
+# even before the helper says a word.
+if [ "$DISTILL_MODE" = "B" ]; then
+  if [ ! -f "$DISTILL_STATE_FILE" ]; then
+    mode_b_fail "workspace-build" "run-state file missing or unreadable at $DISTILL_STATE_FILE"
+  fi
+  # Resolve the node runtime for the helper: prefer the very binary pi
+  # itself runs on (handed down as NAPKIN_DISTILL_NODE — version-manager
+  # and stripped-PATH proof), fall back to PATH lookup.
+  NODE_BIN="${NAPKIN_DISTILL_NODE:-}"
+  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
+    NODE_BIN="$(command -v node || true)"
+  fi
+  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
+    mode_b_fail "workspace-build" "no runnable node runtime for the build helper (NAPKIN_DISTILL_NODE='${NAPKIN_DISTILL_NODE:-}')"
+  fi
+  if [ ! -f "$HELPER_SCRIPT" ]; then
+    mode_b_fail "workspace-build" "build helper not found at $HELPER_SCRIPT (broken installation?)"
+  fi
+  # The helper writes meta.json with this shell's pid as the run's liveness
+  # token — one continuous owner from build through agent phase.
+  export NAPKIN_DISTILL_WRAPPER_PID=$$
+  # Hold the wrapper's own stdout/stderr out of the way: pi spawned us with
+  # stdio=ignore, and the helper's diagnostics belong in the forensic log
+  # the helper writes, not on a discarded fd.
+  "$NODE_BIN" "$HELPER_SCRIPT" "$DISTILL_STATE_FILE"
+  helper_rc=$?
+  if [ "$helper_rc" -ne 0 ]; then
+    # The helper writes the forensic log + outcome sidecar itself and
+    # rolls back the partial workspace. Nothing further to clean up; the
+    # trap below is idempotent over a workspace that never existed.
+    exit "$helper_rc"
+  fi
+  # Populate the same variables mode A reads positionally. The helper
+  # (owner of the run-state schema) emits shell-quoted assignments; eval
+  # is safe here because both sides of the channel are this package.
+  env_dump="$("$NODE_BIN" "$HELPER_SCRIPT" --emit-env "$DISTILL_STATE_FILE")" || env_dump=""
+  if [ -z "$env_dump" ]; then
+    # WORKTREE/BRANCH are set, so the trap tears down whatever the build
+    # managed to create before this point.
+    mode_b_fail "workspace-build" "build helper produced no environment (state file unreadable or build incomplete)"
+  fi
+  eval "$env_dump"
+
+  # Cross-checks against the values this shell derived from its own
+  # positional arguments. The helper validated the record it read; this
+  # validates that the record describes THIS run, so a swapped or
+  # tampered state file cannot point the wrapper at another worktree
+  # (review round-1 adversarial finding: emit-env trusted the file).
+  _derived_suffix="${DISTILL_STATE_FILE##*/}"
+  _derived_suffix="${_derived_suffix%.request.json}"
+  if [ "$BRANCH" != "distill/${_derived_suffix}" ]; then
+    log_error "mode B cross-check failed: state file branch '$BRANCH' does not match its name 'distill/${_derived_suffix}'"
+    write_outcome "failed:workspace-build" "The run-state record does not describe the run this wrapper was started for; refusing to continue."
+    exit 1
+  fi
+  if [ "$WORKTREE" != "$EXPECTED_CACHE_ROOT/$_derived_suffix" ]; then
+    log_error "mode B cross-check failed: worktree '$WORKTREE' is not '$EXPECTED_CACHE_ROOT/$_derived_suffix' (the parent's cache root)"
+    write_outcome "failed:workspace-build" "The run-state record names a worktree outside the parent's cache root; refusing to continue."
+    exit 1
+  fi
+  if [ "$ERROR_DIR" != "$MODE_B_ERROR_DIR" ]; then
+    log_error "mode B cross-check failed: error dir '$ERROR_DIR' does not match the positional '$MODE_B_ERROR_DIR'"
+    write_outcome "failed:workspace-build" "The run-state record names a different error dir than the parent passed; refusing to continue."
+    exit 1
+  fi
+  # The fork must live inside the worktree the agent will run in.
+  case "$SESSION_FORK" in
+    "$WORKTREE"/*) : ;;
+    *)
+      log_error "mode B cross-check failed: session fork '$SESSION_FORK' is not inside '$WORKTREE'"
+      write_outcome "failed:workspace-build" "The run-state record names a session fork outside its worktree; refusing to continue."
+      exit 1
+      ;;
+  esac
+  # Same argument-contract validation mode A applies, now that the values
+  # exist.
+  if [ -z "$VAULT" ] || [ -z "$WORKTREE" ] || [ -z "$BRANCH" ] || \
+     [ -z "$SESSION_FORK" ] || [ -z "$PROMPT" ] || [ -z "$ERROR_DIR" ]; then
+    log_error "mode B produced an incomplete environment (missing vault/worktree/branch/sessionFork/prompt/errorDir)"
+    write_outcome "failed:workspace-build" "The build helper's environment is incomplete; refusing to run the agent."
+    exit 1
+  fi
+  validate_max_duration
+fi
 
 # --- Update meta.json's pid to OUR pid ($$) -----------------------------------
 #

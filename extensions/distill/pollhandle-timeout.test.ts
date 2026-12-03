@@ -3,10 +3,13 @@
  *
  * Background. When auto-distill spawns a worktree, we start a 2-second
  * poll loop (`pollHandle = setInterval(...)`) that watches for the
- * detached wrapper to clean up its worktree. If the wrapper takes longer
- * than `getMaxDistillDurationMs()` (10 minutes in prod), we abandon it:
- * clear the timer, call the strategy's `cleanup`, reset `isRunning`,
- * and paint a "timed out" status. Before this test, that branch was
+ * detached wrapper to clean up its worktree. If the run takes longer than
+ * `getMaxDistillDurationMs()` (10 minutes in prod), we stop watching:
+ * clear the timer, reset `isRunning`, and paint a "timed out" status.
+ * Since #173 the poller deliberately does NOT delete the worktree — the
+ * run is detached and may still be alive, and its workspace is the only
+ * copy of its output; the wrapper's own timeout(1) ends the agent and the
+ * sweep reclaims what is left. Before this test, that branch was
  * unreached by the suite — a production regression would go unseen until
  * a real 10-minute hang, which is exactly the kind of tail event we care
  * about.
@@ -299,7 +302,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     else process.env.XDG_CACHE_HOME = _savedXdgCache;
   });
 
-  test("timeout branch: removes worktree, resets isRunning, allows next distill", async () => {
+  test("timeout branch: leaves the live worktree alone, resets isRunning, allows next distill", async () => {
     // Shrink the production 10-minute cap to ~100 ms (1/600 of a minute)
     // via the vault config so we can tick past it without real-time
     // delay. Production reads this via `getMaxDistillDurationMs(config)`.
@@ -359,15 +362,17 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     // Date.now() - startTime > getMaxDistillDurationMs().
     await new Promise((r) => setTimeout(r, 150));
 
-    // Tick #2: timeout branch fires. `spawnCleanup` runs and tears down
-    // the worktree, isRunning flips back to false.
+    // Tick #2: timeout branch fires. isRunning flips back to false and the
+    // status bar reports the timeout — but the worktree is NOT removed.
+    // #173: the run is detached and may still be alive (a long agent task
+    // is exactly what a short budget looks like), so destroying the
+    // workspace here would delete the only copy of its output. The
+    // wrapper's own timeout(1) ends the agent and the sweep reclaims the
+    // finished worktree; pi never deletes a live run's workspace.
     // biome-ignore lint/style/noNonNullAssertion: verified above
     pollInterval!.cb();
 
-    // Cleanup ran → the XDG cache worktree dir is empty (or gone). The
-    // production path calls `cleanupDistillWorkspace` which removes the
-    // worktree via `git worktree remove --force`.
-    expect(countWorktrees(vault)).toBe(0);
+    expect(countWorktrees(vault)).toBe(1);
 
     // After timeout, isRunning should be reset so a subsequent auto-tick
     // can spawn a fresh distill. Fire the auto-interval again and assert

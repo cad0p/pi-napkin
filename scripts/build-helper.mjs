@@ -9,12 +9,19 @@
  * relative imports, type syntax), so the helper's module graph is compiled
  * and bundled here at build time.
  *
- * Externals stay external ON PURPOSE: `@earendil-works/pi-coding-agent`
- * (SessionManager) and `@cad0p/napkin` are dependency/peer packages that
- * resolve at runtime from the installed package's own node_modules — the
- * same copies the in-process extension uses, so session-format behavior
- * cannot drift between the fork in pi and the fork in the helper. Bundling
- * them would freeze whatever versions the lockfile happened to hold.
+ * `@cad0p/napkin` stays external ON PURPOSE: it is a real runtime
+ * dependency of this package, resolvable from the installed package tree,
+ * and bundling it would freeze whatever version the lockfile happened to
+ * hold.
+ *
+ * `@earendil-works/pi-coding-agent` is external as a TRIPWIRE. The helper
+ * must not import pi's SessionManager at all: pi installs extensions with
+ * peer resolution disabled (`--legacy-peer-deps`), so the peer is NOT
+ * resolvable from the installed package, and a static import kills the
+ * helper at module load — before any forensic code runs (review round-1
+ * PoC). Keeping the specifier external means such an import shows up
+ * verbatim in this bundle instead of being silently inlined, and CI greps
+ * the built bundle for it (see .github/workflows/ci.yml).
  *
  * Output location is load-bearing: `create-workspace.mjs` sits in the same
  * directory as the TS sources so runtime-resolved sibling files
