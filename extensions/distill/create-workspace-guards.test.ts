@@ -85,6 +85,13 @@ describe("create-workspace guards (#173 review round 1)", () => {
     fs.mkdirSync(victim, { recursive: true });
     fs.writeFileSync(path.join(victim, "precious.md"), "do not delete\n");
     fs.mkdirSync(path.join(vault, ".napkin"), { recursive: true });
+    // A real vault has a napkin config; validateRunState now asks napkin to
+    // resolve configPath from the vault (nested-layout aware), so a bare
+    // directory is not enough.
+    fs.writeFileSync(
+      path.join(vault, ".napkin", "config.json"),
+      JSON.stringify({ vault: { root: ".." }, distill: { enabled: true } }),
+    );
     savedXdg = process.env.XDG_CACHE_HOME;
     process.env.XDG_CACHE_HOME = path.join(root, "cache");
   });
@@ -234,6 +241,10 @@ describe("create-workspace guards (#173 review round 1)", () => {
     // load-bearing (review round-1: a naive '...' would break the eval).
     const quotedVault = path.join(root, "vault with space's");
     fs.mkdirSync(path.join(quotedVault, ".napkin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(quotedVault, ".napkin", "config.json"),
+      JSON.stringify({ vault: { root: ".." }, distill: { enabled: true } }),
+    );
     const state = makeValidState(quotedVault);
     state.state = "running";
     state.defaultBranch = "main";

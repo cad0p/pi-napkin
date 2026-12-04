@@ -394,6 +394,60 @@ describe("create-workspace build helper (#173)", () => {
     });
   }, 60_000);
 
+  test("builds on a nested Obsidian-layout vault (.obsidian/.napkin)", () => {
+    // Round-3 functional finding: validateRunState must not assume the
+    // flat <vault>/.napkin layout — napkin resolves the nested Obsidian
+    // layout too, and production passes findVault(vault).configPath. A
+    // hardcoded comparison disabled distillation permanently on those
+    // vaults, which no existing test covered.
+    const nested = fs.mkdtempSync(path.join(os.tmpdir(), "cw-nested-"));
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@e",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@e",
+    };
+    const run = (args: string[]) => {
+      const r = spawnSync("git", args, { cwd: nested, env, encoding: "utf-8" });
+      if (r.status !== 0) {
+        throw new Error(
+          `git ${args.join(" ")} failed: ${r.stderr || r.stdout}`,
+        );
+      }
+    };
+    run(["init", "-q", "-b", "main"]);
+    run(["config", "commit.gpgsign", "false"]);
+    run(["config", "user.name", "t"]);
+    run(["config", "user.email", "t@e"]);
+    fs.writeFileSync(path.join(nested, "seed.md"), "# seed\n");
+    fs.mkdirSync(path.join(nested, ".obsidian", NAPKIN_MARKER), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(nested, ".obsidian", NAPKIN_MARKER, "config.json"),
+      JSON.stringify({
+        vault: { root: ".." },
+        distill: { enabled: true, intervalMinutes: 60, onShutdown: true },
+      }),
+    );
+    run(["add", "-A"]);
+    run(["commit", "-q", "-m", "seed"]);
+
+    try {
+      const req = queueDistillRequest(nested, sessionFile, sessionDir);
+      // The request must be built, not rejected by validation.
+      expect(req.stateFile).toContain("napkin-distill");
+      const r = runBuildHelper(req.stateFile);
+      expect(r.status).toBe(0);
+      const state = readRunState(req.stateFile);
+      expect(state?.state).toBe("running");
+      expect(fs.existsSync(req.worktreePath)).toBe(true);
+    } finally {
+      fs.rmSync(nested, { recursive: true, force: true });
+    }
+  });
+
   test("the build sweeps a finished merged stale worktree before building", () => {
     // Pre-create the stale shape the sweep exists for: a finished
     // (dead-pid, finishedAt) worktree whose branch is an ancestor of the

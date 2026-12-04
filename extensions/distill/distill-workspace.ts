@@ -530,12 +530,26 @@ export function validateRunState(state: DistillRunState): string[] {
   // Without this the errorDir containment check below is circular — a
   // record claiming `configPath: "/"` would make ANY absolute errorDir
   // "contained" and steer the failure writer's mkdir/append anywhere the
-  // user can write (review round-2 adversarial N7). Distill only supports
-  // napkin's subdir layout, so the config dir is exactly <vault>/.napkin.
-  const wantConfigPath = path.join(state.vault, NAPKIN_MARKER);
+  // user can write (review round-2 adversarial N7).
+  //
+  // Recomputation goes through napkin itself rather than a hardcoded
+  // `<vault>/.napkin`: napkin also resolves the nested Obsidian layout
+  // (`<vault>/.obsidian/.napkin`), and `resolveDistillErrorDir` already
+  // asks napkin for the config dir. Pure string matching would have
+  // disabled distillation permanently on every nested-layout vault
+  // (round-3 functional finding).
+  let wantConfigPath: string;
+  try {
+    wantConfigPath = findVault(state.vault).configPath;
+  } catch {
+    violations.push(
+      `vault does not resolve to a napkin config: ${state.vault}`,
+    );
+    return violations;
+  }
   need(
     state.configPath === wantConfigPath,
-    `configPath mismatch: file says ${state.configPath}, expected ${wantConfigPath}`,
+    `configPath mismatch: file says ${state.configPath}, napkin resolves ${wantConfigPath}`,
   );
   const relErr = path.relative(wantConfigPath, state.errorDir);
   need(
