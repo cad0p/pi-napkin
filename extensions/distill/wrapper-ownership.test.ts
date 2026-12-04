@@ -16,6 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MARKER } from "@cad0p/napkin";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { withNapkinOnPath } from "./_test-helpers";
 import {
   DISTILL_SUBDIR,
   type DistillRunState,
@@ -24,7 +25,6 @@ import {
   resolveDistillErrorDir,
   runStatePath,
 } from "./distill-workspace";
-import { withNapkinOnPath } from "./_test-helpers";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 
 function createVault(): string {
