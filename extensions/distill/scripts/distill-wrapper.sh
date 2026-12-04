@@ -203,6 +203,13 @@ if [ "${1:-}" = "--request" ]; then
   ERROR_DIR="${MODE_B_ERROR_DIR}"
   WORKTREE="${MODE_B_CACHE_ROOT:+${MODE_B_CACHE_ROOT}/${_state_base}}"
   EXPECTED_CACHE_ROOT="${MODE_B_CACHE_ROOT}"
+  # F2 (round-2 adversarial): the trap's git teardown must work BEFORE
+  # emit-env populated VAULT, otherwise a helper SIGKILL or an emit-env
+  # failure leaves the branch and a phantom worktree registration behind
+  # (the directory is removed by the safe-rm path, the git metadata is
+  # not). The vault is a positional argument, so it is available from the
+  # first line.
+  VAULT="${MODE_B_VAULT}"
 fi
 
 # N2 (review round 2): `set -u` turns ANY unset variable inside the
@@ -1093,6 +1100,12 @@ cleanup() {
       owner_pid="$("$owner_node" -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(String(s.wrapperPid || "")); } catch { /* unreadable: no proof of ownership either way */ }' "$DISTILL_STATE_FILE" 2>/dev/null || true)"
     fi
     if [ -n "$owner_pid" ] && [ "$owner_pid" != "$$" ]; then
+      FOREIGN_RUN=1
+    elif [ -z "$owner_pid" ] && [ ! -e "${WORKTREE:-}/.napkin/distill/meta.json" ]; then
+      # F4 (round-2 adversarial): ownership could not be established (no
+      # node, unreadable record) and no meta.json proves this wrapper built
+      # anything. Fail CLOSED — delete nothing. A leaked worktree is
+      # recoverable by the sweep; deleting another run's live one is not.
       FOREIGN_RUN=1
     fi
   fi

@@ -508,6 +508,15 @@ export function validateRunState(state: DistillRunState): string[] {
     Number.isSafeInteger(state.spawnedByPid) && state.spawnedByPid > 0,
     `spawnedByPid must be a positive integer`,
   );
+  // `queuedAt` gates the decision-time filter on session writes: an
+  // unparseable value silently turns that filter off, so a wrote-after-the-
+  // decision file would ride this distill's autocommit (round-2 adversarial
+  // F5).
+  need(
+    typeof state.queuedAt === "string" &&
+      !Number.isNaN(Date.parse(state.queuedAt)),
+    `queuedAt must be an ISO-8601 timestamp`,
+  );
   if (violations.length > 0) return violations;
   // Recomputed-path equality: the file's copies are assertions, not input.
   const suffix = state.branchName.slice("distill/".length);
@@ -547,6 +556,18 @@ export function validateRunState(state: DistillRunState): string[] {
     );
     return violations;
   }
+  // Third condition (round-2 adversarial F3): the resolved config dir must
+  // live INSIDE the vault the record names. napkin's findVault falls back to
+  // the user's global config when the directory has none, so equality alone
+  // would accept a record pointing at an arbitrary directory and validate
+  // its errorDir against the global vault's config dir.
+  const relVault = path.relative(state.vault, wantConfigPath);
+  need(
+    relVault.length > 0 &&
+      !relVault.startsWith("..") &&
+      !path.isAbsolute(relVault),
+    `napkin resolved a config dir outside the record's vault: ${wantConfigPath}`,
+  );
   need(
     state.configPath === wantConfigPath,
     `configPath mismatch: file says ${state.configPath}, napkin resolves ${wantConfigPath}`,

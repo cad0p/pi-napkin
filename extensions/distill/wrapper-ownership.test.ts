@@ -24,6 +24,7 @@ import {
   resolveDistillErrorDir,
   runStatePath,
 } from "./distill-workspace";
+import { withNapkinOnPath } from "./_test-helpers";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 
 function createVault(): string {
@@ -56,8 +57,11 @@ describe("distill-wrapper ownership and silent-death reporting (#173)", () => {
   let vault: string;
   let root: string;
   let savedXdg: string | undefined;
+  let napkinPath: { restore: () => void } | null = null;
 
   beforeEach(() => {
+    // The build's full health check requires a runnable napkin CLI.
+    napkinPath = withNapkinOnPath();
     root = fs.mkdtempSync(path.join(os.tmpdir(), "wo-"));
     savedXdg = process.env.XDG_CACHE_HOME;
     process.env.XDG_CACHE_HOME = path.join(root, "cache");
@@ -65,6 +69,8 @@ describe("distill-wrapper ownership and silent-death reporting (#173)", () => {
   });
 
   afterEach(() => {
+    napkinPath?.restore();
+    napkinPath = null;
     if (savedXdg === undefined) delete process.env.XDG_CACHE_HOME;
     else process.env.XDG_CACHE_HOME = savedXdg;
     fs.rmSync(vault, { recursive: true, force: true });
@@ -149,12 +155,30 @@ describe("distill-wrapper ownership and silent-death reporting (#173)", () => {
     // "build succeeded, wrapper died before running the agent" without
     // timing games. Before the fix, cleanup died at `cd "$VAULT"` under
     // `set -u` and the multi-hundred-MB checkout leaked forever.
+    // The sentinel proves the build really happened: --emit-env is only
+    // reached after a successful workspace build, so its absence is what
+    // made an earlier revision of this test vacuous.
+    const sentinel = path.join(root, "emit-env-reached");
     const shim = path.join(root, "node-shim.sh");
     fs.writeFileSync(
       shim,
-      `#!/bin/sh\ncase "$1" in --emit-env) exit 1 ;; esac\nexec "${process.execPath}" "$@"\n`,
+      // $2, not $1: the wrapper invokes `node <helper> --emit-env <state>`.
+      `#!/bin/sh\ncase "$2" in --emit-env) : > "${sentinel}"; exit 1 ;; esac\nexec "${process.execPath}" "$@"\n`,
       { mode: 0o755 },
     );
+    // A REAL session file: the helper forks it, so without one the build
+    // fails at `session-inode` long before emit-env and the teardown this
+    // test is about never happens.
+    const sessionFile = path.join(vault, "s.jsonl");
+    const header = `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "01a23e50-46f0-7c4f-82af-47bcc578e2f5",
+      timestamp: new Date().toISOString(),
+      cwd: vault,
+    })}\n`;
+    fs.writeFileSync(sessionFile, header);
+
     const cacheRoot = resolveCacheRoot(vault);
     const branchName = "distill/def456-1796341899";
     const state: DistillRunState = {
@@ -171,8 +195,8 @@ describe("distill-wrapper ownership and silent-death reporting (#173)", () => {
         DISTILL_SUBDIR,
         "session.jsonl",
       ),
-      sessionFile: path.join(vault, "s.jsonl"),
-      snapshotBytes: 10,
+      sessionFile,
+      snapshotBytes: fs.statSync(sessionFile).size,
       parentCwd: vault,
       maxDurationSecs: 600,
       cacheRoot,
@@ -199,9 +223,20 @@ describe("distill-wrapper ownership and silent-death reporting (#173)", () => {
         env: { ...process.env, NAPKIN_DISTILL_NODE: shim },
       },
     );
-    expect(r.status).not.toBe(0);
+    // The contract this test pins is the ARTIFACTS, not the exit status:
+    // emit-env failed after a successful build, so the trap must reclaim
+    // both the directory and the git metadata. (The exit code depends on
+    // which of several equivalent post-build failure paths ran first.)
     // The trap removed what the build created; nothing is left behind.
+    // Pre-emit-env the wrapper has no VAULT from the record, so this only
+    // holds because the vault arrives positionally (round-2 adversarial F2:
+    // gating git cleanup on the emitted VAULT left the branch and a phantom
+    // worktree registration behind, and made this test vacuous).
     expect(fs.existsSync(state.worktreePath)).toBe(false);
+    const registered = spawnSync("git", ["-C", vault, "worktree", "list"], {
+      encoding: "utf-8",
+    }).stdout;
+    expect(registered).not.toContain(state.worktreePath);
     const branches = spawnSync(
       "git",
       ["-C", vault, "branch", "--list", branchName],
@@ -209,6 +244,7 @@ describe("distill-wrapper ownership and silent-death reporting (#173)", () => {
     ).stdout;
     expect(branches.trim()).toBe("");
     expect(r.stderr ?? "").not.toContain("unbound variable");
+    expect(fs.existsSync(sentinel)).toBe(true);
   });
 
   test("a helper that dies before writing forensics still leaves an outcome (N3)", () => {
