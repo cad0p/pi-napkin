@@ -616,6 +616,19 @@ function assertVaultIsGitRepo(vaultPath: string): void {
   }
 }
 
+/**
+ * `fs.realpathSync` with a lexical fallback: symlinked vaults, macOS's
+ * /var → /private/var tmpdir and not-yet-existing paths must not change
+ * whether a write counts as inside the vault or as missing.
+ */
+function realpathOrSelf(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 const SESSION_HEADER_READ_BYTES = 64 * 1024;
 const SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
 
@@ -775,7 +788,15 @@ export function copySessionWritesToWorktree(args: {
    */
   notModifiedAfterMs?: number;
 }): CopySessionWritesResult {
-  const vaultRoot = path.resolve(args.vaultPath);
+  // Canonicalise BOTH sides before comparing (round-4 CI finding, macOS):
+  // os.tmpdir() is /var/folders/… which realpaths to /private/var/folders/…,
+  // and users' vaults are frequently reached through a symlink (~/vault →
+  // /mnt/x). A lexical `path.relative` between the raw spellings then says
+  // "outside the vault" and the session's own write is silently dropped
+  // from the autocommit. realpathOrSelf falls back to the lexical form when
+  // the path does not exist (a missing touched file is reported as
+  // "missing" below, not as "outside-vault").
+  const vaultRoot = realpathOrSelf(args.vaultPath);
   const result: CopySessionWritesResult = {
     copied: [],
     skipped: [],
@@ -786,9 +807,11 @@ export function copySessionWritesToWorktree(args: {
 
   for (const rawPath of args.touchedFiles) {
     if (typeof rawPath !== "string" || rawPath.length === 0) continue;
-    const absolute = path.isAbsolute(rawPath)
-      ? path.normalize(rawPath)
-      : path.resolve(args.parentCwd, rawPath);
+    const absolute = realpathOrSelf(
+      path.isAbsolute(rawPath)
+        ? path.normalize(rawPath)
+        : path.resolve(args.parentCwd, rawPath),
+    );
     const rel = path.relative(vaultRoot, absolute);
     if (
       rel.length === 0 ||

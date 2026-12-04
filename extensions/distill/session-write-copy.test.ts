@@ -270,6 +270,32 @@ describe("copySessionWritesToWorktree", () => {
     );
   });
 
+  test("copies through a symlinked vault path (macOS /var → /private/var case)", () => {
+    // Round-4 CI finding: the touched path and the vault root compared with
+    // path.relative across two spellings of the same directory (a symlink,
+    // or macOS's os.tmpdir()) were classified as "outside-vault" and the
+    // session's own write was dropped. Both sides are canonicalised now, so
+    // the same file reached through a symlinked vault is copied like any
+    // other. Runs on every platform: the symlink is created by the test.
+    const link = path.join(root, "vault-link");
+    fs.symlinkSync(vault, link, "dir");
+    const note = path.join(link, "daily", "via-link.md");
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, "# through a link\n");
+
+    const result = copySessionWritesToWorktree({
+      vaultPath: link,
+      worktreePath: worktree,
+      parentCwd: link,
+      touchedFiles: [note],
+    });
+
+    expect(result.copied).toEqual(["daily/via-link.md"]);
+    expect(
+      fs.readFileSync(path.join(worktree, "daily", "via-link.md"), "utf-8"),
+    ).toBe("# through a link\n");
+  });
+
   test("skips a file modified after the decision (N5: content is sampled at build time)", () => {
     const note = path.join(vault, "daily", "late-edit.md");
     fs.mkdirSync(path.dirname(note), { recursive: true });
