@@ -526,10 +526,21 @@ export function validateRunState(state: DistillRunState): string[] {
     state.sessionForkPath === wantFork,
     `sessionForkPath mismatch: file says ${state.sessionForkPath}, recomputed ${wantFork}`,
   );
-  const relErr = path.relative(state.configPath, state.errorDir);
+  // configPath is recomputed, not read: the file's copy is an assertion.
+  // Without this the errorDir containment check below is circular — a
+  // record claiming `configPath: "/"` would make ANY absolute errorDir
+  // "contained" and steer the failure writer's mkdir/append anywhere the
+  // user can write (review round-2 adversarial N7). Distill only supports
+  // napkin's subdir layout, so the config dir is exactly <vault>/.napkin.
+  const wantConfigPath = path.join(state.vault, NAPKIN_MARKER);
+  need(
+    state.configPath === wantConfigPath,
+    `configPath mismatch: file says ${state.configPath}, expected ${wantConfigPath}`,
+  );
+  const relErr = path.relative(wantConfigPath, state.errorDir);
   need(
     relErr.length > 0 && !relErr.startsWith("..") && !path.isAbsolute(relErr),
-    `errorDir must live inside configPath`,
+    `errorDir must live inside the vault's config dir`,
   );
   return violations;
 }
@@ -718,6 +729,16 @@ export function copySessionWritesToWorktree(args: {
   touchedFiles: Iterable<string>;
   /** Short session label for the autocommit message (id or name). */
   sessionLabel?: string;
+  /**
+   * Epoch-ms of the distill decision (the run-state's `queuedAt`). When
+   * set, a touched file whose mtime is newer is SKIPPED: the file was
+   * modified after pi decided what to distill, and its current bytes were
+   * never part of that decision. Copying them would fold an unrelated edit
+   * into this distill's autocommit (review round-2 adversarial N5). The
+   * write stays in the shared vault for the next distill — the dirty
+   * tracked file is also the backstop that keeps it from being stranded.
+   */
+  notModifiedAfterMs?: number;
 }): CopySessionWritesResult {
   const vaultRoot = path.resolve(args.vaultPath);
   const result: CopySessionWritesResult = {
@@ -791,6 +812,18 @@ export function copySessionWritesToWorktree(args: {
     }
     if (status.stdout.trim().length === 0) {
       result.skipped.push({ path: rel, reason: "unmodified" });
+      continue;
+    }
+
+    // Decision-time gate (N5): the bytes on disk now are not the bytes the
+    // distill decided on when a file was touched after `queuedAt`. Skip it
+    // and let the next distill carry it; the shared checkout keeps the
+    // write, so nothing is lost.
+    if (
+      args.notModifiedAfterMs !== undefined &&
+      stat.mtimeMs > args.notModifiedAfterMs
+    ) {
+      result.skipped.push({ path: rel, reason: "modified-after-snapshot" });
       continue;
     }
 
@@ -1665,6 +1698,25 @@ export function sweepStaleWorktrees(
         const isState = name.endsWith(".request.json");
         const isTemp = name.includes(".request.json.") && name.endsWith(".tmp");
         const isPrefix = name.endsWith(".session-prefix.jsonl");
+        // Build locks are directories, not files, and a crashed builder
+        // leaves one behind. `create-workspace` reclaims a stale lock on
+        // its next attempt, but a run that is never retried would keep it
+        // forever, so the sweep ages them out too (review round-2 minor).
+        if (name.endsWith(".request.json.lock")) {
+          if (
+            isOlderThanMs(path.join(cacheRoot, name), STALE_META_AGE_MS, now)
+          ) {
+            try {
+              fs.rmSync(path.join(cacheRoot, name), {
+                recursive: true,
+                force: true,
+              });
+            } catch {
+              // best-effort
+            }
+          }
+          continue;
+        }
         if (!isState && !isTemp && !isPrefix) continue;
         const filePath = path.join(cacheRoot, name);
         let ageMs = 0;
@@ -2134,7 +2186,18 @@ export function spawnDistillInWorktree(
   try {
     proc = spawnFn(
       "bash",
-      [DISTILL_WRAPPER_SCRIPT, "--request", statePath, errorDir, cacheRoot],
+      // argv: --request <state> <errorDir> <cacheRoot> <vault>. The vault
+      // and the cache root travel positionally so the wrapper can check the
+      // record against what pi actually spawned it for, instead of trusting
+      // the record's own copies (review round-2 adversarial N6).
+      [
+        DISTILL_WRAPPER_SCRIPT,
+        "--request",
+        statePath,
+        errorDir,
+        cacheRoot,
+        vault,
+      ],
       {
         cwd: parentCwd,
         detached: true,

@@ -427,7 +427,7 @@ describe("create-workspace build helper (#173)", () => {
     });
   }, 60_000);
 
-  test("refuses to build a request that is not in state queued/building", () => {
+  test("refuses to build a request that is no longer queued (NOT_OWNER exit, no forensics)", () => {
     const req = queueDistillRequest(vault, sessionFile, sessionDir);
     // Simulate a terminal record — the helper must refuse rather than
     // rebuild a workspace whose run already finished.
@@ -439,7 +439,9 @@ describe("create-workspace build helper (#173)", () => {
     );
 
     const r = runBuildHelper(req.stateFile);
-    expect(r.status).toBe(2);
+    // 75 = NOT_OWNER_EXIT: the request belongs to another run, so this
+    // process must neither build nor report (no outcome, no ledger line).
+    expect(r.status).toBe(75);
     expect(r.stderr).toContain("refusing to build");
     expect(fs.existsSync(req.worktreePath)).toBe(false);
   }, 60_000);

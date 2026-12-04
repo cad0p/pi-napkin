@@ -202,6 +202,17 @@ function assertWorktreeContained(req: DistillRunState): void {
   }
 }
 
+/**
+ * Set to true only after THIS process successfully created the worktree
+ * (see `build`). failBuild refuses every destructive step unless it is
+ * true — review round-2 adversarial N1, PoC-proven: containment alone
+ * proves "inside the cache root", not "created by me", so a crafted or
+ * corrupted record naming ANOTHER run's branch made the helper delete that
+ * run's live worktree and `git branch -D` it. Ownership is in-memory
+ * state of this very process; nothing in the file can forge it.
+ */
+let worktreeCreatedHere = false;
+
 function failBuild(
   stateFile: string,
   req: DistillRunState,
@@ -218,21 +229,26 @@ function failBuild(
     req,
     `The distill workspace could not be built (step: ${step}). See the error log alongside this outcome; the next distill retries from scratch. Detail: ${message.slice(0, 300)}`,
   );
-  // Roll back the partial workspace, containment-checked: the delete must
-  // never touch anything outside the recomputed cache root, no matter
-  // what the state file says. A failed build holds no user work: the
-  // session writes it copied still exist byte-for-byte in the shared
-  // vault checkout (copy-only contract), so deletion loses nothing.
-  try {
-    assertWorktreeContained(req);
-    cleanupDistillWorkspace(req.vault, {
-      worktreePath: req.worktreePath,
-      branchName: req.branchName,
-    });
-  } catch {
-    // best-effort — the sweep reclaims what a failed rollback leaves;
-    // a containment refusal means NOTHING is deleted, which is the
-    // safe direction.
+  // Roll back the partial workspace. Two independent gates, both required:
+  //   1. ownership — this process created the worktree (N1 above);
+  //   2. containment — the delete stays inside the recomputed cache root.
+  // A failed build of OUR worktree holds no user work: the session writes
+  // it copied still exist byte-for-byte in the shared vault checkout
+  // (copy-only contract), so deletion loses nothing. A failed build of a
+  // worktree we did NOT create deletes nothing at all — that worktree
+  // belongs to another run and its output may exist nowhere else.
+  if (worktreeCreatedHere) {
+    try {
+      assertWorktreeContained(req);
+      cleanupDistillWorkspace(req.vault, {
+        worktreePath: req.worktreePath,
+        branchName: req.branchName,
+      });
+    } catch {
+      // best-effort — the sweep reclaims what a failed rollback leaves;
+      // a containment refusal means NOTHING is deleted, which is the
+      // safe direction.
+    }
   }
   try {
     transitionRunState(stateFile, {
@@ -258,6 +274,16 @@ function failBuild(
  * must neither build nor report.
  */
 const LOCK_STALE_MS = 60_000;
+
+/**
+ * Exit code for "this process does not own the run": another builder holds
+ * the lock, or the request has already left `queued`. Distinct from a
+ * build failure (exit 1) so the wrapper can tell "nothing to do, stay
+ * silent" from "report this", which is what keeps a losing duplicate
+ * invocation from poisoning the owner's run-state (N4) or writing a bogus
+ * second outcome.
+ */
+const NOT_OWNER_EXIT = 75;
 
 function lockPathFor(stateFile: string): string {
   return `${stateFile}.lock`;
@@ -289,9 +315,9 @@ function acquireBuildLock(stateFile: string): void {
         continue;
       }
       console.error(
-        "create-workspace: another builder holds the lock for this run-state — exiting without building",
+        "create-workspace: another builder holds the lock for this run-state — exiting without building or reporting",
       );
-      process.exit(2);
+      process.exit(NOT_OWNER_EXIT);
     }
   }
 }
@@ -388,14 +414,17 @@ function build(stateFile: string): void {
 
   // Only a queued request may be built. Anything else means the run is
   // already owned (building/running) or terminal — a second build must
-  // neither run nor report, so this is a quiet exit, not a failBuild.
+  // neither run nor report. NOT_OWNER_EXIT (not 1, not 2) is the signal
+  // the wrapper uses to skip forensics, state transitions and the cleanup
+  // trap: as a loser this process must not write anything that the winning
+  // run will later read (review round-2 adversarial N3/N4).
   if (req.state !== "queued") {
     console.error(
       "create-workspace: refusing to build a request in state '" +
         req.state +
-        "' (expected queued)",
+        "' (expected queued; not building, not reporting)",
     );
-    process.exit(2);
+    process.exit(NOT_OWNER_EXIT);
   }
 
   acquireBuildLock(stateFile);
@@ -546,6 +575,9 @@ function build(stateFile: string): void {
       const touched = extractTouchedFilesFromPrefix(prefixPath);
 
       step = "worktree";
+      // Ownership is recorded the instant OUR worktree exists. From here on
+      // failBuild may roll it back; before here it never touches a path the
+      // record merely names (N1).
       const ws = createDistillWorkspace(
         req.vault,
         req.sessionFile,
@@ -558,6 +590,7 @@ function build(stateFile: string): void {
         },
       );
 
+      worktreeCreatedHere = true;
       if (touched.length > 0) {
         step = "session-writes-copy";
         copySessionWritesToWorktree({
@@ -568,6 +601,12 @@ function build(stateFile: string): void {
           sessionLabel: req.parentSessionId
             ? req.parentSessionId.slice(0, 8)
             : "unknown",
+          // N5: file CONTENT is sampled here, seconds-to-minutes after the
+          // decision. A file modified in that window must not ride this
+          // distill's autocommit — it belongs to the next one, exactly like
+          // a session entry appended after the snapshot. The vault's own
+          // dirty state keeps it from being stranded (D4's backstop).
+          notModifiedAfterMs: Date.parse(req.queuedAt) || undefined,
         });
       }
 

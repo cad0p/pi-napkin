@@ -1773,7 +1773,7 @@ describe("run-state liveness and validation (#173)", () => {
       validateRunState(state({ branchName: "distill/zzz" })).join(" "),
     ).toMatch(/does not match the generated shape/);
     expect(validateRunState(state({ errorDir: "/etc" })).join(" ")).toMatch(
-      /errorDir must live inside configPath/,
+      /errorDir must live inside the vault's config dir/,
     );
   });
 

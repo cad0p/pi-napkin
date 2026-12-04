@@ -117,6 +117,71 @@ describe("create-workspace guards (#173 review round 1)", () => {
     expect(fs.existsSync(path.join(victim, "failures.log"))).toBe(false);
   });
 
+  test("a crafted record naming ANOTHER run's worktree cannot delete it (N1)", () => {
+    // Review round-2 PoC C: containment inside the cache root is not
+    // ownership. Build a real "other run" (branch + worktree directory with
+    // work in it), then hand the helper a record naming that branch with a
+    // field that fails validation. The other run must survive untouched.
+    const otherBranch = "distill/abcdef-1700000099";
+    const otherWorktree = path.join(
+      resolveCacheRoot(vault),
+      "abcdef-1700000099",
+    );
+    fs.mkdirSync(path.join(otherWorktree, DISTILL_SUBDIR), { recursive: true });
+    fs.writeFileSync(path.join(otherWorktree, "PRECIOUS.md"), "live work\n");
+    const runGit = (args: string[]) =>
+      spawnSync("git", ["-C", vault, ...args], { encoding: "utf-8" });
+    spawnSync("git", ["-C", vault, "init", "-q", "-b", "main"], {
+      encoding: "utf-8",
+    });
+    fs.writeFileSync(path.join(vault, "seed.md"), "# seed\n");
+    spawnSync("git", ["-C", vault, "add", "-A"], { encoding: "utf-8" });
+    spawnSync(
+      "git",
+      [
+        "-C",
+        vault,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "-m",
+        "seed",
+      ],
+      { encoding: "utf-8" },
+    );
+    runGit(["branch", otherBranch]);
+
+    const state = makeValidState(vault);
+    state.branchName = otherBranch;
+    state.worktreePath = otherWorktree;
+    state.sessionForkPath = path.join(
+      otherWorktree,
+      DISTILL_SUBDIR,
+      "session.jsonl",
+    );
+    state.snapshotBytes = -1; // force validateRunState to fail
+    const stateFile = path.join(root, "sibling.request.json");
+    writeState(stateFile, state);
+
+    const r = runHelper([stateFile]);
+    expect(r.status).not.toBe(0);
+    // The other run's worktree and branch are intact.
+    expect(
+      fs.readFileSync(path.join(otherWorktree, "PRECIOUS.md"), "utf-8"),
+    ).toBe("live work\n");
+    const branches = spawnSync(
+      "git",
+      ["-C", vault, "branch", "--list", otherBranch],
+      {
+        encoding: "utf-8",
+      },
+    ).stdout;
+    expect(branches).toContain(otherBranch);
+  });
+
   test("a crafted errorDir outside the config path is refused and writes nothing there", () => {
     const state = makeValidState(vault);
     state.errorDir = victim;
@@ -138,7 +203,10 @@ describe("create-workspace guards (#173 review round 1)", () => {
     fs.writeFileSync(path.join(lockDir, "pid"), String(process.pid));
 
     const r = runHelper([stateFile]);
-    expect(r.status).toBe(2);
+    // NOT_OWNER_EXIT: the losing builder stays completely silent — no
+    // outcome, no ledger line, no state transition — so it cannot poison
+    // the owner's run (review round-2 adversarial N4).
+    expect(r.status).toBe(75);
     expect(r.stderr).toContain("another builder holds the lock");
     // Nothing was built and the request is still queued for a later attempt.
     expect(fs.existsSync(state.worktreePath)).toBe(false);

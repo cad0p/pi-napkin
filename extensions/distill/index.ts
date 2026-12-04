@@ -115,6 +115,9 @@ export interface VaultConfig {
  */
 const DEFAULT_MAX_DISTILL_DURATION_MS = 10 * 60 * 1000;
 
+/** Upper bound for the agent budget, matching the run-state validator. */
+const MAX_DISTILL_DURATION_SECS = 24 * 3600;
+
 /**
  * The agent task's wall-clock budget in whole seconds, as the wrapper's
  * `timeout(1)` receives it.
@@ -126,7 +129,17 @@ const DEFAULT_MAX_DISTILL_DURATION_MS = 10 * 60 * 1000;
  * short budget.
  */
 export function getMaxDistillDurationSecs(config?: DistillConfig): number {
-  return Math.max(1, Math.round(getMaxDistillDurationMs(config) / 1000));
+  // Clamped on BOTH ends against the run-state validator's bounds. The
+  // lower end keeps a sub-second configured budget from rounding to 0 (the
+  // wrapper and validator refuse a non-positive budget); the upper end
+  // keeps `distill.maxDurationMinutes` above one day from producing a
+  // record every build then rejects — that would silently disable
+  // distillation for a legitimate, if unusual, config edit (review round-2
+  // adversarial N9).
+  return Math.min(
+    MAX_DISTILL_DURATION_SECS,
+    Math.max(1, Math.round(getMaxDistillDurationMs(config) / 1000)),
+  );
 }
 
 export function getMaxDistillDurationMs(config?: DistillConfig): number {
@@ -1872,12 +1885,24 @@ export default function (pi: ExtensionAPI) {
         if (deadOwnerReported) return null;
         const state = readRunState(stateFilePath);
         if (state) {
-          if (state.state === "finished" || state.state === "failed") {
-            // Terminal record: the normal completion path owns the
-            // outcome, never this probe.
+          // While the request is still `queued` no owner pid has been
+          // recorded yet (the helper writes wrapperPid/buildPid at the
+          // `building` transition), so absence of a live pid proves
+          // nothing. Judge staleness by the file's own age instead: a
+          // loaded host can delay node startup past the poller's grace
+          // (review round-2 adversarial N8).
+          if (state.state === "queued") {
+            try {
+              const age = Date.now() - fs.statSync(stateFilePath).mtimeMs;
+              if (age < DEAD_OWNER_GRACE_MS) return null;
+            } catch {
+              return null;
+            }
+          } else if (runStateHasLivePid(state)) {
             return null;
+          } else if (state.state !== "finished" && state.state !== "failed") {
+            // Non-terminal, ownerless, past the queued window: dead.
           }
-          if (runStateHasLivePid(state)) return null;
         }
         deadOwnerReported = true;
         const reason = state

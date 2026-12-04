@@ -135,7 +135,10 @@ export function copySessionPrefixStreaming(
   try {
     const st = fs.fstatSync(fd);
     const wanted = Math.max(0, Math.min(snapshotBytes, st.size));
-    out = fs.openSync(destPath, "w");
+    // 0600: the prefix is verbatim session content. The cache root is
+    // 0700, but the file mode is the defence that survives a cache root
+    // created by an older build with a looser umask (review round-2 minor).
+    out = fs.openSync(destPath, "w", 0o600);
     const buf = Buffer.allocUnsafe(CHUNK);
     // trailing carries bytes after the last newline seen so far; they are
     // flushed only when a later newline proves them whole.
@@ -224,24 +227,19 @@ export function forkSessionPrefix(args: {
   parentSessionPath: string;
   newSessionId?: string;
 }): { sessionId: string; entriesCopied: number } {
-  const text = fs.readFileSync(args.prefixFile, "utf-8");
-  const lines = splitWholeLines(text).filter((l) => l.trim().length > 0);
-  if (lines.length === 0) {
-    throw new Error(
-      `Cannot fork: source session file is empty or invalid: ${args.prefixFile}`,
-    );
-  }
-  let header: { type?: unknown; id?: unknown } | null = null;
-  try {
-    header = JSON.parse(lines[0]) as { type?: unknown; id?: unknown };
-  } catch {
-    header = null;
-  }
-  if (header?.type !== "session" || typeof header.id !== "string") {
-    throw new Error(
-      `Cannot fork: source session has no header: ${args.prefixFile}`,
-    );
-  }
+  // STREAMING, deliberately (review round-2 adversarial N10). An earlier
+  // revision read the whole prefix into one string, split it into an array
+  // of every line, built a second array and joined it — several times the
+  // session size in live memory, on a host whose largest session is 448 MB.
+  // Here memory is bounded by the longest single entry: the new header is
+  // written first, then whole lines are forwarded as they are read,
+  // skipping malformed lines and any stray `session` record (pi's
+  // forkFrom skips those too).
+  //
+  // Difference from pi, stated: pi locates the header anywhere in the
+  // parsed entries, this requires line 1. A prefix whose first line is
+  // unparseable therefore fails loudly instead of silently forking the
+  // rest; every file pi writes has the header on line 1.
   const sessionId = args.newSessionId ?? uuidv7();
   const newHeader = {
     type: "session",
@@ -251,19 +249,54 @@ export function forkSessionPrefix(args: {
     cwd: args.cwd,
     parentSession: args.parentSessionPath,
   };
-  const chunks: string[] = [`${JSON.stringify(newHeader)}\n`];
+  const fd = fs.openSync(args.targetFile, "w", 0o600);
+  let sawLine = false;
+  let sawHeader = false;
   let copied = 0;
-  for (const line of lines.slice(1)) {
-    let type: unknown;
-    try {
-      type = (JSON.parse(line) as { type?: unknown }).type;
-    } catch {
-      continue; // skip malformed lines — pi semantics
+  try {
+    fs.writeSync(fd, `${JSON.stringify(newHeader)}\n`);
+    forEachSessionLine(args.prefixFile, (line) => {
+      if (!line.trim()) return;
+      let parsed: { type?: unknown; id?: unknown };
+      try {
+        parsed = JSON.parse(line) as { type?: unknown; id?: unknown };
+      } catch {
+        return; // skip malformed lines — pi semantics
+      }
+      if (!sawLine) {
+        sawLine = true;
+        if (parsed.type !== "session" || typeof parsed.id !== "string") {
+          throw new Error(
+            `Cannot fork: source session has no header: ${args.prefixFile}`,
+          );
+        }
+        sawHeader = true;
+        return;
+      }
+      if (parsed.type === "session") return;
+      fs.writeSync(fd, `${line}\n`);
+      copied += 1;
+    });
+    if (!sawHeader) {
+      throw new Error(
+        `Cannot fork: source session file is empty or invalid: ${args.prefixFile}`,
+      );
     }
-    if (type === "session") continue;
-    chunks.push(line, "\n");
-    copied += 1;
+  } catch (err) {
+    // A failed fork must not leave a half-written session that a later run
+    // could mistake for a real one.
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // already closed or never opened for write
+    }
+    try {
+      fs.rmSync(args.targetFile, { force: true });
+    } catch {
+      // best-effort
+    }
+    throw err;
   }
-  fs.writeFileSync(args.targetFile, chunks.join(""), { mode: 0o600 });
+  fs.closeSync(fd);
   return { sessionId, entriesCopied: copied };
 }
