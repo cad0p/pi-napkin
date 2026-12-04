@@ -1769,12 +1769,43 @@ describe("run-state liveness and validation (#173)", () => {
   });
 
   test("validation rejects a non-generated branch name and an out-of-vault error dir", () => {
-    expect(
-      validateRunState(state({ branchName: "distill/zzz" })).join(" "),
-    ).toMatch(/does not match the generated shape/);
-    expect(validateRunState(state({ errorDir: "/etc" })).join(" ")).toMatch(
-      /errorDir must live inside the vault's config dir/,
+    // A REAL vault: validateRunState asks napkin to resolve configPath, and
+    // napkin falls back to the user's global config when the directory has
+    // none. Locally that fallback exists (so this test passed here); on a CI
+    // runner with no global config it does not, and the record failed for a
+    // different reason — the assertion below then tested the wrong thing.
+    // Building the vault makes the case environment-independent.
+    const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), "dw-validate-"));
+    fs.mkdirSync(path.join(vaultDir, ".napkin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultDir, ".napkin", "config.json"),
+      JSON.stringify({ vault: { root: ".." } }),
     );
+    const realVault = () => {
+      const base = state({});
+      const cacheRoot = resolveCacheRoot(vaultDir);
+      const suffix = base.branchName.slice("distill/".length);
+      const worktreePath = path.join(cacheRoot, suffix);
+      return state({
+        vault: vaultDir,
+        configPath: path.join(vaultDir, ".napkin"),
+        cacheRoot,
+        worktreePath,
+        sessionForkPath: path.join(worktreePath, DISTILL_SUBDIR, "session.jsonl"),
+        sessionFile: path.join(vaultDir, "s.jsonl"),
+        parentCwd: vaultDir,
+      });
+    };
+    try {
+      expect(
+        validateRunState({ ...realVault(), branchName: "distill/zzz" }).join(" "),
+      ).toMatch(/does not match the generated shape/);
+      expect(
+        validateRunState({ ...realVault(), errorDir: "/etc" }).join(" "),
+      ).toMatch(/errorDir must live inside the vault's config dir/);
+    } finally {
+      fs.rmSync(vaultDir, { recursive: true, force: true });
+    }
   });
 
   test("validation rejects a zero or absurd agent budget", () => {
