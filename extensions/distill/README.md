@@ -45,6 +45,31 @@ Hosts that load extensions in-process — subagent extensions such as `@cad0p/pi
 
 A session's header `parentSession` is intentionally **not** the signal: pi also sets it for `/fork`, `/tree` branch creation, clone and `/new` with a parent, and those top-level sessions stay eligible. Manual `/distill` is unaffected — it works in any session that can invoke the command.
 
+## Non-blocking spawn and the session snapshot (issue #173)
+
+Starting a distill no longer touches the workspace. pi's tick and the
+shutdown handler do only the cheap part — read config, `stat` the session,
+write a run-state request, spawn the detached wrapper — and everything
+expensive (stale sweep, full vault health check, `git worktree add`, the
+session fork, the session-writes copy, the prompt build) runs in the
+wrapper's build helper after pi's main thread is free. Measured block on the
+reference harness: 1.7–6.8 ms per path (was 3.5 s and 5.1 s for the 5.4 MB
+and 11.5 MB sessions).
+
+The request records **the session byte length at decision time**, and the
+helper forks exactly that prefix (trimmed to the last newline, pinned by
+inode and size). Consequences worth knowing:
+
+- Entries pi appends after the decision are not in this distill; the next
+  tick or shutdown covers them. That is the old behaviour too — the size was
+  always sampled before the fork — but it is now explicit and enforced.
+- A write the agent performs *after* its last turn (a shutdown-time edit)
+  can therefore land in the vault after the snapshot and ride the next
+  distill's autocommit instead of this one's.
+- A session file replaced wholesale (not appended to) invalidates the
+  snapshot; the build fails loudly (`failed:workspace-build`) rather than
+  forking bytes the decision was not made on.
+
 ## Setup
 
 Enable distill in your vault config:

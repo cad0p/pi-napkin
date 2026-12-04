@@ -4,3 +4,6 @@ dist/
 # pnpm is the package manager for local dev and CI. pnpm-lock.yaml is
 # committed for reproducibility (replaces the former bun.lock).
 .DS_Store
+
+# Generated distill build helper bundle (scripts/build-helper.mjs)
+extensions/distill/create-workspace.mjs

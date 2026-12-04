@@ -178,10 +178,19 @@ function createVault(intervalMinutes: number): string {
   return dir;
 }
 
-function countWorktrees(vault: string): number {
+/**
+ * Count distill spawn requests (`<suffix>.request.json` run-state files)
+ * under the vault's XDG distill cache dir. Since #173 the parent writes
+ * exactly one run-state file per spawn, synchronously, and the wrapper
+ * never deletes it — the detached helper builds the actual worktree
+ * asynchronously, so counting worktree directories here would race the
+ * build. The state-file count is the race-free proxy for "a distill was
+ * spawned".
+ */
+function countSpawnRequests(vault: string): number {
   const d = resolveCacheRoot(vault);
   if (!fs.existsSync(d)) return 0;
-  return fs.readdirSync(d).length;
+  return fs.readdirSync(d).filter((e) => e.endsWith(".request.json")).length;
 }
 
 /**
@@ -354,7 +363,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     expect(() => autoInterval!.cb()).not.toThrow();
-    expect(countWorktrees(vault)).toBe(0);
+    expect(countSpawnRequests(vault)).toBe(0);
   });
 
   test("queued poll tick after session_shutdown is a clean no-op (stale ctx, no crash)", async () => {
@@ -378,7 +387,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
     const pollInterval = [...capturedIntervals]
       .reverse()
       .find((i) => i.ms === 2000);
@@ -405,7 +414,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
   });
 
   test("sessionActive flag re-arms across sessions (reload with cached module closure)", async () => {
@@ -433,7 +442,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     expect(rearmedInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     rearmedInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
   });
 
   test("queued OLD-session auto tick after NEW session_start is a clean no-op (no log, no work) — issue #93", async () => {
@@ -473,7 +482,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     }
     // Silent no-op: zero console.error calls, nothing spawned.
     expect(tickErrors).toHaveLength(0);
-    expect(countWorktrees(vault)).toBe(0);
+    expect(countSpawnRequests(vault)).toBe(0);
   });
 
   test("queued OLD-session poll tick after NEW session_start is a clean no-op (no log, no work) — issue #93", async () => {
@@ -500,7 +509,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     expect(firstSessionInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     firstSessionInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
     const firstSessionPoll = [...capturedIntervals]
       .reverse()
       .find((i) => i.ms === 2000);
@@ -527,7 +536,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     // Silent no-op: zero console.error calls; the session-1 worktree is
     // still the only one and `isRunning` was not touched.
     expect(tickErrors).toHaveLength(0);
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
   });
 
   test("queued OLD-session countdown tick after NEW session_start performs no render (issue #93)", async () => {

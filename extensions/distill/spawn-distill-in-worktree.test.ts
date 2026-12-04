@@ -19,6 +19,7 @@ import {
   type DistillWorkspace,
   detectDefaultBranch,
   resolveCacheRoot,
+  runStatePath,
   spawnDistillInWorktree,
 } from "./distill-workspace";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
@@ -210,7 +211,7 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     return { spawnFn, calls };
   }
 
-  test("spawns `bash` with the wrapper script path and expected positional args", () => {
+  test("spawns `bash` with the wrapper script in --request mode and writes the run-state file (#173)", () => {
     const { spawnFn, calls } = makeMockSpawn();
     const parentCwd = sessionDir;
     const result = spawnDistillInWorktree({
@@ -226,49 +227,35 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     const call = calls[0];
     expect(call.command).toBe("bash");
 
-    // Args (PR #12 A2): [wrapper, vault, worktree, branch, sessionFork,
-    //   prompt, errorDir, model, defaultBranch, parentCwd, maxDurationSecs]
+    // Args (#173): [wrapper, "--request", stateFile, errorDir] — everything
+    // the build needs lives in the run-state file, not positional args, so
+    // pi never has to compute it (that computation was the 3-5 s block).
     expect(call.args[0]).toBe(DISTILL_WRAPPER_SCRIPT);
-    expect(call.args[1]).toBe(vault);
-    expect(call.args[2]).toBe(result.workspace.worktreePath);
-    expect(call.args[3]).toBe(result.workspace.branchName);
-    expect(call.args[4]).toBe(result.workspace.sessionForkPath);
-    // Prompt is now built internally via buildDistillPrompt against the
-    // shipped distill-prompt.md template. It must contain the worktree-
-    // isolation cwd contract (POST-R6-CACHE; CLEAN-A-2/CLEAN-A-3 prompt
-    // rewrite) AND the agent-driven step markers for steps 7–9
-    // (merge / squash / push) with the four template placeholders
-    // substituted to real values. Worktree cleanup is owned by the
-    // wrapper, not the agent, so the prompt has 9 steps, not 10.
-    expect(call.args[5]).toContain(
-      `git worktree at ${result.workspace.worktreePath}`,
-    );
-    expect(call.args[5]).toContain(`git -C ${result.workspace.worktreePath}`);
-    expect(call.args[5]).toContain(result.workspace.branchName);
-    expect(call.args[5]).toContain(vault);
-    // Steps 1–9 markers (line-start `<n>.`).
-    for (let n = 1; n <= 9; n++) {
-      expect(call.args[5]).toMatch(new RegExp(`^${n}\\.`, "m"));
-    }
-    // No leftover unresolved placeholders.
-    expect(call.args[5]).not.toContain("{{worktreePath}}");
-    expect(call.args[5]).not.toContain("{{vaultPath}}");
-    expect(call.args[5]).not.toContain("{{branchName}}");
-    expect(call.args[5]).not.toContain("{{defaultBranch}}");
-    // errorDir lives under Napkin's configPath — may be either `<vault>/.napkin`
-    // or `~/.napkin`. Just assert it ends with `distill/errors`.
-    expect(call.args[6].endsWith(path.join("distill", "errors"))).toBe(true);
-    // Empty model string when model is omitted.
-    expect(call.args[7]).toBe("");
-    // Default branch resolved from the vault — createGitVault() uses
-    // `git init -b main` so this should be `main`.
-    expect(call.args[8]).toBe("main");
-    // POST-R6-CACHE: parentCwd flows through as positional arg [9] so the
-    // wrapper can `cd` there before running pi (preserves prompt-cache hits).
-    expect(call.args[9]).toBe(parentCwd);
-    // PR #12 A2: maxDurationSecs flows through as positional arg [10] so the
-    // wrapper can `timeout(1)` the agent task.
-    expect(call.args[10]).toBe("600");
+    expect(call.args[1]).toBe("--request");
+    const stateFile = call.args[2];
+    expect(typeof stateFile).toBe("string");
+    expect(fs.existsSync(stateFile)).toBe(true);
+    // errorDir lives under Napkin's configPath and ends with distill/errors.
+    expect(call.args[3].endsWith(path.join("distill", "errors"))).toBe(true);
+
+    // The run-state file is the contract the helper builds from: all
+    // deterministic paths, the session byte snapshot, and the queued state.
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf-8"));
+    expect(state.state).toBe("queued");
+    expect(state.version).toBe(1);
+    expect(state.vault).toBe(vault);
+    expect(state.branchName).toBe(result.workspace.branchName);
+    expect(state.worktreePath).toBe(result.workspace.worktreePath);
+    expect(state.sessionForkPath).toBe(result.workspace.sessionForkPath);
+    expect(state.sessionFile).toBe(sessionFile);
+    expect(state.snapshotBytes).toBe(fs.statSync(sessionFile).size);
+    expect(state.parentCwd).toBe(parentCwd);
+    expect(state.maxDurationSecs).toBe(600);
+    expect(state.spawnedByPid).toBe(process.pid);
+    expect(typeof state.queuedAt).toBe("string");
+    // The state file lives in the vault's distill cache root, next to the
+    // worktrees, so the sweep sees it in one readdir.
+    expect(path.dirname(stateFile)).toBe(resolveCacheRoot(vault));
   });
 
   test("sets detached, stdio:ignore, and NAPKIN_DISTILL_NO_RECURSE", () => {
@@ -312,7 +299,7 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     );
   });
 
-  test("passes model through when provided", () => {
+  test("passes model through the run-state file when provided", () => {
     const { spawnFn, calls } = makeMockSpawn();
     const result = spawnDistillInWorktree({
       vault,
@@ -324,7 +311,8 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     });
     workspaces.push(result.workspace);
 
-    expect(calls[0].args[7]).toBe("anthropic/claude-sonnet-4-5");
+    const state = JSON.parse(fs.readFileSync(calls[0].args[2], "utf-8"));
+    expect(state.model).toBe("anthropic/claude-sonnet-4-5");
   });
 
   test("ensures errorDir exists on disk before spawning", () => {
@@ -338,12 +326,12 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     });
     workspaces.push(result.workspace);
 
-    const errorDir = calls[0].args[6];
+    const errorDir = calls[0].args[3];
     expect(fs.existsSync(errorDir)).toBe(true);
     expect(fs.statSync(errorDir).isDirectory()).toBe(true);
   });
 
-  test("returns the workspace handle and spawn pid", () => {
+  test("returns the workspace handle and spawn pid without building anything synchronously", () => {
     const { spawnFn } = makeMockSpawn();
     const result = spawnDistillInWorktree({
       vault,
@@ -356,80 +344,30 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
 
     expect(result.workspace.branchName).toMatch(/^distill\/[0-9a-f]{6}-\d+$/);
     expect(result.pid).toBe(12345);
-    expect(fs.existsSync(result.workspace.worktreePath)).toBe(true);
+    // #173: the worktree is NOT created in pi's process — the returned
+    // handle is the deterministic layout the detached helper will build.
+    expect(fs.existsSync(result.workspace.worktreePath)).toBe(false);
+    // No distill branch may exist yet either.
+    const branches = spawnSync(
+      "git",
+      ["-C", vault, "branch", "--list", "distill/*"],
+      { encoding: "utf-8" },
+    ).stdout.trim();
+    expect(branches).toBe("");
   });
 
-  test("copies sessionTouchedFiles into the worktree before spawning", () => {
-    const direct = path.join(vault, "notes", "direct.md");
-    fs.mkdirSync(path.dirname(direct), { recursive: true });
-    fs.writeFileSync(direct, "# direct session write\n");
-    const outside = path.join(sessionDir, "outside.md");
-    fs.writeFileSync(outside, "# outside\n");
-
-    const { spawnFn, calls } = makeMockSpawn();
-    const result = spawnDistillInWorktree({
-      vault,
-      sessionFile,
-      parentCwd: sessionDir,
-      maxDurationSecs: 600,
-      sessionTouchedFiles: [direct, outside],
-      spawnFn,
-    });
-    workspaces.push(result.workspace);
-
-    expect(calls).toHaveLength(1);
-    expect(
-      fs.readFileSync(
-        path.join(result.workspace.worktreePath, "notes", "direct.md"),
-        "utf-8",
-      ),
-    ).toBe("# direct session write\n");
-    expect(
-      fs.existsSync(path.join(result.workspace.worktreePath, "outside.md")),
-    ).toBe(false);
-  });
-
-  test("records the spawned wrapper pid in meta.json immediately", () => {
-    const { spawnFn } = makeMockSpawn();
-    const result = spawnDistillInWorktree({
-      vault,
-      sessionFile,
-      parentCwd: sessionDir,
-      maxDurationSecs: 600,
-      spawnFn,
-    });
-    workspaces.push(result.workspace);
-
-    const meta = JSON.parse(
-      fs.readFileSync(result.workspace.metaPath, "utf-8"),
-    );
-    expect(meta.pid).toBe(12345);
-    expect(meta.pid).not.toBe(process.pid);
-  });
-
-  test("sweeps a finished merged worktree before spawning the next distill", () => {
-    const stale = createDistillWorkspace(vault, sessionFile, sessionDir);
-    workspaces.push(stale);
-    const meta = JSON.parse(fs.readFileSync(stale.metaPath, "utf-8"));
-    // A live parent pid must not protect an already-finished merged run.
-    meta.pid = process.pid;
-    meta.finishedAt = new Date().toISOString();
-    fs.writeFileSync(stale.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
-
-    const { spawnFn } = makeMockSpawn();
-    const result = spawnDistillInWorktree({
-      vault,
-      sessionFile,
-      parentCwd: sessionDir,
-      maxDurationSecs: 600,
-      spawnFn,
-    });
-    workspaces.push(result.workspace);
-
-    expect(fs.existsSync(stale.worktreePath)).toBe(false);
-    expect(fs.existsSync(result.workspace.worktreePath)).toBe(true);
-  });
-
+  // #173: three pre-#173 tests were removed here because the behavior they
+  // pinned moved into the detached build helper (create-workspace.mjs):
+  //   - "copies sessionTouchedFiles into the worktree before spawning"
+  //       → the copy now happens in the helper, covered by
+  //         create-workspace.test.ts;
+  //   - "records the spawned wrapper pid in meta.json immediately"
+  //       → no meta.json exists at spawn time anymore; the helper writes
+  //         it with the wrapper shell's pid directly (no placeholder
+  //         window at all);
+  //   - "sweeps a finished merged worktree before spawning the next distill"
+  //       → the sweep still runs before every build, but in the helper;
+  //         covered by create-workspace.test.ts.
   test("cleans up the new workspace when spawn throws synchronously", () => {
     const throwingSpawn = (() => {
       throw new Error("spawn ENOMEM");
@@ -456,7 +394,7 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     expect(branches).toBe("");
   });
 
-  test("cleans up the new workspace when the child reports an asynchronous spawn error", async () => {
+  test("removes the run-state file when the child reports an asynchronous spawn error", async () => {
     const spawnFn = (() => {
       const emitter = new EventEmitter() as EventEmitter & {
         unref: () => void;
@@ -479,7 +417,11 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
 
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
-    expect(fs.existsSync(result.workspace.worktreePath)).toBe(false);
+    const statePath = runStatePath(
+      resolveCacheRoot(vault),
+      result.workspace.branchName,
+    );
+    expect(fs.existsSync(statePath)).toBe(false);
   });
 });
 

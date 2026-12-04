@@ -1,0 +1,754 @@
+/**
+ * Detached workspace-build helper for auto-distill (issue #173, decision D1).
+ *
+ * This module is bundled by esbuild into `create-workspace.mjs` (same
+ * directory) and run by `distill-wrapper.sh` as its first stage in
+ * `--request` mode, OUTSIDE pi's process. Everything expensive that used
+ * to block pi's main thread for 3-5 s lives here:
+ *
+ *   1. the stale-worktree sweep (moved out of the parent's spawn path);
+ *   2. the full vault health check (`ensureVaultReadyForDistill(.., "full")`);
+ *   3. the session-prefix snapshot copy + fork (`git worktree add` is the
+ *      multi-second step on any real vault);
+ *   4. the session-touched-files extraction (parse of the session prefix);
+ *   5. the session-writes copy + autocommit (commit (a) of the two-commit
+ *      contract);
+ *   6. default-branch detection and the agent prompt build.
+ *
+ * Failure contract: any build failure writes the same forensic artifacts
+ * the wrapper itself would — an error log and a `failed:workspace-build`
+ * outcome sidecar in the vault's distill error dir, plus a failures.log
+ * line for the next session_start ledger — rolls back the partial
+ * workspace, transitions the run-state file to `failed` and exits 1.
+ * The parent poller and the ledger surface it exactly like a wrapper
+ * failure, so no error channel changes were needed.
+ *
+ * Modes:
+ *   create-workspace.mjs <stateFile>                  build the workspace
+ *   create-workspace.mjs --emit-env <stateFile>       print shell-quoted
+ *                                                     variable assignments
+ *                                                     for the wrapper
+ *   create-workspace.mjs --transition <stateFile> <state> [class]
+ *                                                     terminal/phase state
+ *                                                     transition (wrapper
+ *                                                     trap use)
+ *
+ * The extra modes exist so the bash wrapper never has to parse or write
+ * JSON itself — the same runtime that owns the schema owns every read.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { ensureVaultReadyForDistill } from "./auto-setup";
+import { buildDistillPrompt } from "./distill-prompt";
+import {
+  cleanupDistillWorkspace,
+  cleanupStaleWorktrees,
+  copySessionWritesToWorktree,
+  createDistillWorkspace,
+  createDistillWorktree,
+  DISTILL_SUBDIR,
+  type DistillRunState,
+  detectDefaultBranch,
+  isPidAlive,
+  readRunState,
+  resolveCacheRoot,
+  transitionRunState,
+  validateRunState,
+} from "./distill-workspace";
+import { copySessionPrefixStreaming, forEachSessionLine } from "./session-fork";
+import { extractFileOpsFromMessage } from "./session-touched-files";
+
+/** Outcome class written when the build itself fails. Distinct from every
+ * agent-phase class so the notification text names the phase. */
+const BUILD_FAILURE_CLASS = "workspace-build";
+
+/**
+ * The ONE function that creates the distill worktree. Design revision r2
+ * will reconsider how the worktree is created (btrfs reflink copies,
+ * sparse/no-checkout shapes); every swap is confined to this function —
+ * the build pipeline above and the wrapper below do not change.
+ */
+function createWorkspaceWorktreeForDistill(
+  vault: string,
+  branchName: string,
+  worktreePath: string,
+): string {
+  return createDistillWorktree(vault, branchName, worktreePath);
+}
+
+/** POSIX-safe shell single-quoting: wrap in single quotes, escape embedded ones. */
+function shq(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function isoNow(): string {
+  return new Date().toISOString();
+}
+
+/**
+ * True when the request's errorDir is contained in its configPath — the
+ * same containment validateRunState enforces. Forensic writes check it
+ * independently because failBuild also runs for state-validation
+ * failures, where the file's errorDir is exactly what must not be
+ * trusted: a crafted record must not steer even a small text write
+ * outside the vault's own error directory (review round-1 finding 2).
+ */
+function errorDirTrustworthy(req: DistillRunState): boolean {
+  if (!path.isAbsolute(req.errorDir) || !path.isAbsolute(req.configPath)) {
+    return false;
+  }
+  const rel = path.relative(req.configPath, req.errorDir);
+  return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/** Append one line to the wrapper-format forensic error log. */
+function writeBuildErrorLog(
+  req: DistillRunState,
+  err: unknown,
+  step: string,
+): void {
+  const branchShort = req.branchName.replace(/^distill\//, "");
+  const ts = isoNow();
+  const logPath = path.join(
+    req.errorDir,
+    `${ts}-${process.pid}-${branchShort}.log`,
+  );
+  const message = err instanceof Error ? err.message : String(err);
+  if (!errorDirTrustworthy(req)) return;
+  try {
+    fs.mkdirSync(req.errorDir, { recursive: true });
+    fs.writeFileSync(
+      logPath,
+      [
+        "# napkin distill error log",
+        `branch: ${req.branchName}`,
+        `vault: ${req.vault}`,
+        `worktree: ${req.worktreePath}`,
+        `started: ${ts}`,
+        `pid: ${process.pid}`,
+        "",
+        `${isoNow()} workspace build failed at step '${step}': ${message}`,
+        err instanceof Error && err.stack
+          ? `${isoNow()} stack: ${err.stack.split("\n").join(" | ")}`
+          : "",
+        "",
+      ].join("\n"),
+    );
+  } catch {
+    // Forensic logging is best-effort; the outcome sidecar is the signal.
+  }
+}
+
+/**
+ * Write the outcome sidecar (atomically, mirroring the wrapper's
+ * write_outcome) and append the failure-surface line the next
+ * session_start surfaces through the ledger.
+ */
+function writeBuildOutcome(req: DistillRunState, hint: string): void {
+  const branchShort = req.branchName.replace(/^distill\//, "");
+  const ts = isoNow();
+  const outcomePath = path.join(
+    req.errorDir,
+    `${ts}-${process.pid}-${branchShort}.outcome`,
+  );
+  const tmp = `${outcomePath}.tmp`;
+  if (!errorDirTrustworthy(req)) return;
+  try {
+    fs.mkdirSync(req.errorDir, { recursive: true });
+    fs.writeFileSync(tmp, `failed:${BUILD_FAILURE_CLASS}\n${hint}\n`);
+    fs.renameSync(tmp, outcomePath);
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // best-effort
+    }
+  }
+  try {
+    fs.appendFileSync(
+      path.join(req.errorDir, "failures.log"),
+      `${isoNow()} failed:${BUILD_FAILURE_CLASS} branch=${req.branchName} dangling=none (build never completed)\n`,
+    );
+  } catch {
+    // best-effort
+  }
+}
+
+/**
+ * Containment guard for every recursive delete the helper performs
+ * (review round-1 finding 2, PoC-proven): the recomputed worktree path
+ * must be a strict descendant of the recomputed cache root before any
+ * cleanup touches it. The check uses the VALIDATED request fields —
+ * which validateRunState already forced to equal their recomputed
+ * values — so a crafted or corrupted state file cannot steer the
+ * deletion outside the cache root.
+ */
+function assertWorktreeContained(req: DistillRunState): void {
+  const root = resolveCacheRoot(req.vault);
+  const rel = path.relative(root, req.worktreePath);
+  if (
+    req.cacheRoot !== root ||
+    rel.length === 0 ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new Error(
+      `worktree path ${req.worktreePath} is not strictly inside the recomputed cache root ${root} — refusing any cleanup`,
+    );
+  }
+}
+
+/**
+ * Set to true only after THIS process successfully created the worktree
+ * (see `build`). failBuild refuses every destructive step unless it is
+ * true — review round-2 adversarial N1, PoC-proven: containment alone
+ * proves "inside the cache root", not "created by me", so a crafted or
+ * corrupted record naming ANOTHER run's branch made the helper delete that
+ * run's live worktree and `git branch -D` it. Ownership is in-memory
+ * state of this very process; nothing in the file can forge it.
+ */
+let worktreeCreatedHere = false;
+
+function failBuild(
+  stateFile: string,
+  req: DistillRunState,
+  step: string,
+  err: unknown,
+): never {
+  const message = err instanceof Error ? err.message : String(err);
+  // Ordering invariant (review round-1 functional finding 3): forensic
+  // artifacts FIRST, teardown second — the parent poller watches the
+  // worktree path and must never observe a removal without the outcome
+  // already in place, or it misreads the failed build as a success.
+  writeBuildErrorLog(req, err, step);
+  writeBuildOutcome(
+    req,
+    `The distill workspace could not be built (step: ${step}). See the error log alongside this outcome; the next distill retries from scratch. Detail: ${message.slice(0, 300)}`,
+  );
+  // Roll back the partial workspace. Two independent gates, both required:
+  //   1. ownership — this process created the worktree (N1 above);
+  //   2. containment — the delete stays inside the recomputed cache root.
+  // A failed build of OUR worktree holds no user work: the session writes
+  // it copied still exist byte-for-byte in the shared vault checkout
+  // (copy-only contract), so deletion loses nothing. A failed build of a
+  // worktree we did NOT create deletes nothing at all — that worktree
+  // belongs to another run and its output may exist nowhere else.
+  if (worktreeCreatedHere) {
+    try {
+      assertWorktreeContained(req);
+      cleanupDistillWorkspace(req.vault, {
+        worktreePath: req.worktreePath,
+        branchName: req.branchName,
+      });
+    } catch {
+      // best-effort — the sweep reclaims what a failed rollback leaves;
+      // a containment refusal means NOTHING is deleted, which is the
+      // safe direction.
+    }
+  }
+  try {
+    transitionRunState(stateFile, {
+      state: "failed",
+      terminalClass: `failed:${BUILD_FAILURE_CLASS}`,
+      failureReason: `${step}: ${message.slice(0, 300)}`,
+      finishedAt: isoNow(),
+    });
+  } catch {
+    // best-effort — the sweep's dead-pid recovery covers a missing write.
+  }
+  process.exit(1);
+}
+
+/**
+ * Build mutual exclusion (review round-1 adversarial F6): exactly one
+ * helper may build a given run-state. The lock is a DIRECTORY created
+ * with mkdirSync — atomic on every filesystem — containing the builder's
+ * pid. A lock whose recorded pid is dead is stale (the builder crashed
+ * after mkdir); it is removed and acquisition retried once. A lock with
+ * a live pid, or one too fresh to judge, refuses the build quietly
+ * (exit 2, no forensics): the run is owned elsewhere and this process
+ * must neither build nor report.
+ */
+const LOCK_STALE_MS = 60_000;
+
+/**
+ * Exit code for "this process does not own the run": another builder holds
+ * the lock, or the request has already left `queued`. Distinct from a
+ * build failure (exit 1) so the wrapper can tell "nothing to do, stay
+ * silent" from "report this", which is what keeps a losing duplicate
+ * invocation from poisoning the owner's run-state (N4) or writing a bogus
+ * second outcome.
+ */
+const NOT_OWNER_EXIT = 75;
+
+function lockPathFor(stateFile: string): string {
+  return `${stateFile}.lock`;
+}
+
+/**
+ * Try to acquire the build lock. Exits the process quietly (code 2) when
+ * another builder owns it — deliberately NOT a failBuild: the owning
+ * builder is responsible for the run's forensic record, and a second
+ * reporter would race its transitions.
+ */
+function acquireBuildLock(stateFile: string): void {
+  const lockDir = lockPathFor(stateFile);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.mkdirSync(lockDir);
+      // Owned. Record the pid before doing anything else so a concurrent
+      // staleness probe never sees a pid-less lock in steady state.
+      fs.writeFileSync(path.join(lockDir, "pid"), String(process.pid));
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (attempt === 0 && isLockStale(lockDir)) {
+        try {
+          fs.rmSync(lockDir, { recursive: true, force: true });
+        } catch {
+          // best-effort — a failed stale removal surfaces as EEXIST below
+        }
+        continue;
+      }
+      console.error(
+        "create-workspace: another builder holds the lock for this run-state — exiting without building or reporting",
+      );
+      process.exit(NOT_OWNER_EXIT);
+    }
+  }
+}
+
+function isLockStale(lockDir: string): boolean {
+  let pidAlive = false;
+  try {
+    const raw = fs.readFileSync(path.join(lockDir, "pid"), "utf-8");
+    const pid = Number.parseInt(raw.trim(), 10);
+    pidAlive = Number.isFinite(pid) && pid > 0 && isPidAlive(pid);
+  } catch {
+    pidAlive = false;
+  }
+  if (pidAlive) return false;
+  // No live pid. A fresh lock may be in the microscopic mkdir→pid-write
+  // window of a live competitor; only a lock older than the grace is
+  // treated as stale. Worst case for a genuinely dead lock younger than
+  // that: this build exits 2 and the run waits for the next trigger.
+  try {
+    return Date.now() - fs.statSync(lockDir).mtimeMs > LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+function releaseBuildLock(stateFile: string): void {
+  try {
+    fs.rmSync(lockPathFor(stateFile), { recursive: true, force: true });
+  } catch {
+    // best-effort — a leaked lock goes stale and is reclaimed by the
+    // next builder, never by deletion of anything else.
+  }
+}
+
+/**
+ * Streaming touched-files extraction over the snapshot prefix copy.
+ * Semantics identical to getSessionTouchedFiles over the same entries —
+ * assistant message entries only, write-class tool calls plus the narrow
+ * bash-redirection heuristic — but memory is bounded by the longest
+ * single entry rather than the whole session (review round-1 minor: the
+ * largest live session on the measurement host is 448 MB, where parsing
+ * every entry into an array risks the helper's heap).
+ *
+ * Throws when the file cannot be read — the caller fails the build on
+ * purpose (review round-1: extraction is no longer advisory here,
+ * because an empty extraction silently strands the session's direct
+ * vault writes out of the autocommit).
+ */
+function extractTouchedFilesFromPrefix(prefixFile: string): string[] {
+  const out = new Set<string>();
+  forEachSessionLine(prefixFile, (line) => {
+    if (!line.trim()) return;
+    let entry: { type?: unknown; message?: unknown };
+    try {
+      entry = JSON.parse(line) as { type?: unknown; message?: unknown };
+    } catch {
+      return; // skip malformed lines — pi semantics
+    }
+    if (entry.type !== "message") return;
+    const msg = entry.message as { role?: unknown } | undefined;
+    if (msg?.role !== "assistant") return;
+    for (const p of extractFileOpsFromMessage(
+      msg as { role: string; content?: unknown },
+    )) {
+      out.add(p);
+    }
+  });
+  return Array.from(out);
+}
+
+/** Build phase: everything the pre-#173 parent did synchronously. */
+function build(stateFile: string): void {
+  const req = readRunState(stateFile);
+  if (!req) {
+    console.error(`create-workspace: cannot read run-state file ${stateFile}`);
+    process.exit(2);
+  }
+
+  // Strict validation FIRST (review round-1 finding 2): the file lives in
+  // a writable cache directory and drives git operations plus recursive
+  // deletion, so nothing in it may be trusted by shape alone. Validation
+  // failures still route through failBuild — its forensic writes and its
+  // cleanup are each independently containment-gated, so a crafted record
+  // cannot steer either.
+  const violations = validateRunState(req);
+  if (violations.length > 0) {
+    failBuild(
+      stateFile,
+      req,
+      "state-validation",
+      new Error(`run-state validation failed: ${violations.join("; ")}`),
+    );
+  }
+
+  // Only a queued request may be built. Anything else means the run is
+  // already owned (building/running) or terminal — a second build must
+  // neither run nor report. NOT_OWNER_EXIT (not 1, not 2) is the signal
+  // the wrapper uses to skip forensics, state transitions and the cleanup
+  // trap: as a loser this process must not write anything that the winning
+  // run will later read (review round-2 adversarial N3/N4).
+  if (req.state !== "queued") {
+    console.error(
+      "create-workspace: refusing to build a request in state '" +
+        req.state +
+        "' (expected queued; not building, not reporting)",
+    );
+    process.exit(NOT_OWNER_EXIT);
+  }
+
+  acquireBuildLock(stateFile);
+
+  const wrapperPidEnv = Number.parseInt(
+    process.env.NAPKIN_DISTILL_WRAPPER_PID ?? "",
+    10,
+  );
+  const wrapperPid =
+    Number.isFinite(wrapperPidEnv) && wrapperPidEnv > 0
+      ? wrapperPidEnv
+      : process.pid;
+
+  // Vault validation BEFORE the sweep: the sweep runs git commands in the
+  // vault and the health check scaffolds into it, so a missing or corrupt
+  // vault must fail before either of those touches it.
+  if (!fs.existsSync(path.join(req.vault, ".git"))) {
+    releaseBuildLock(stateFile);
+    failBuild(
+      stateFile,
+      req,
+      "vault-check",
+      new Error(`vault is not a git repo: ${req.vault}`),
+    );
+  }
+  if (!fs.existsSync(req.configPath)) {
+    releaseBuildLock(stateFile);
+    failBuild(
+      stateFile,
+      req,
+      "vault-check",
+      new Error(`vault config dir missing: ${req.configPath}`),
+    );
+  }
+
+  // Session-inode pinning (review round-1 finding 18): the byte-count
+  // snapshot is only meaningful for the same append-only file pi
+  // measured. A wholesale replacement (migration rewrite, manual swap)
+  // invalidates it silently — same length or longer, different content —
+  // so a mismatch fails loudly rather than forking the wrong bytes.
+  let sessionStat: fs.Stats;
+  try {
+    sessionStat = fs.statSync(req.sessionFile);
+  } catch (err) {
+    releaseBuildLock(stateFile);
+    failBuild(stateFile, req, "session-inode", err);
+  }
+  const inodeNow = `${sessionStat.dev}:${sessionStat.ino}`;
+  if (req.sessionInode && req.sessionInode !== inodeNow) {
+    releaseBuildLock(stateFile);
+    failBuild(
+      stateFile,
+      req,
+      "session-inode",
+      new Error(
+        "session file replaced since spawn (inode " +
+          req.sessionInode +
+          " -> " +
+          inodeNow +
+          "); the byte snapshot no longer names the decided prefix",
+      ),
+    );
+  }
+  if (sessionStat.size < req.snapshotBytes) {
+    releaseBuildLock(stateFile);
+    failBuild(
+      stateFile,
+      req,
+      "session-inode",
+      new Error(
+        "session file shrank since spawn (" +
+          req.snapshotBytes +
+          " -> " +
+          sessionStat.size +
+          " bytes); the snapshot prefix is gone",
+      ),
+    );
+  }
+
+  // Transition to building BEFORE any worktree exists, so a concurrent
+  // sweep that observes the worktree mid-build always finds a state file
+  // naming a live owner.
+  try {
+    transitionRunState(stateFile, {
+      state: "building",
+      buildPid: process.pid,
+      wrapperPid,
+      buildingAt: isoNow(),
+    });
+  } catch (err) {
+    releaseBuildLock(stateFile);
+    failBuild(stateFile, req, "state-transition", err);
+  }
+
+  // Step-tracked single catch: each phase names itself so the forensic
+  // log records exactly where the build failed.
+  let step = "workspace-build";
+  try {
+    // Sweep first — same ordering contract as the pre-#173 spawn path:
+    // debris from prior crashed runs is revisited before creating another
+    // multi-hundred-MB checkout.
+    try {
+      cleanupStaleWorktrees({ contentPath: req.vault });
+    } catch {
+      // Best-effort: never block a distill on cleanup.
+    }
+
+    // Full health check. On error findings or a setup error the pre-#173
+    // parent aborted the spawn with a UI notify; the build now fails into
+    // the forensic channels instead (poll-time notify + ledger).
+    step = "health-check";
+    const setup = ensureVaultReadyForDistill(
+      { contentPath: req.vault, configPath: req.configPath },
+      "full",
+    );
+    const errorFindings = setup.findings.filter((f) => f.kind === "error");
+    if (setup.error || errorFindings.length > 0) {
+      const detail = [
+        setup.error ?? "",
+        ...errorFindings.map((f) => `${f.invariant}: ${f.message}`),
+      ]
+        .filter((s) => s.length > 0)
+        .join("; ");
+      throw new Error(`vault health check failed: ${detail}`);
+    }
+
+    // Snapshot copy of the session prefix. Forking the live file would
+    // race pi's concurrent appends (a read can end mid-line) and would
+    // silently include entries this distill never decided on.
+    const branchSuffix = req.branchName.slice("distill/".length);
+    const prefixPath = path.join(
+      req.cacheRoot,
+      `${branchSuffix}.session-prefix.jsonl`,
+    );
+    try {
+      step = "session-snapshot";
+      copySessionPrefixStreaming(
+        req.sessionFile,
+        req.snapshotBytes,
+        prefixPath,
+      );
+
+      // Touched-files extraction — moved out of pi by the decision; the
+      // prefix copy parses exactly the entries the parent decided on. A
+      // failure here is fatal: an empty extraction would silently strand
+      // the session's direct vault writes out of the autocommit.
+      step = "touched-files";
+      const touched = extractTouchedFilesFromPrefix(prefixPath);
+
+      step = "worktree";
+      // Ownership is recorded the instant OUR worktree exists. From here on
+      // failBuild may roll it back; before here it never touches a path the
+      // record merely names (N1).
+      const ws = createDistillWorkspace(
+        req.vault,
+        req.sessionFile,
+        req.parentCwd,
+        {
+          forkSourceFile: prefixPath,
+          branchName: req.branchName,
+          pid: wrapperPid,
+          worktreeFactory: createWorkspaceWorktreeForDistill,
+        },
+      );
+
+      worktreeCreatedHere = true;
+      if (touched.length > 0) {
+        step = "session-writes-copy";
+        copySessionWritesToWorktree({
+          vaultPath: req.vault,
+          worktreePath: ws.worktreePath,
+          parentCwd: req.parentCwd,
+          touchedFiles: touched,
+          sessionLabel: req.parentSessionId
+            ? req.parentSessionId.slice(0, 8)
+            : "unknown",
+          // N5: file CONTENT is sampled here, seconds-to-minutes after the
+          // decision. A file modified in that window must not ride this
+          // distill's autocommit — it belongs to the next one, exactly like
+          // a session entry appended after the snapshot. The vault's own
+          // dirty state keeps it from being stranded (D4's backstop).
+          notModifiedAfterMs: Date.parse(req.queuedAt) || undefined,
+        });
+      }
+
+      step = "prompt";
+      const defaultBranch = detectDefaultBranch(req.vault);
+      const prompt = buildDistillPrompt({
+        worktreePath: ws.worktreePath,
+        vaultPath: req.vault,
+        branchName: req.branchName,
+        defaultBranch,
+      });
+      fs.writeFileSync(
+        path.join(ws.worktreePath, DISTILL_SUBDIR, "prompt.txt"),
+        prompt,
+      );
+
+      step = "state-transition";
+      transitionRunState(stateFile, {
+        state: "running",
+        runningAt: isoNow(),
+        ...(ws.startSha ? { startSha: ws.startSha } : {}),
+        defaultBranch,
+      });
+    } finally {
+      try {
+        fs.rmSync(prefixPath, { force: true });
+      } catch {
+        // best-effort — a leftover prefix copy is reclaimed with the
+        // cache root, and carries no lock semantics.
+      }
+    }
+  } catch (err) {
+    releaseBuildLock(stateFile);
+    failBuild(stateFile, req, step, err);
+  }
+  releaseBuildLock(stateFile);
+}
+
+/** Emit shell-quoted assignments the wrapper evals in --request mode. */
+function emitEnv(stateFile: string): void {
+  const req = readRunState(stateFile);
+  if (!req) {
+    console.error(`create-workspace: cannot read run-state file ${stateFile}`);
+    process.exit(2);
+  }
+  // Same strict validation the build applies (review round-1): emit-env
+  // hands the wrapper every path and the prompt text, so a crafted or
+  // corrupted record must not be able to steer what the wrapper cds to
+  // or deletes. The recomputed-path equality in validateRunState is what
+  // makes the wrapper's own containment check independent of the file.
+  const violations = validateRunState(req);
+  if (violations.length > 0) {
+    console.error(
+      `create-workspace: run-state validation failed: ${violations.join("; ")}`,
+    );
+    process.exit(2);
+  }
+  if (!req.defaultBranch) {
+    console.error(
+      "create-workspace: run-state has no defaultBranch — build did not complete",
+    );
+    process.exit(2);
+  }
+  const promptPath = path.join(req.worktreePath, DISTILL_SUBDIR, "prompt.txt");
+  const prompt = fs.readFileSync(promptPath, "utf-8");
+  const pairs: Array<[string, string]> = [
+    ["VAULT", req.vault],
+    ["WORKTREE", req.worktreePath],
+    ["BRANCH", req.branchName],
+    ["SESSION_FORK", req.sessionForkPath],
+    ["PROMPT", prompt],
+    ["ERROR_DIR", req.errorDir],
+    ["MODEL", req.model ?? ""],
+    ["DEFAULT_BRANCH", req.defaultBranch],
+    ["PARENT_CWD", req.parentCwd],
+    ["MAX_DURATION_SECS", String(req.maxDurationSecs)],
+    ["EXPECTED_CACHE_ROOT", req.cacheRoot],
+  ];
+  for (const [key, value] of pairs) {
+    process.stdout.write(`${key}=${shq(value)}\n`);
+  }
+}
+
+function transition(stateFile: string, state: string, cls?: string): void {
+  const valid = new Set([
+    "queued",
+    "building",
+    "running",
+    "finished",
+    "failed",
+  ]);
+  if (!valid.has(state)) {
+    console.error(`create-workspace: invalid state '${state}'`);
+    process.exit(2);
+  }
+  try {
+    transitionRunState(stateFile, {
+      state: state as DistillRunState["state"],
+      finishedAt: isoNow(),
+      ...(cls ? { terminalClass: cls } : {}),
+    });
+  } catch (err) {
+    // Terminal transitions are advisory: the outcome sidecar and
+    // meta.finishedAt are the primary terminal signals. Never fail the
+    // wrapper's cleanup trap over a metadata write.
+    console.error(
+      `create-workspace: state transition failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
+ * True when this module is the process's entry point — both in the bundle
+ * (`node create-workspace.mjs`) and under tsx/vitest for tests. Importing
+ * the module must never execute the build: tests import the exported
+ * helpers directly.
+ */
+function isMainModule(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(argv1)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "--emit-env" && argv[1]) {
+    emitEnv(argv[1]);
+  } else if (argv[0] === "--transition" && argv[1] && argv[2]) {
+    transition(argv[1], argv[2], argv[3]);
+  } else if (argv[0] && !argv[0].startsWith("--")) {
+    build(argv[0]);
+  } else {
+    console.error(
+      "usage: create-workspace.mjs <stateFile> | --emit-env <stateFile> | --transition <stateFile> <state> [class]",
+    );
+    process.exit(2);
+  }
+}
+
+// Exported for tests; production flow drives these through the CLI modes.
+export { build, createWorkspaceWorktreeForDistill, emitEnv };

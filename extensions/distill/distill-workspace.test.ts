@@ -22,9 +22,13 @@ import {
   readSessionId,
   removeDistillWorktree,
   resolveCacheRoot,
+  runStateHasLivePid,
+  runStatePath,
   STALE_META_AGE_MS,
   STALE_WORKTREE_MINUTES,
   sweepStaleWorktrees,
+  validateRunState,
+  writeRunStateAtomic,
 } from "./distill-workspace";
 
 /**
@@ -862,6 +866,88 @@ describe("cleanupStaleWorktrees", () => {
     }
   });
 
+  // #173: since the workspace build runs in the detached helper, a missing
+  // meta.json is the NORMAL state of a build in progress — the sweep
+  // consults the run-state file before the freshness fallback. A
+  // non-terminal state naming a live pid is an owned build (never reaped);
+  // the same state with every recorded pid dead is a crashed build the
+  // sweep reclaims immediately, without waiting out the 60-minute fallback.
+
+  function writeBuildInProgressState(
+    w: ReturnType<typeof createDistillWorkspace>,
+    pids: { wrapperPid: number; buildPid: number; spawnedByPid: number },
+  ): string {
+    const stateFile = runStatePath(resolveCacheRoot(vault), w.branchName);
+    writeRunStateAtomic(stateFile, {
+      version: 1,
+      state: "building",
+      vault,
+      configPath: vault,
+      errorDir: vault,
+      branchName: w.branchName,
+      worktreePath: w.worktreePath,
+      sessionForkPath: w.sessionForkPath,
+      sessionFile: sourceSession,
+      snapshotBytes: 0,
+      parentCwd: sessionDir,
+      maxDurationSecs: 600,
+      cacheRoot: resolveCacheRoot(vault),
+      queuedAt: new Date().toISOString(),
+      spawnedByPid: pids.spawnedByPid,
+      buildPid: pids.buildPid,
+      wrapperPid: pids.wrapperPid,
+    });
+    return stateFile;
+  }
+
+  test("missing-meta worktree with a crashed build (all state pids dead) is reaped even when fresh", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.rmSync(w.metaPath);
+    const stateFile = writeBuildInProgressState(w, {
+      wrapperPid: findDeadPid(),
+      buildPid: findDeadPid(),
+      spawnedByPid: findDeadPid(),
+    });
+
+    try {
+      // No mtime backdating: the pre-#173 freshness rule would keep this
+      // entry for an hour. The dead-pids run-state is the stale-lock
+      // recovery path that reclaims it immediately.
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(1);
+      expect(fs.existsSync(w.worktreePath)).toBe(false);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+      fs.rmSync(stateFile, { force: true });
+    }
+  });
+
+  test("missing-meta worktree whose run-state names a live pid is kept as a build in progress", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.rmSync(w.metaPath);
+    const stateFile = writeBuildInProgressState(w, {
+      wrapperPid: process.pid, // the live test process stands in for the wrapper
+      buildPid: findDeadPid(),
+      spawnedByPid: findDeadPid(),
+    });
+
+    try {
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      expect(result.kept).toEqual([
+        {
+          path: w.worktreePath,
+          branch: w.branchName,
+          reason: "workspace build in progress (state building)",
+        },
+      ]);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+      fs.rmSync(stateFile, { force: true });
+    }
+  });
+
   test("removes a never-started worktree whose meta.json is beyond the wrapper-start grace", () => {
     const w = createDistillWorkspace(vault, sourceSession, sessionDir);
     // Backdate meta.json by ~2 hours. There is no wrapper-installed napkin
@@ -1609,5 +1695,131 @@ describe("R2-4: getActiveDistills skips branch listing", () => {
     } finally {
       cleanupDistillWorkspace(vault, w);
     }
+  });
+});
+
+/**
+ * Liveness and validation contracts the detached helper and the parent
+ * poller both depend on (issue #173 review round 1).
+ */
+describe("run-state liveness and validation (#173)", () => {
+  function state(over: Record<string, unknown> = {}) {
+    return {
+      version: 1,
+      state: "building",
+      vault: "/v",
+      configPath: "/v/.napkin",
+      errorDir: "/v/.napkin/distill/errors",
+      branchName: "distill/abc123-1796341778",
+      worktreePath: "/c/abc123-1796341778",
+      sessionForkPath: "/c/abc123-1796341778/.napkin/distill/session.jsonl",
+      sessionFile: "/v/s.jsonl",
+      snapshotBytes: 10,
+      parentCwd: "/v",
+      maxDurationSecs: 600,
+      cacheRoot: "/c",
+      queuedAt: "2026-12-03T00:00:00.000Z",
+      spawnedByPid: process.pid,
+      ...over,
+    } as Parameters<typeof runStateHasLivePid>[0];
+  }
+
+  function deadPid(): number {
+    for (let pid = 999_999; pid > 1000; pid -= 1) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") return pid;
+      }
+    }
+    throw new Error("no dead pid found");
+  }
+
+  test("a live wrapper or build pid keeps the run alive", () => {
+    expect(runStateHasLivePid(state({ wrapperPid: process.pid }))).toBe(true);
+    expect(runStateHasLivePid(state({ buildPid: process.pid }))).toBe(true);
+  });
+
+  test("the spawning pi pid is deliberately NOT a liveness token", () => {
+    // Ownership passes to the detached wrapper at spawn time — that is the
+    // shutdown-distill survival contract. Counting the parent's pid would
+    // keep a crashed build "live" for the whole lifetime of a long-lived
+    // orchestrator, so the sweep could never reclaim it.
+    expect(
+      runStateHasLivePid(
+        state({ spawnedByPid: process.pid, buildPid: deadPid() }),
+      ),
+    ).toBe(false);
+  });
+
+  test("a dead owner and no pid at all both read as not-live", () => {
+    expect(runStateHasLivePid(state({ wrapperPid: deadPid() }))).toBe(false);
+    expect(runStateHasLivePid(state())).toBe(false);
+  });
+
+  test("validation rejects a record whose paths disagree with the recomputed ones", () => {
+    // The dead-code hole this test was written for: the validator used to
+    // return early when branchName was not an absolute path (it never is),
+    // skipping every recomputed-path check.
+    const violations = validateRunState(state());
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.join(" | ")).toMatch(
+      /cacheRoot mismatch|worktreePath mismatch/,
+    );
+  });
+
+  test("validation rejects a non-generated branch name and an out-of-vault error dir", () => {
+    // A REAL vault: validateRunState asks napkin to resolve configPath, and
+    // napkin falls back to the user's global config when the directory has
+    // none. Locally that fallback exists (so this test passed here); on a CI
+    // runner with no global config it does not, and the record failed for a
+    // different reason — the assertion below then tested the wrong thing.
+    // Building the vault makes the case environment-independent.
+    const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), "dw-validate-"));
+    fs.mkdirSync(path.join(vaultDir, ".napkin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultDir, ".napkin", "config.json"),
+      JSON.stringify({ vault: { root: ".." } }),
+    );
+    const realVault = () => {
+      const base = state({});
+      const cacheRoot = resolveCacheRoot(vaultDir);
+      const suffix = base.branchName.slice("distill/".length);
+      const worktreePath = path.join(cacheRoot, suffix);
+      return state({
+        vault: vaultDir,
+        configPath: path.join(vaultDir, ".napkin"),
+        cacheRoot,
+        worktreePath,
+        sessionForkPath: path.join(
+          worktreePath,
+          DISTILL_SUBDIR,
+          "session.jsonl",
+        ),
+        sessionFile: path.join(vaultDir, "s.jsonl"),
+        parentCwd: vaultDir,
+      });
+    };
+    try {
+      expect(
+        validateRunState({ ...realVault(), branchName: "distill/zzz" }).join(
+          " ",
+        ),
+      ).toMatch(/does not match the generated shape/);
+      expect(
+        validateRunState({ ...realVault(), errorDir: "/etc" }).join(" "),
+      ).toMatch(/errorDir must live inside the vault's config dir/);
+    } finally {
+      fs.rmSync(vaultDir, { recursive: true, force: true });
+    }
+  });
+
+  test("validation rejects a zero or absurd agent budget", () => {
+    expect(validateRunState(state({ maxDurationSecs: 0 })).join(" ")).toMatch(
+      /maxDurationSecs/,
+    );
+    expect(
+      validateRunState(state({ maxDurationSecs: 48 * 3600 })).join(" "),
+    ).toMatch(/maxDurationSecs/);
   });
 });

@@ -60,5 +60,57 @@ jobs:
         run: ./node_modules/.bin/biome check extensions/
       - name: Type check
         run: ./node_modules/.bin/tsc --noEmit
+      # The detached workspace-build helper ships as a prebuilt ESM bundle
+      # (extensions/distill/create-workspace.mjs, gitignored). Building it
+      # in CI is what proves the bundle entry point still compiles for
+      # every PR — a broken helper would otherwise only surface at the
+      # first real distill on a user's machine (issue #173).
+      - name: Build the distill build-helper bundle
+        run: node scripts/build-helper.mjs
+      # The helper runs OUTSIDE pi, in a plain node process. pi installs
+      # extensions with peer resolution disabled, so
+      # @earendil-works/pi-coding-agent is NOT resolvable there; a static
+      # import of it would kill the helper at module load, before any
+      # forensic code runs. Two assertions: the bundle must not mention the
+      # peer at all, and it must start under a node_modules tree that holds
+      # only the real runtime dependency (@cad0p/napkin) — usage errors are
+      # fine, module-resolution death is not.
+      - name: Assert the helper bundle has no unresolvable peer import
+        run: |
+          set -euo pipefail
+          grep -q "earendil-works" extensions/distill/create-workspace.mjs && {
+            echo "::error::create-workspace.mjs references @earendil-works/*, which is unresolvable in production installs"
+            exit 1
+          } || true
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/node_modules/@cad0p"
+          ln -s "$PWD/node_modules/@cad0p/napkin" "$smoke/node_modules/@cad0p/napkin"
+          cp extensions/distill/create-workspace.mjs "$smoke/helper.mjs"
+          cp extensions/distill/distill-prompt.md "$smoke/distill-prompt.md" 2>/dev/null || true
+          set +e
+          out="$(cd "$smoke" && node helper.mjs 2>&1)"
+          rc=$?
+          set -e
+          echo "$out"
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::the helper ran without arguments; the peerless smoke test proves nothing"
+            exit 1
+          fi
+          case "$out" in
+            *ERR_MODULE_NOT_FOUND*|*Cannot\ find\ module*|*Cannot\ find\ package*)
+              echo "::error::the helper bundle cannot resolve its runtime imports in a peerless tree"
+              exit 1
+              ;;
+          esac
+      # The bundle must also be in the published tarball: `files` covers
+      # extensions/**/*.mjs, and this pins it so a future files/ignore edit
+      # cannot silently ship a package whose helper is missing.
+      - name: Assert the packed tarball contains the build helper
+        run: |
+          npm pack --dry-run --json 2>/dev/null | grep -q "extensions/distill/create-workspace.mjs" || {
+            echo "::error::the packed tarball is missing extensions/distill/create-workspace.mjs"
+            exit 1
+          }
       - name: Run tests
         run: ./node_modules/.bin/vitest run
