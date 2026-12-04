@@ -22,10 +22,12 @@ import {
   readSessionId,
   removeDistillWorktree,
   resolveCacheRoot,
+  runStateHasLivePid,
   runStatePath,
   STALE_META_AGE_MS,
   STALE_WORKTREE_MINUTES,
   sweepStaleWorktrees,
+  validateRunState,
   writeRunStateAtomic,
 } from "./distill-workspace";
 
@@ -1693,5 +1695,94 @@ describe("R2-4: getActiveDistills skips branch listing", () => {
     } finally {
       cleanupDistillWorkspace(vault, w);
     }
+  });
+});
+
+/**
+ * Liveness and validation contracts the detached helper and the parent
+ * poller both depend on (issue #173 review round 1).
+ */
+describe("run-state liveness and validation (#173)", () => {
+  function state(over: Record<string, unknown> = {}) {
+    return {
+      version: 1,
+      state: "building",
+      vault: "/v",
+      configPath: "/v/.napkin",
+      errorDir: "/v/.napkin/distill/errors",
+      branchName: "distill/abc123-1796341778",
+      worktreePath: "/c/abc123-1796341778",
+      sessionForkPath: "/c/abc123-1796341778/.napkin/distill/session.jsonl",
+      sessionFile: "/v/s.jsonl",
+      snapshotBytes: 10,
+      parentCwd: "/v",
+      maxDurationSecs: 600,
+      cacheRoot: "/c",
+      queuedAt: "2026-12-03T00:00:00.000Z",
+      spawnedByPid: process.pid,
+      ...over,
+    } as Parameters<typeof runStateHasLivePid>[0];
+  }
+
+  function deadPid(): number {
+    for (let pid = 999_999; pid > 1000; pid -= 1) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") return pid;
+      }
+    }
+    throw new Error("no dead pid found");
+  }
+
+  test("a live wrapper or build pid keeps the run alive", () => {
+    expect(runStateHasLivePid(state({ wrapperPid: process.pid }))).toBe(true);
+    expect(runStateHasLivePid(state({ buildPid: process.pid }))).toBe(true);
+  });
+
+  test("the spawning pi pid is deliberately NOT a liveness token", () => {
+    // Ownership passes to the detached wrapper at spawn time — that is the
+    // shutdown-distill survival contract. Counting the parent's pid would
+    // keep a crashed build "live" for the whole lifetime of a long-lived
+    // orchestrator, so the sweep could never reclaim it.
+    expect(
+      runStateHasLivePid(
+        state({ spawnedByPid: process.pid, buildPid: deadPid() }),
+      ),
+    ).toBe(false);
+  });
+
+  test("a dead owner and no pid at all both read as not-live", () => {
+    expect(runStateHasLivePid(state({ wrapperPid: deadPid() }))).toBe(false);
+    expect(runStateHasLivePid(state())).toBe(false);
+  });
+
+  test("validation rejects a record whose paths disagree with the recomputed ones", () => {
+    // The dead-code hole this test was written for: the validator used to
+    // return early when branchName was not an absolute path (it never is),
+    // skipping every recomputed-path check.
+    const violations = validateRunState(state());
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.join(" | ")).toMatch(
+      /cacheRoot mismatch|worktreePath mismatch/,
+    );
+  });
+
+  test("validation rejects a non-generated branch name and an out-of-vault error dir", () => {
+    expect(
+      validateRunState(state({ branchName: "distill/zzz" })).join(" "),
+    ).toMatch(/does not match the generated shape/);
+    expect(validateRunState(state({ errorDir: "/etc" })).join(" ")).toMatch(
+      /errorDir must live inside configPath/,
+    );
+  });
+
+  test("validation rejects a zero or absurd agent budget", () => {
+    expect(validateRunState(state({ maxDurationSecs: 0 })).join(" ")).toMatch(
+      /maxDurationSecs/,
+    );
+    expect(
+      validateRunState(state({ maxDurationSecs: 48 * 3600 })).join(" "),
+    ).toMatch(/maxDurationSecs/);
   });
 });

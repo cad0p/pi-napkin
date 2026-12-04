@@ -485,7 +485,11 @@ export function validateRunState(state: DistillRunState): string[] {
   ] as const) {
     need(abs(state[key]), `${key} must be an absolute path`);
   }
-  if (!abs(state.vault) || !abs(state.branchName)) return violations;
+  // NOTE: no early return on the branch name here. An earlier revision
+  // bailed out when `branchName` was not an absolute path — which it never
+  // is — so every recomputed-path check below was dead code for every
+  // record (caught by create-workspace-guards.test.ts). The only bail-out
+  // is the accumulated-violations gate above.
   need(
     /^distill\/[0-9a-f]{6,32}-\d{6,}$/.test(state.branchName),
     `branchName '${state.branchName}' does not match the generated shape`,
