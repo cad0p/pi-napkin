@@ -617,16 +617,16 @@ function assertVaultIsGitRepo(vaultPath: string): void {
 }
 
 /**
- * `fs.realpathSync` with a lexical fallback: symlinked vaults, macOS's
- * /var → /private/var tmpdir and not-yet-existing paths must not change
- * whether a write counts as inside the vault or as missing.
+ * Canonicalise a path for the "is this write inside the vault?" comparison:
+ * resolve symlinks, and for a path that does not exist yet, resolve the
+ * nearest existing ancestor and re-attach the rest. macOS's
+ * /var → /private/var tmpdir and symlinked vaults are why a plain lexical
+ * compare is wrong; a missing file is why the realpath cannot simply fall
+ * back to the raw spelling (that would report it as outside-vault instead
+ * of missing).
  */
 function realpathOrSelf(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return canonicalPath(p);
 }
 
 const SESSION_HEADER_READ_BYTES = 64 * 1024;
