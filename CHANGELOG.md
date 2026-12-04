@@ -24,6 +24,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Auto-distill only in the top-level session, never in subagent sessions (closes #116) ([#163](https://github.com/cad0p/pi-napkin/pull/163))
 - *(distill)* Sweep finished merged worktrees at spawn and close the never-spawned leak (closes #166)
 - *(distill)* Integrate against origin inside the worktree + two-commit session autocommit ([#170](https://github.com/cad0p/pi-napkin/pull/170))
+- *(distill)* Non-blocking distill spawn (closes #173)
 
 ### 💼 Other
 
