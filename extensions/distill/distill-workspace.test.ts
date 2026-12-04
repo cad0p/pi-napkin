@@ -1791,14 +1791,20 @@ describe("run-state liveness and validation (#173)", () => {
         configPath: path.join(vaultDir, ".napkin"),
         cacheRoot,
         worktreePath,
-        sessionForkPath: path.join(worktreePath, DISTILL_SUBDIR, "session.jsonl"),
+        sessionForkPath: path.join(
+          worktreePath,
+          DISTILL_SUBDIR,
+          "session.jsonl",
+        ),
         sessionFile: path.join(vaultDir, "s.jsonl"),
         parentCwd: vaultDir,
       });
     };
     try {
       expect(
-        validateRunState({ ...realVault(), branchName: "distill/zzz" }).join(" "),
+        validateRunState({ ...realVault(), branchName: "distill/zzz" }).join(
+          " ",
+        ),
       ).toMatch(/does not match the generated shape/);
       expect(
         validateRunState({ ...realVault(), errorDir: "/etc" }).join(" "),
