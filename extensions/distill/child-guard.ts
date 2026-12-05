@@ -224,7 +224,7 @@ import { parse } from "unbash";
  * allowed (the shape S1-S4 permit). Every refusal appends its own rule.
  */
 export const DISTILL_CHILD_BLOCK_REASON =
-  "distill child: this conversation belongs to another live session; look with read/grep/find/ls, write only inside this run's scratch directory (the ops file and conflict resolutions), and in bash run only napkin (read subcommands and `napkin land`), read-only git and read-only text tools";
+  "distill child: this conversation belongs to another live session; look with read/grep/find/ls, write only inside this run's scratch directory (the ops file and conflict resolutions), and in bash run only napkin (its read subcommands and `napkin land`: no other executable runs in a distill run)";
 
 /**
  * The same sentence for the legacy worktree mode (Q10's one-release
@@ -1337,6 +1337,7 @@ function napkinReason(
     // The verb must be the token right after the subcommand: a flag's value
     // (`template --name list insert`) must not stand in for it.
     const verb = args[args.indexOf(subcommand) + 1];
+    if (verb === "--help" || verb === "-h") return undefined;
     if (
       verb !== undefined &&
       verb.startsWith("-") &&
