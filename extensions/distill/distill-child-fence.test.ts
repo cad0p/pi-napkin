@@ -34,6 +34,10 @@ const BRANCH_ENV = "NAPKIN_DISTILL_BRANCH";
 const ERROR_DIR_ENV = "NAPKIN_DISTILL_ERROR_DIR";
 const REFUSALS_FILE = "child-refusals.log";
 
+/** The tool-name refusal appends its rule to the fence sentence (S7). */
+const toolReason = (toolName: string): string =>
+  `${REASON} (the tool ${toolName} is not in the distill child's allow-list)`;
+
 /** Verbatim refusal reason the model sees (S7). */
 const REASON =
   "distill child: this conversation belongs to another live session; look with read/grep/find/ls, write and edit only inside the distill worktree, and in bash run only napkin, `git -C <worktree>` and read-only tools";
@@ -137,7 +141,7 @@ describe("distill child fence — registered by the extension factory", () => {
     const handler = requireHandler();
     expect(
       await callTool(handler, "Agent", { prompt: "continue the board" }),
-    ).toEqual({ block: true, reason: REASON });
+    ).toEqual({ block: true, reason: toolReason("Agent") });
   });
 
   test("the other session-shaped tools are refused too", async () => {
@@ -154,7 +158,7 @@ describe("distill child fence — registered by the extension factory", () => {
     ]) {
       expect(await callTool(handler, toolName, {})).toEqual({
         block: true,
-        reason: REASON,
+        reason: toolReason(toolName),
       });
     }
   });
@@ -186,7 +190,7 @@ describe("distill child fence — registered by the extension factory", () => {
     ]) {
       expect(
         await callTool(handler, toolName, { prompt: "go" }, "call_codemode/1"),
-      ).toEqual({ block: true, reason: REASON });
+      ).toEqual({ block: true, reason: toolReason(toolName) });
     }
 
     expect(
