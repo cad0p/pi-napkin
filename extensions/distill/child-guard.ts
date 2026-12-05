@@ -30,14 +30,17 @@
  * (S3, S4), `codemode` (its nested calls are judged as they arrive), and
  * `kb_*` / `napkin_*`. Every other tool stays refused.
  *
- * S2. **Write fence.** The writable root W is the distill worktree in
- * worktree mode and the vault in tmpdir mode — never both. In worktree
- * mode the vault is not writable at all, which is what
- * `distill-prompt.md` asks, apart from S4's no-origin pair. Excluded
- * inside W: any path with a `.git` segment (hooks and config there are
- * code execution at the next commit) and `<wt>/.napkin/distill/` (it
- * holds the napkin shim the wrapper puts first on PATH, plus the
- * manifest, which stays readable). The fence covers `write.path`,
+ * S2. **Write fence.** The writable root W is the per-run scratch
+ * directory in ops mode (Q7 c), the distill worktree in worktree mode and
+ * the vault in tmpdir mode — never two. In ops and worktree modes the
+ * vault is not writable at all: ops mode routes every note change through
+ * `napkin land` (and says so in the refusal), and worktree mode is what
+ * `distill-prompt.md` asks, apart from S4b's no-origin pair.
+ * Excluded inside W: any path with a `.git` segment (hooks and config
+ * there are code execution at the next commit) and, in worktree mode,
+ * `<wt>/.napkin/distill/` (it holds the napkin shim the wrapper puts
+ * first on PATH, plus the manifest, which stays readable). The fence
+ * covers `write.path`,
  * `edit.path`, every bash output redirection target and the path
  * operands of the bash write commands. Paths resolve the way pi resolves
  * them (strip a leading `@`, expand `~`, resolve against `ctx.cwd`),
@@ -63,15 +66,29 @@
  * `eval`, `env`, `sudo`, `xargs`, `setsid`, `at`, `crontab`,
  * `systemd-run`, `gh`, `curl`, `wget` — is refused by construction.
  *
- * S4. **Git zones.** The zone is decided by the realpath of the directory
- * git would operate on (`-C`, else the tracked shell cwd): inside W is
- * the worktree zone, inside the vault is the vault zone, anywhere else is
- * read-only. Global options: only `-C`; `-c`, `--git-dir`,
- * `--work-tree`, `--exec-path`, `--config-env` and `--namespace` are
- * refused. Worktree zone: `add`, `commit`, `merge`, `reset`, `rm`,
- * `mv`, `restore`, `checkout -- <paths>`, exactly `fetch origin <D>`,
- * exactly `push origin HEAD:<D>`, exactly `remote get-url origin`, plus
- * the read-only set. Vault zone: the read-only set plus exactly
+ * S4. **Git.** Ops mode has no zone and no mutation: the read-only set
+ * (`status`, `log`, `diff`, `show`, `rev-parse`, `ls-files`,
+ * `merge-base`, `cat-file`, `branch --show-current|--list`,
+ * `remote get-url`) with `-C` the only global option, and every
+ * mutating subcommand — `add`, `commit`, `merge`, `reset`, `rm`,
+ * `mv`, `restore`, `checkout`, `fetch`, `push`, `stash`,
+ * `update-ref`, `symbolic-ref`, `tag`, `config`, `remote add`/
+ * `set-url`, `worktree`, `gc`, `prune`, `notes`, `replace`,
+ * `clean`, `cherry-pick`, `am`, `rebase`, `commit-tree`, `pull`,
+ * `filter-branch`, `fast-import` — refused in every directory,
+ * including inside W. That retires the zone table rather than patching
+ * it: no refspec, remote or destination is reachable. `-c`,
+ * `--git-dir`, `--work-tree`, `--exec-path`, `--config-env`,
+ * `--namespace` and every `GIT_*` assignment are refused.
+ *
+ * S4b (worktree mode only, Q10's fallback). The zone is decided by the
+ * realpath of the directory git would operate on (`-C`, else the tracked
+ * shell cwd): inside W is the worktree zone, inside the vault is the
+ * vault zone, anywhere else is read-only. Worktree zone: `add`,
+ * `commit`, `merge`, `reset`, `rm`, `mv`, `restore`,
+ * `checkout -- <paths>`, exactly `fetch origin <D>`, exactly
+ * `push origin HEAD:<D>`, exactly `remote get-url origin`, plus the
+ * read-only set. Vault zone: the read-only set plus exactly
  * `checkout <D>` and `merge --ff-only <B>` — the step-8 no-origin pair.
  * Elsewhere: the read-only set only. `<D>` and `<B>` come from
  * NAPKIN_DISTILL_DEFAULT_BRANCH and NAPKIN_DISTILL_BRANCH; when they are
@@ -79,6 +96,33 @@
  * every zone: stash, update-ref, symbolic-ref, tag, config, remote
  * add/set-url, worktree, gc, prune, notes, replace, clean, cherry-pick,
  * am, rebase, commit-tree, pull and any alias.
+ *
+ * S3a. **napkin.** Ops mode allows the read subcommands (`overview`,
+ * `search`, `read`, `outline`, `template`, `vault`) and **`land`
+ * only**. `create`, `append`, `prepend`, `move`, `rename`,
+ * `delete`, `daily`, `tag`, `property`, `task`, `link`, `file`
+ * are refused: the only path that changes the vault is `napkin land`
+ * (Q7's precondition), and a child that could `napkin append` would
+ * bypass the CAS push that makes landing safe. `land`'s `--ops` must
+ * resolve inside W; `--run`, `--through`, `--summary`, `--label`,
+ * `--default-branch`, `--origin`, `--scratch` and
+ * `--skip-recent-seconds` must be label-shaped (no path, no newline);
+ * `--continue`, `--status`, `--json` and `-q` take no value.
+ * `--vault` stays refused globally, and no positional may be absolute
+ * or climb with `..`.
+ *
+ * ## Two modes, chosen by what the wrapper names
+ *
+ * `NAPKIN_DISTILL_SCRATCH` set selects **ops mode**, the r3 child: W is
+ * that per-run scratch directory, the ops file and the conflict
+ * resolutions are the only writes, and `napkin land` is the only writer
+ * of the vault (r3 §9 Q1 a', Q2, Q7 c). Otherwise the tree the wrapper
+ * names — `NAPKIN_DISTILL_WORKTREE`, else the vault in tmpdir mode —
+ * selects **worktree mode**, which is the shipped agent pipeline and is
+ * kept for one release as Q10's fallback, byte-for-byte the shape at the
+ * round-2 head. With nothing named, no path is writable (fail closed).
+ * The mode never changes the tool list or the system prompt, so the
+ * prompt-cache prefix is the same in both.
  *
  * S5. **Re-entry.** The marker lives in the child's own environment; bash
  * runs in a subprocess and codemode runs in QuickJS without `process`, so
@@ -99,18 +143,19 @@
  * ## What a determined child can still do (residual)
  *
  * R1. Read anything the owner can — `read`, `grep`, `find`, `ls`,
- * `cat` and `rg` are unfenced. Whatever it reads it can write into a
- * worktree note, and step 8 pushes that to the vault's origin; that push
- * is the one egress the distill needs. The LLM provider also sees
- * whatever the child reads, as it already sees the transcript.
- * R2. Write any content inside W, including templates and notes, and it
- * lands on origin's default branch. Content integrity is #122's
- * read-only-globs gate, not this fence.
- * R3. Run what an allowed binary runs on its own: it cannot write
- * `.git` or `~/.gitconfig`, so it cannot add a hook or merge driver, but
- * it can trigger an existing one through commit, merge and push. napkin's
- * own path containment is trusted, with the `..`/absolute refusal as a
- * belt.
+ * `cat` and `rg` are unfenced. Whatever it reads it can put in an op,
+ * and `napkin land` will commit it; that commit is the one egress the
+ * distill needs. The LLM provider also sees whatever the child reads, as
+ * it already sees the transcript.
+ * R2. Write any content inside W — in ops mode the ops file and the
+ * conflict resolutions, in worktree mode the tree. Content integrity is
+ * #122's gate, not this fence.
+ * R3. Run what an allowed binary runs on its own. In ops mode that is
+ * `napkin land` (which writes the vault by design): napkin's own path
+ * containment is trusted, with the `..`/label refusal as a belt. The
+ * child cannot write `.git` or `~/.gitconfig`, so it cannot add a hook
+ * or a merge driver; in worktree mode it can still trigger an existing
+ * one through the commit, merge and push shapes S4b allows.
  * R4. Exploit unbash-versus-bash grammar divergence, bounded by failing
  * closed on any unparsed or unknown node.
  * R5. Race a symlink (TOCTOU): checks run at call time and no allowed
@@ -179,12 +224,27 @@ import { parse } from "unbash";
  * allowed (the shape S1-S4 permit). Every refusal appends its own rule.
  */
 export const DISTILL_CHILD_BLOCK_REASON =
+  "distill child: this conversation belongs to another live session; look with read/grep/find/ls, write only inside this run's scratch directory (the ops file and conflict resolutions), and in bash run only napkin (read subcommands and `napkin land`), read-only git and read-only text tools";
+
+/**
+ * The same sentence for the legacy worktree mode (Q10's one-release
+ * fallback), where the child still writes its notes into W with write and
+ * edit instead of returning an ops file.
+ */
+export const DISTILL_CHILD_WORKTREE_BLOCK_REASON =
   "distill child: this conversation belongs to another live session; look with read/grep/find/ls, write and edit only inside the distill worktree, and in bash run only napkin, `git -C <worktree>` and read-only tools";
 
 /** Env flag the wrapper/JS side sets on every distill spawn. */
 export const DISTILL_NO_RECURSE_ENV = "NAPKIN_DISTILL_NO_RECURSE";
 /** Absolute path to the per-distill worktree (set by the wrapper at spawn). */
 export const DISTILL_CHILD_WORKTREE_ENV = "NAPKIN_DISTILL_WORKTREE";
+/**
+ * Absolute path to the run's scratch directory (r3, Q7 (c)). Naming it
+ * selects OPS mode: the child writes its ops file and conflict
+ * resolutions there and nothing else, the vault changes only through
+ * `napkin land`, and git is read-only everywhere.
+ */
+export const DISTILL_CHILD_SCRATCH_ENV = "NAPKIN_DISTILL_SCRATCH";
 /** Absolute path to the main vault (set by the wrapper at spawn). */
 export const DISTILL_CHILD_VAULT_ENV = "NAPKIN_DISTILL_VAULT";
 /** The vault's default branch: `<D>` in S4's push/fetch/checkout shapes. */
@@ -198,17 +258,33 @@ export const DISTILL_ERROR_DIR_ENV = "NAPKIN_DISTILL_ERROR_DIR";
 export const DISTILL_CHILD_REFUSALS_FILE = "child-refusals.log";
 
 /**
+ * Which pipeline the child was spawned for. `ops` is r3 (Q1 a', Q2, Q7 c):
+ * the child returns note ops and `napkin land` is the only writer.
+ * `worktree` is the shipped agent pipeline, kept for one release as Q10's
+ * fallback.
+ */
+export type DistillChildMode = "ops" | "worktree";
+
+/**
  * The roots and refs one distill child is fenced to. `writableRoot` (W) is
- * the distill worktree in worktree mode and the vault in tmpdir mode;
- * `vaultRoot` is set only in worktree mode, where it names S4's read-only
- * vault zone. Everything is optional so "the wrapper named nothing" fails
- * closed instead of throwing.
+ * the run's scratch directory in ops mode, the distill worktree in
+ * worktree mode and the vault in tmpdir mode. `vaultRoot` names the vault,
+ * which is read-only in both modes — in ops mode because `napkin land` is
+ * the only writer, in worktree mode because that is what the prompt asks.
+ * Everything is optional so "the wrapper named nothing" fails closed
+ * instead of throwing.
  */
 export interface DistillChildFence {
+  readonly mode: DistillChildMode;
   readonly writableRoot?: string;
   readonly vaultRoot?: string;
   readonly defaultBranch?: string;
   readonly branch?: string;
+}
+
+/** The fence's mode, or the stricter one when a caller names none. */
+export function distillChildModeOf(fence: DistillChildFence): DistillChildMode {
+  return fence.mode === "worktree" ? "worktree" : "ops";
 }
 
 /** Frozen view of the spawn environment, taken once at registration. */
@@ -236,23 +312,37 @@ export function isDistillChild(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /**
- * The fence the spawn environment names. W is the worktree when the
- * wrapper set one (worktree mode: the vault is then a separate read-only
- * zone) and the vault otherwise (tmpdir mode, where `spawnDistill` passes
- * the vault as the child's cwd and there is no git at all).
+ * The fence the spawn environment names, and with it the mode. The
+ * wrapper selects by what it creates: a scratch directory is r3 (ops
+ * mode), and W is that directory; otherwise a worktree, or the vault in
+ * tmpdir mode, is the legacy writer. Nothing named means no writable root,
+ * so every write is refused.
  */
 export function resolveDistillChildFence(
   env: NodeJS.ProcessEnv = process.env,
 ): DistillChildFence {
+  const scratch = env[DISTILL_CHILD_SCRATCH_ENV];
   const worktree = env[DISTILL_CHILD_WORKTREE_ENV];
   const vault = env[DISTILL_CHILD_VAULT_ENV];
+  const nonEmpty = (value: string | undefined): string | undefined =>
+    value && value.length > 0 ? value : undefined;
+  const resolvedScratch =
+    scratch && scratch.length > 0 ? path.resolve(scratch) : undefined;
   const resolvedWorktree =
     worktree && worktree.length > 0 ? path.resolve(worktree) : undefined;
   const resolvedVault =
     vault && vault.length > 0 ? path.resolve(vault) : undefined;
-  const nonEmpty = (value: string | undefined): string | undefined =>
-    value && value.length > 0 ? value : undefined;
+  if (resolvedScratch !== undefined) {
+    return {
+      mode: "ops",
+      writableRoot: resolvedScratch,
+      vaultRoot: resolvedVault,
+      defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
+      branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
+    };
+  }
   return {
+    mode: "worktree",
     writableRoot: resolvedWorktree ?? resolvedVault,
     vaultRoot: resolvedWorktree === undefined ? undefined : resolvedVault,
     defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
@@ -298,7 +388,63 @@ const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
  */
 const ALLOWED_TOOL_PREFIXES: readonly string[] = ["kb_", "napkin_"];
 
-/** `napkin` subcommands the distill prompt uses or the fence keeps open. */
+/**
+ * `napkin` subcommands that only read the vault. Allowed in BOTH modes:
+ * ops mode is where the r3 child lives, and it must not write the vault
+ * through the CLI either (Q7's precondition is that `napkin land` is the
+ * only writer).
+ */
+const NAPKIN_READ_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "overview",
+  "search",
+  "read",
+  "outline",
+  "template",
+  "vault",
+]);
+
+/** The one `napkin` subcommand that may change the vault in ops mode. */
+const NAPKIN_LAND_SUBCOMMAND = "land";
+
+/**
+ * Land options that name a path: each must resolve inside W, so the child
+ * cannot point the landing at an ops file somebody else wrote. Every
+ * other option is a label or a switch and is checked by shape below.
+ */
+const NAPKIN_LAND_PATH_OPTIONS: ReadonlySet<string> = new Set(["--ops"]);
+
+/** Land options whose value is a label (run id, entry id, summary, ref). */
+const NAPKIN_LAND_LABEL_OPTIONS: ReadonlySet<string> = new Set([
+  "--run",
+  "--through",
+  "--summary",
+  "--label",
+  "--default-branch",
+  "--origin",
+  "--scratch",
+  "--skip-recent-seconds",
+]);
+
+/** Land switches that take no value. */
+const NAPKIN_LAND_SWITCHES: ReadonlySet<string> = new Set([
+  "--continue",
+  "--status",
+  "--json",
+  "--quiet",
+  "-q",
+  "--help",
+  "-h",
+]);
+
+/** The progressive-disclosure topics land's own help accepts. */
+const NAPKIN_LAND_HELP_TOPIC = /^[a-z][a-z-]{0,31}$/;
+
+/**
+ * `napkin` subcommands the legacy worktree prompt uses or the fence keeps
+ * open. Only reachable in worktree mode: in ops mode the writers below are
+ * refused, because a resumed child that can `napkin append` bypasses
+ * `napkin land` and the CAS push that makes landing safe.
+ */
 const NAPKIN_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "overview",
   "search",
@@ -536,16 +682,6 @@ const GIT_RESET_FLAGS: ReadonlySet<string> = new Set([
   "-q",
 ]);
 
-/** Redirection operators that write to their target. */
-const OUTPUT_REDIRECTS: ReadonlySet<string> = new Set([
-  ">",
-  ">>",
-  ">|",
-  "&>",
-  "&>>",
-  "<>",
-]);
-
 /** Non-regular targets a write may name without leaving W. */
 const SAFE_REDIRECT_TARGETS: ReadonlySet<string> = new Set(["/dev/null"]);
 
@@ -630,6 +766,7 @@ function isWithin(candidate: string, root: string): boolean {
 
 /** The fence with every root canonicalised once per call. */
 interface FenceContext {
+  readonly mode: DistillChildMode;
   readonly writableRootReal?: string;
   readonly vaultRootReal?: string;
   readonly defaultBranch?: string;
@@ -638,6 +775,7 @@ interface FenceContext {
 
 function toContext(fence: DistillChildFence): FenceContext {
   return {
+    mode: distillChildModeOf(fence),
     writableRootReal:
       fence.writableRoot === undefined
         ? undefined
@@ -673,11 +811,20 @@ function writablePathReason(
   if (raw.length === 0) return "an empty path cannot be checked";
   const root = context.writableRootReal;
   if (root === undefined) {
-    return "no distill worktree was named, so no path is writable";
+    return "no distill scratch directory was named, so no path is writable";
   }
   const canonical = realpathDeepestAncestor(resolveToCwdLikePi(raw, cwd));
   if (!isWithin(canonical, root)) {
-    return raw + " is outside the distill worktree " + root;
+    const where =
+      context.mode === "ops"
+        ? "this run's scratch directory " + root
+        : "the distill worktree " + root;
+    const instead =
+      context.vaultRootReal !== undefined &&
+      isWithin(canonical, context.vaultRootReal)
+        ? "; the vault changes only through `napkin land`"
+        : "";
+    return raw + " is outside " + where + instead;
   }
   if (hasGitSegment(canonical)) {
     return raw + " is inside a .git directory, which is code execution";
@@ -812,13 +959,20 @@ function commandGrammarReason(command: Command): string | undefined {
   return undefined;
 }
 
+/** The sentence the model reads, in the mode it is in (S7). */
+function fenceSentence(mode: DistillChildMode): string {
+  return mode === "worktree"
+    ? DISTILL_CHILD_WORKTREE_BLOCK_REASON
+    : DISTILL_CHILD_BLOCK_REASON;
+}
+
 /** Refusal helper: rule + the text the model reads + the witness subject. */
-function refuse(rule: string, subject?: string): DistillChildDecision {
-  return {
-    rule,
-    reason: DISTILL_CHILD_BLOCK_REASON + " (" + rule + ")",
-    subject,
-  };
+function refuse(
+  rule: string,
+  subject?: string,
+  mode: DistillChildMode = "ops",
+): DistillChildDecision {
+  return { rule, reason: fenceSentence(mode) + " (" + rule + ")", subject };
 }
 
 const ALLOWED: DistillChildDecision = {};
@@ -907,8 +1061,90 @@ function withoutQuiet(args: readonly string[]): string[] {
   return args.filter((arg) => arg !== "-q" && arg !== "--quiet");
 }
 
+/**
+ * S3a in ops mode: `napkin land` is the only writer, so its operands are
+ * judged rather than its blurb. A leading --ops must land inside W (the
+ * child's own scratch directory); the label options must look like a
+ * label; the switches take no value. Anything else is refused by name.
+ */
+function napkinLandReason(
+  args: readonly string[],
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
+  const rest = args.filter((arg) => arg !== NAPKIN_LAND_SUBCOMMAND);
+  let helpTopic = false;
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index];
+    if (helpTopic) {
+      // The one bare word after --help is the topic (`--help conflicts`).
+      helpTopic = false;
+      if (NAPKIN_LAND_HELP_TOPIC.test(arg)) continue;
+      return "`napkin land --help " + arg + "` is not a help topic";
+    }
+    if (arg === "--help" || arg === "-h") {
+      helpTopic = true;
+      continue;
+    }
+    if (NAPKIN_LAND_PATH_OPTIONS.has(arg)) {
+      const value = rest[index + 1];
+      if (value === undefined) return "`napkin land " + arg + "` with no path";
+      const reason = writablePathReason(value, cwd, context);
+      if (reason) return "`napkin land " + arg + "`: " + reason;
+      index += 1;
+      continue;
+    }
+    const [flag, inline] = arg.split("=", 2);
+    if (NAPKIN_LAND_PATH_OPTIONS.has(flag)) {
+      if (inline === undefined || inline.length === 0) {
+        return "`napkin land " + flag + "=` with no path";
+      }
+      const reason = writablePathReason(inline, cwd, context);
+      if (reason) return "`napkin land " + flag + "=`: " + reason;
+      continue;
+    }
+    if (flag === "--explain") {
+      const value = inline ?? rest[index + 1];
+      if (value === undefined || !NAPKIN_LAND_HELP_TOPIC.test(value)) {
+        return "`napkin land --explain " + String(value) + "` is not a topic";
+      }
+      if (inline === undefined) index += 1;
+      continue;
+    }
+    if (NAPKIN_LAND_LABEL_OPTIONS.has(flag)) {
+      const value = inline ?? rest[index + 1];
+      if (value === undefined || value.length === 0) {
+        return "`napkin land " + flag + "` with no value";
+      }
+      if (inline === undefined) index += 1;
+      if (
+        path.isAbsolute(value) ||
+        hasTraversal(value) ||
+        value.startsWith("-") ||
+        /[\n\r]/.test(value)
+      ) {
+        return (
+          "`napkin land " +
+          flag +
+          " " +
+          value +
+          "` is not label-shaped (no path, no newline)"
+        );
+      }
+      continue;
+    }
+    if (NAPKIN_LAND_SWITCHES.has(arg)) continue;
+    return "`napkin land " + arg + "` is not an allowed land option";
+  }
+  return undefined;
+}
+
 /** S3: `napkin`, with its subcommand allow-set and path belts. */
-function napkinReason(args: readonly string[]): string | undefined {
+function napkinReason(
+  args: readonly string[],
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
   for (const arg of args) {
     const verb = arg.split("=")[0];
     if (
@@ -924,7 +1160,18 @@ function napkinReason(args: readonly string[]): string | undefined {
   }
   const subcommand = args.find((arg) => !arg.startsWith("-"));
   if (subcommand === undefined) return "`napkin` with no subcommand";
-  if (!NAPKIN_SUBCOMMANDS.has(subcommand)) {
+  if (context.mode === "ops") {
+    if (subcommand === NAPKIN_LAND_SUBCOMMAND) {
+      return napkinLandReason(args, cwd, context);
+    }
+    if (!NAPKIN_READ_SUBCOMMANDS.has(subcommand)) {
+      return (
+        "`napkin " +
+        subcommand +
+        "` writes the vault; in a distill run the only writer is `napkin land`"
+      );
+    }
+  } else if (!NAPKIN_SUBCOMMANDS.has(subcommand)) {
     return (
       "`napkin " +
       subcommand +
@@ -1330,22 +1577,36 @@ function gitReason(
       }
     }
   }
-  if (GIT_REFUSED_SUBCOMMANDS.has(subcommand)) {
-    return (
-      "`git " +
-      subcommand +
-      "` is refused in every zone (it moves refs or runs commands)"
-    );
-  }
   if (GIT_READ_ONLY_SUBCOMMANDS.has(subcommand)) {
     return readOnlyGitReason(subcommand, rest);
   }
   if (subcommand === "branch") return gitBranchReason(rest);
   if (subcommand === "remote") {
     if (rest[0] !== "get-url") {
-      return "`git remote` is only allowed as `remote get-url <name>`";
+      return context.mode === "ops"
+        ? "`git remote` writes; in a distill run git is read-only (only `remote get-url <name>` reads)"
+        : "`git remote` is only allowed as `remote get-url <name>`";
     }
     return gitRemoteReason(rest);
+  }
+  if (context.mode === "ops") {
+    // r3: the child runs no git write at all. `napkin land` builds both
+    // commits from blobs with its own temporary index, so there is no
+    // zone, no refspec and no destination for a child to reach.
+    return (
+      "`git " +
+      subcommand +
+      "` writes or runs a command; in a distill run git is read-only (" +
+      "status, log, diff, show, rev-parse, ls-files, merge-base, cat-file, " +
+      "branch --show-current|--list, remote get-url), and the vault changes only through `napkin land`"
+    );
+  }
+  if (GIT_REFUSED_SUBCOMMANDS.has(subcommand)) {
+    return (
+      "`git " +
+      subcommand +
+      "` is refused in every zone (it moves refs or runs commands)"
+    );
   }
 
   const zone = gitZoneOf(resolvedDirectory, context);
@@ -1379,7 +1640,7 @@ function commandReason(
   if (name === "cd" || name === "pushd") {
     return directoryChangeReason(name, args);
   }
-  if (name === "napkin") return napkinReason(args);
+  if (name === "napkin") return napkinReason(args, cwd, context);
   if (name === "git") return gitReason(args, cwd, context);
   if (READ_ONLY_TOOLS.has(name)) return readOnlyToolReason(name, args);
   if (
@@ -1492,7 +1753,7 @@ export function evaluateDistillChildCall(
         "the tool " +
         event.toolName +
         " is not in the distill child's allow-list",
-      reason: DISTILL_CHILD_BLOCK_REASON,
+      reason: fenceSentence(distillChildModeOf(fence)),
     };
   }
   const context = toContext(fence);
@@ -1505,6 +1766,7 @@ export function evaluateDistillChildCall(
     return refuse(
       event.toolName + ": " + reason,
       typeof raw === "string" ? raw : "",
+      context.mode,
     );
   }
 
@@ -1512,14 +1774,14 @@ export function evaluateDistillChildCall(
 
   const command = bashCommandOf(event.input);
   if (command === undefined || command.length === 0) {
-    return refuse("bash: the call carries no command");
+    return refuse("bash: the call carries no command", undefined, context.mode);
   }
   const reason = bashCommandBlockReason(command, {
     fence,
     cwd: ctx === undefined ? undefined : ctx.cwd,
   });
   if (reason === undefined) return ALLOWED;
-  return refuse(reason, command);
+  return refuse(reason, command, context.mode);
 }
 
 /**

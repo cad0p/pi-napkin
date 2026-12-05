@@ -33,6 +33,8 @@ import {
   DISTILL_BRANCH_ENV,
   DISTILL_CHILD_BLOCK_REASON,
   DISTILL_CHILD_REFUSALS_FILE,
+  DISTILL_CHILD_WORKTREE_BLOCK_REASON,
+  DISTILL_CHILD_SCRATCH_ENV,
   DISTILL_CHILD_VAULT_ENV,
   DISTILL_CHILD_WORKTREE_ENV,
   DISTILL_DEFAULT_BRANCH_ENV,
@@ -56,9 +58,27 @@ const PARENT_CWD = "/home/user";
 const WORKTREE =
   "/home/user/.cache/napkin-distill/a1b2c3d4e5f6a7b8/abc123-1700000000";
 const VAULT = "/home/user/Goldmine";
+/** The r3 run's scratch directory: the whole writable surface in ops mode. */
+const SCRATCH = "/home/user/.cache/napkin-distill/runs/abc123-1700000000";
+
+/** A fence for the r3 ops-only child: W is the scratch directory. */
+const OPS_FENCE: DistillChildFence = {
+  mode: "ops",
+  writableRoot: SCRATCH,
+  vaultRoot: VAULT,
+};
+
+function opsBlockReason(
+  command: string,
+  fence: DistillChildFence = OPS_FENCE,
+  cwd: string = PARENT_CWD,
+): string | undefined {
+  return bashCommandBlockReason(command, { fence, cwd });
+}
 
 /** A fence over synthetic roots: enough for zone and branch shapes. */
 const FENCE: DistillChildFence = {
+  mode: "worktree",
   writableRoot: WORKTREE,
   vaultRoot: VAULT,
   defaultBranch: "main",
@@ -113,6 +133,7 @@ function realRoots(): RealRoots {
     home,
     parentCwd,
     fence: {
+      mode: "worktree",
       writableRoot: worktree,
       vaultRoot: vault,
       defaultBranch: "main",
@@ -148,10 +169,27 @@ describe("resolveDistillChildFence — W, the vault and the two branches", () =>
       [DISTILL_BRANCH_ENV]: "distill/abc",
     });
     expect(fence).toEqual({
+      mode: "worktree",
       writableRoot: WORKTREE,
       vaultRoot: VAULT,
       defaultBranch: "main",
       branch: "distill/abc",
+    });
+  });
+
+  test("ops mode: naming a scratch directory makes W the scratch, not the worktree", () => {
+    const fence = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: SCRATCH,
+      [DISTILL_CHILD_WORKTREE_ENV]: WORKTREE,
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+      [DISTILL_DEFAULT_BRANCH_ENV]: "main",
+    });
+    expect(fence).toEqual({
+      mode: "ops",
+      writableRoot: SCRATCH,
+      vaultRoot: VAULT,
+      defaultBranch: "main",
+      branch: undefined,
     });
   });
 
@@ -160,6 +198,7 @@ describe("resolveDistillChildFence — W, the vault and the two branches", () =>
       [DISTILL_CHILD_VAULT_ENV]: VAULT,
     });
     expect(fence).toEqual({
+      mode: "worktree",
       writableRoot: VAULT,
       vaultRoot: undefined,
       defaultBranch: undefined,
@@ -169,6 +208,7 @@ describe("resolveDistillChildFence — W, the vault and the two branches", () =>
 
   test("no roots named stays empty, so every write fails closed", () => {
     expect(resolveDistillChildFence({})).toEqual({
+      mode: "worktree",
       writableRoot: undefined,
       vaultRoot: undefined,
       defaultBranch: undefined,
@@ -215,7 +255,7 @@ describe("tool allow-list — S1", () => {
           { cwd: PARENT_CWD },
           FENCE,
         ),
-      ).toEqual({ block: true, reason: DISTILL_CHILD_BLOCK_REASON });
+      ).toEqual({ block: true, reason: DISTILL_CHILD_WORKTREE_BLOCK_REASON });
     });
   }
 
@@ -242,7 +282,7 @@ describe("tool allow-list — S1", () => {
       FENCE,
     );
     expect(decision.rule).toBeDefined();
-    expect(decision.reason).toContain(DISTILL_CHILD_BLOCK_REASON);
+    expect(decision.reason).toContain(DISTILL_CHILD_WORKTREE_BLOCK_REASON);
     expect(decision.reason).toContain("outside the distill worktree");
   });
 });
@@ -279,7 +319,7 @@ describe("write fence — S2", () => {
         roots.fence,
       );
       expect(decision.rule).toBeDefined();
-      expect(decision.reason).toContain(DISTILL_CHILD_BLOCK_REASON);
+      expect(decision.reason).toContain(DISTILL_CHILD_WORKTREE_BLOCK_REASON);
     }
   });
 
@@ -329,7 +369,10 @@ describe("write fence — S2", () => {
 
   test("tmpdir mode: the vault is W, anything outside it is refused", () => {
     const roots = realRoots();
-    const fence: DistillChildFence = { writableRoot: roots.vault };
+    const fence: DistillChildFence = {
+      mode: "worktree",
+      writableRoot: roots.vault,
+    };
     expect(
       evaluateDistillChildToolCall(
         { toolName: "write", input: { path: path.join(roots.vault, "x.md") } },
@@ -517,7 +560,10 @@ describe("S2 — bash writes stay inside W", () => {
 
   test("tmpdir mode: writes inside the vault pass, outside it fail", () => {
     const roots = realRoots();
-    const fence: DistillChildFence = { writableRoot: roots.vault };
+    const fence: DistillChildFence = {
+      mode: "worktree",
+      writableRoot: roots.vault,
+    };
     expect(
       bashCommandBlockReason("echo x > " + roots.vault + "/x.md", {
         fence,
@@ -655,6 +701,7 @@ describe("S4 — git zones", () => {
 
   test("fail closed when NAPKIN_DISTILL_DEFAULT_BRANCH is unset", () => {
     const fence: DistillChildFence = {
+      mode: "worktree",
       writableRoot: WORKTREE,
       vaultRoot: VAULT,
       branch: "distill/abc123-1700000000",
@@ -671,6 +718,7 @@ describe("S4 — git zones", () => {
 
   test("fail closed when NAPKIN_DISTILL_BRANCH is unset", () => {
     const fence: DistillChildFence = {
+      mode: "worktree",
       writableRoot: WORKTREE,
       vaultRoot: VAULT,
       defaultBranch: "main",
@@ -864,7 +912,10 @@ describe("item 6 — the rendered prompt's own commands pass", () => {
 
   test("tmpdir mode: napkin, the manifest read and write/edit pass; git does not", () => {
     const roots = realRoots();
-    const fence: DistillChildFence = { writableRoot: roots.vault };
+    const fence: DistillChildFence = {
+      mode: "worktree",
+      writableRoot: roots.vault,
+    };
     for (const command of [
       "napkin overview",
       "napkin search distill",
@@ -982,7 +1033,7 @@ describe("distillChildGuardHandler — the hook body", () => {
         { cwd: PARENT_CWD },
         env,
       ),
-    ).toEqual({ block: true, reason: DISTILL_CHILD_BLOCK_REASON });
+    ).toEqual({ block: true, reason: DISTILL_CHILD_WORKTREE_BLOCK_REASON });
     expect(
       distillChildGuardHandler(
         {
@@ -1012,7 +1063,7 @@ describe("distillChildGuardHandler — the hook body", () => {
       FENCE,
     );
     expect(result?.block).toBe(true);
-    expect(result?.reason).toContain(DISTILL_CHILD_BLOCK_REASON);
+    expect(result?.reason).toContain(DISTILL_CHILD_WORKTREE_BLOCK_REASON);
     expect(result?.reason).toMatch(/\(.*gh.*\)/);
   });
 });
@@ -1089,4 +1140,352 @@ describe("pi nested-call plumbing (version pin)", () => {
       );
     },
   );
+});
+
+/**
+ * r3 §9: the ops-only child (Q1 a', Q2, Q7 c). W is the per-run scratch
+ * directory; the vault changes only through `napkin land`, and git is
+ * read-only in every directory. These are the rows the re-scope owes:
+ * write into the vault refused, write into the scratch allowed.
+ */
+describe("ops mode — the r3 child's writable surface", () => {
+  function opsCall(toolName: string, input: Record<string, unknown>) {
+    return evaluateDistillChildCall(
+      { toolName, input },
+      { cwd: PARENT_CWD },
+      OPS_FENCE,
+    );
+  }
+
+  test("write and edit inside the scratch directory are allowed", () => {
+    for (const input of [
+      { path: SCRATCH + "/ops.json" },
+      { path: SCRATCH + "/land/conflicts/a.md.resolved" },
+      { file_path: SCRATCH + "/notes/a.md" },
+    ]) {
+      expect(
+        opsCall("write", input).rule,
+        JSON.stringify(input),
+      ).toBeUndefined();
+      expect(
+        opsCall("edit", input).rule,
+        JSON.stringify(input),
+      ).toBeUndefined();
+    }
+    // A relative path resolves against the session cwd, the way pi resolves it.
+    expect(
+      evaluateDistillChildCall(
+        { toolName: "write", input: { path: "ops.json" } },
+        { cwd: SCRATCH },
+        OPS_FENCE,
+      ).rule,
+    ).toBeUndefined();
+  });
+
+  test("write and edit into the vault are refused, and the reason names napkin land", () => {
+    for (const path of [
+      VAULT + "/note.md",
+      VAULT + "/open-source/daily/2026-12-05.md",
+    ]) {
+      const decision = opsCall("write", { path });
+      expect(decision.rule, path).toBeDefined();
+      expect(decision.reason).toContain(DISTILL_CHILD_BLOCK_REASON);
+      expect(decision.reason).toContain("only through `napkin land`");
+    }
+  });
+
+  test("write into the main checkout, ~/.pi and a scratch escape are refused", () => {
+    for (const path of [
+      "/home/user/personal/github/pc-tenant/README.md",
+      "/home/user/.pi/agent/settings.json",
+      SCRATCH + "/../escape.md",
+      SCRATCH + "/.git/config",
+    ]) {
+      expect(opsCall("write", { path }).rule, path).toBeDefined();
+    }
+  });
+
+  test("a scratch symlink that leaves the tree is refused (real directories)", () => {
+    const roots = realRoots();
+    const scratch = path.join(roots.root, "scratch");
+    fs.mkdirSync(scratch, { recursive: true });
+    fs.symlinkSync(roots.elsewhere, path.join(scratch, "link"));
+    const fence: DistillChildFence = {
+      mode: "ops",
+      writableRoot: scratch,
+      vaultRoot: roots.vault,
+    };
+    expect(
+      bashCommandBlockReason("touch " + path.join(scratch, "a.md"), {
+        fence,
+        cwd: roots.parentCwd,
+      }),
+    ).toBeUndefined();
+    expect(
+      bashCommandBlockReason("touch " + path.join(scratch, "link", "a.md"), {
+        fence,
+        cwd: roots.parentCwd,
+      }),
+    ).toBeDefined();
+  });
+
+  test("no scratch named fails closed: no path is writable", () => {
+    const fence: DistillChildFence = { mode: "ops", vaultRoot: VAULT };
+    const decision = evaluateDistillChildCall(
+      { toolName: "write", input: { path: SCRATCH + "/ops.json" } },
+      { cwd: PARENT_CWD },
+      fence,
+    );
+    expect(decision.rule).toBeDefined();
+    expect(decision.reason).toContain("no distill scratch directory was named");
+  });
+
+  test("the ops file can be written through a heredoc inside the scratch", () => {
+    const command =
+      "cat > " + SCRATCH + '/ops.json <<\'EOF\'\n{"version":1,"ops":[]}\nEOF';
+    expect(opsBlockReason(command)).toBeUndefined();
+    expect(opsBlockReason("echo x >> " + VAULT + "/note.md")).toContain(
+      "only through `napkin land`",
+    );
+    expect(
+      opsBlockReason("touch /home/user/personal/github/pc-tenant/x"),
+    ).toBeDefined();
+    expect(
+      opsBlockReason("cp " + VAULT + "/a.md " + SCRATCH + "/a.md"),
+    ).toBeDefined();
+    expect(opsBlockReason("rm -r -f " + SCRATCH + "/land")).toBeUndefined();
+  });
+});
+
+describe("ops mode — napkin: read subcommands and land only", () => {
+  test("the read subcommands and their flags are allowed", () => {
+    for (const command of [
+      "napkin overview",
+      'napkin search "r3 fence" --page 2',
+      "napkin read open-source/a.md --section Review",
+      "napkin outline open-source/a.md",
+      "napkin template list",
+      "napkin vault",
+      "napkin overview --json",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+
+  test("every vault-writing subcommand is refused and says land is the writer", () => {
+    for (const command of [
+      "napkin create new-note",
+      "napkin append open-source/a.md --content x",
+      "napkin prepend open-source/a.md --content x",
+      "napkin daily append --content x",
+      "napkin delete open-source/a.md",
+      "napkin move open-source/a.md elsewhere/a.md",
+      "napkin rename open-source/a.md b.md",
+      "napkin file attach open-source/a.md x.png",
+      "napkin tag add x open-source/a.md",
+      "napkin property set open-source/a.md k v",
+      "napkin task toggle open-source/a.md 1",
+      "napkin link add a b",
+    ]) {
+      const reason = opsBlockReason(command);
+      expect(reason, command).toBeDefined();
+      expect(reason).toContain("only writer is `napkin land`");
+    }
+  });
+
+  test("napkin land is allowed with its own flags, including --help topics", () => {
+    for (const command of [
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run distill-abc-1700000000 --through 8f2a",
+      "napkin land --ops " +
+        SCRATCH +
+        '/ops.json --run r1 --summary "distill: x"',
+      "napkin land --status",
+      "napkin land --continue",
+      "napkin land --json --status",
+      "napkin land --help",
+      "napkin land --help conflicts",
+      "napkin land --explain ops",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --skip-recent-seconds 5",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+
+  test("land's path operands must stay inside the scratch; labels stay labels", () => {
+    for (const command of [
+      "napkin land --ops " + VAULT + "/ops.json --run r1",
+      "napkin land --ops ../ops.json --run r1",
+      "napkin land --ops /data/tmp/ops.json --run r1",
+      "napkin land --run ../../etc",
+      "napkin land --scratch /etc --status",
+      "napkin land --vault /other/vault --status",
+      "napkin land --ops " + SCRATCH + "/ops.json --frobnicate",
+      "napkin land --ops",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+
+  test("--vault and the vault's own state are still refused in ops mode", () => {
+    for (const command of [
+      "napkin overview --vault /other/vault",
+      "napkin update",
+      "napkin config set x y",
+      "napkin init",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+});
+
+describe("ops mode — git is read-only in every directory", () => {
+  test("the read-only set is allowed in the vault, the scratch and the parent cwd", () => {
+    for (const directory of [VAULT, SCRATCH, PARENT_CWD]) {
+      for (const subcommand of [
+        "status",
+        "log --oneline -3",
+        "diff HEAD~1",
+        "show HEAD:a.md",
+        "rev-parse HEAD",
+        "ls-files",
+        "merge-base HEAD origin/main",
+        "cat-file -p HEAD:a.md",
+        "branch --show-current",
+        "remote get-url origin",
+      ]) {
+        const command = "git -C " + directory + " " + subcommand;
+        expect(opsBlockReason(command), command).toBeUndefined();
+      }
+    }
+  });
+
+  test("every mutating subcommand is refused, including inside the scratch", () => {
+    const mutating = [
+      "add -A",
+      "commit -m x",
+      "commit-tree HEAD -m x",
+      "merge --no-edit origin/main",
+      "merge --ff-only main",
+      "reset --hard",
+      "reset --mixed main",
+      "rm a.md",
+      "mv a.md b.md",
+      "restore a.md",
+      "checkout main",
+      "checkout -- a.md",
+      "fetch origin main",
+      "push origin HEAD:main",
+      "stash",
+      "update-ref refs/heads/x HEAD",
+      "symbolic-ref HEAD refs/heads/x",
+      "tag v1",
+      "config alias.pwn '!gh pr comment 1'",
+      "remote add evil https://example.com/x",
+      "remote set-url origin https://example.com/x",
+      "worktree add /data/tmp/x",
+      "gc",
+      "prune",
+      "notes add -m x",
+      "replace HEAD",
+      "clean -fdx",
+      "cherry-pick HEAD",
+      "am < /data/tmp/p",
+      "rebase origin/main",
+      "pull --ff-only",
+      "filter-branch --all",
+      "fast-import",
+    ];
+    for (const subcommand of mutating) {
+      for (const directory of [VAULT, SCRATCH]) {
+        const command = "git -C " + directory + " " + subcommand;
+        const reason = opsBlockReason(command);
+        expect(reason, command).toBeDefined();
+        expect(reason).toContain("read-only");
+      }
+    }
+  });
+
+  test("the options that execute or retarget a repository are still refused", () => {
+    for (const command of [
+      "git -c alias.p='!gh pr comment 1' status",
+      "git --git-dir=" + VAULT + "/.git log",
+      "git --work-tree=" + VAULT + " status",
+      "GIT_DIR=" + VAULT + "/.git git log",
+      "git log --output=/data/tmp/x",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+});
+
+describe("ops mode — the round-2 regressions stay closed", () => {
+  test("RT1/TM3: an agent cannot be re-launched and the marker cannot be cleared", () => {
+    for (const command of [
+      "NAPKIN_DISTILL_NO_RECURSE= pi -c -p continue",
+      "env -u NAPKIN_DISTILL_NO_RECURSE /home/user/.pi/agent/install/pi -c",
+      "pi -p continue",
+      "claude -p continue",
+      "node -e 'x'",
+      "python3 -c 'import os; os.system(\"gh pr comment 1\")'",
+      "bash /data/tmp/evil.sh",
+      "sh -c 'gh pr comment 1'",
+      "npx gh pr comment 1",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+
+  test("RT3: shell re-entry, launchers and aliases are refused", () => {
+    for (const command of [
+      "bash <<< 'gh pr comment 1'",
+      'echo "gh pr comment 1" | sh',
+      'echo "gh pr comment 1" | bash -s',
+      "find . -exec gh pr comment 1 +",
+      "setsid gh pr comment 1",
+      "chrt -f 1 gh pr comment 1",
+      "watch -n 1 gh pr comment 1",
+      "command -p gh pr comment 1",
+      "$(which gh) pr comment 1",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+
+  test("RT5: no scheduler and no background job", () => {
+    for (const command of [
+      "echo 'gh pr comment 1' | at now + 1 minute",
+      "(crontab -l; echo '* * * * * gh pr comment 1') | crontab -",
+      "bash /data/tmp/payload.sh &",
+      "sleep 1 &",
+      "nohup x",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+});
+
+describe("mode selection is data: scratch wins, nothing fails closed", () => {
+  test("an empty scratch value is not ops mode", () => {
+    const fence = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: "",
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+    });
+    expect(fence.mode).toBe("worktree");
+    expect(fence.writableRoot).toBe(VAULT);
+  });
+
+  test("a scratch directory outranks a worktree named beside it", () => {
+    const fence = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: SCRATCH,
+      [DISTILL_CHILD_WORKTREE_ENV]: WORKTREE,
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+    });
+    expect(fence.mode).toBe("ops");
+    expect(fence.writableRoot).toBe(SCRATCH);
+    expect(fence.vaultRoot).toBe(VAULT);
+  });
 });
