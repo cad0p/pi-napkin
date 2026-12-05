@@ -255,7 +255,14 @@ describe("tool allow-list — S1", () => {
           { cwd: PARENT_CWD },
           FENCE,
         ),
-      ).toEqual({ block: true, reason: DISTILL_CHILD_WORKTREE_BLOCK_REASON });
+      ).toEqual({
+        block: true,
+        reason:
+          DISTILL_CHILD_WORKTREE_BLOCK_REASON +
+          " (the tool " +
+          name +
+          " is not in the distill child's allow-list)",
+      });
     });
   }
 
@@ -1033,7 +1040,12 @@ describe("distillChildGuardHandler — the hook body", () => {
         { cwd: PARENT_CWD },
         env,
       ),
-    ).toEqual({ block: true, reason: DISTILL_CHILD_WORKTREE_BLOCK_REASON });
+    ).toEqual({
+      block: true,
+      reason:
+        DISTILL_CHILD_WORKTREE_BLOCK_REASON +
+        " (the tool heartbeat is not in the distill child's allow-list)",
+    });
     expect(
       distillChildGuardHandler(
         {
@@ -1473,6 +1485,9 @@ describe("ops mode — the round-2 regressions stay closed", () => {
 
   test("RT3: shell re-entry, launchers and aliases are refused", () => {
     for (const command of [
+      "sort -T /tmp/x notes.md",
+      "sort --temporary-directory=/tmp/x notes.md",
+      "file -C -m /tmp/x",
       "bash <<< 'gh pr comment 1'",
       'echo "gh pr comment 1" | sh',
       'echo "gh pr comment 1" | bash -s',

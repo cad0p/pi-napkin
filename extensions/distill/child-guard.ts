@@ -590,6 +590,20 @@ const READ_ONLY_TOOL_OPTION_RULES: Readonly<
     if (/^--compress-program(=|$)/.test(arg)) {
       return "`sort --compress-program` executes a program";
     }
+    if (
+      arg === "-T" ||
+      /^-T./.test(arg) ||
+      /^--temporary-directory(=|$)/.test(arg)
+    ) {
+      return "`sort -T` writes its temporary files outside the fence";
+    }
+    return undefined;
+  },
+  file: (arg) => {
+    // file -C -m <path> compiles a magic file to <path>.mgc.
+    if (/^(?:-[a-zA-Z]*C[a-zA-Z]*|--compile)$/.test(arg) || arg === "-C") {
+      return "`file -C` writes a compiled magic file";
+    }
     return undefined;
   },
   date: (arg) =>
@@ -788,7 +802,7 @@ export function resolveToCwdLikePi(
  * land, so a write cannot escape through a symlinked parent (RT4's
  * symlink half) and a not-yet-created note is not refused for being new.
  */
-export function realpathDeepestAncestor(target: string): string {
+export function realpathDeepestAncestor(target: string, depth = 0): string {
   const missing: string[] = [];
   let current = target;
   for (;;) {
@@ -798,7 +812,25 @@ export function realpathDeepestAncestor(target: string): string {
         ? real
         : path.join(real, ...missing.reverse());
     } catch {
-      // Not there yet: walk up and keep the tail.
+      // Not there yet. A dangling symlink still has a target, so judge the
+      // write by where it points instead of by its lexical parent
+      // (round-3 FN4: realpathSync throws on a dangling link).
+      if (depth < 40) {
+        try {
+          if (fs.lstatSync(current).isSymbolicLink()) {
+            const link = fs.readlinkSync(current);
+            const resolved = path.isAbsolute(link)
+              ? link
+              : path.resolve(path.dirname(current), link);
+            return realpathDeepestAncestor(
+              path.join(resolved, ...missing.slice().reverse()),
+              depth + 1,
+            );
+          }
+        } catch {
+          // Missing, or a link whose target is missing too: keep walking up.
+        }
+      }
     }
     const parent = path.dirname(current);
     if (parent === current) return target;
@@ -1859,12 +1891,14 @@ export function evaluateDistillChildCall(
   fence: DistillChildFence,
 ): DistillChildDecision {
   if (!isDistillChildToolAllowed(event.toolName)) {
+    const mode = distillChildModeOf(fence);
+    const rule =
+      "the tool " +
+      event.toolName +
+      " is not in the distill child's allow-list";
     return {
-      rule:
-        "the tool " +
-        event.toolName +
-        " is not in the distill child's allow-list",
-      reason: fenceSentence(distillChildModeOf(fence)),
+      rule,
+      reason: fenceSentence(mode) + " (" + rule + ")",
     };
   }
   const context = toContext(fence);
