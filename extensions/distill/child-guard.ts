@@ -1223,25 +1223,46 @@ function napkinLandReason(
         return "`napkin land " + flag + "` with no value";
       }
       if (inline === undefined) index += 1;
-      if (
-        path.isAbsolute(value) ||
-        hasTraversal(value) ||
-        value.startsWith("-") ||
-        /[\n\r]/.test(value) ||
-        /[\\/]/.test(value)
-      ) {
-        return (
-          "`napkin land " +
-          flag +
-          " " +
-          value +
-          "` is not label-shaped (no path separator, no newline)"
-        );
+      const shape = landValueReason(flag, value);
+      if (shape !== undefined) {
+        return "`napkin land " + flag + " " + value + "`: " + shape;
       }
       continue;
     }
     if (NAPKIN_LAND_SWITCHES.has(arg)) continue;
     return "`napkin land " + arg + "` is not an allowed land option";
+  }
+  return undefined;
+}
+
+/**
+ * The shape of one land option's value. Ids (`--run`, `--label`) carry no
+ * path separator; a summary is free text; a branch or remote name may
+ * contain "/" (`release/2026`, `upstream/x`) but nothing a ref forbids.
+ */
+function landValueReason(flag: string, value: string): string | undefined {
+  if (value.length === 0) return "the value is empty";
+  if (/[\n\r\0]/.test(value)) return "the value contains a control character";
+  if (flag === "--run" || flag === "--label") {
+    if (path.isAbsolute(value)) return "the value is absolute";
+    if (hasTraversal(value)) return "the value climbs out with '..'";
+    if (value.startsWith("-")) return "the value starts with '-'";
+    if (/[\\/]/.test(value)) return "an id carries no path separator";
+    return undefined;
+  }
+  if (flag === "--skip-recent-seconds") {
+    return /^\d+$/.test(value) ? undefined : "the value must be a number";
+  }
+  if (flag === "--summary") {
+    return value.startsWith("-") ? "the value starts with '-'" : undefined;
+  }
+  // --default-branch and --origin name a git ref or a remote.
+  if (path.isAbsolute(value)) return "the value is absolute";
+  if (hasTraversal(value)) return "the value climbs out with '..'";
+  if (value.startsWith("-")) return "the value starts with '-'";
+  if (/\s/.test(value)) return "the value contains whitespace";
+  if (!/^[A-Za-z0-9._/-]+$/.test(value)) {
+    return "the value has a character a ref or remote cannot carry";
   }
   return undefined;
 }
@@ -1303,8 +1324,7 @@ function napkinReason(
       "` writes the vault, and no writable tree was named for this run"
     );
   }
-  const verbs =
-    context.mode === "ops" ? NAPKIN_READ_VERBS[subcommand] : undefined;
+  const verbs = NAPKIN_READ_VERBS[subcommand];
   if (verbs !== undefined) {
     const verb = args
       .slice(args.indexOf(subcommand) + 1)
