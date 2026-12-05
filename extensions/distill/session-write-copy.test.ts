@@ -269,4 +269,82 @@ describe("copySessionWritesToWorktree", () => {
       "# dup\n",
     );
   });
+
+  test("copies through a symlinked vault path (macOS /var → /private/var case)", () => {
+    // Round-4 CI finding: the touched path and the vault root compared with
+    // path.relative across two spellings of the same directory (a symlink,
+    // or macOS's os.tmpdir()) were classified as "outside-vault" and the
+    // session's own write was dropped. Both sides are canonicalised now, so
+    // the same file reached through a symlinked vault is copied like any
+    // other. Runs on every platform: the symlink is created by the test.
+    const link = path.join(root, "vault-link");
+    fs.symlinkSync(vault, link, "dir");
+    const note = path.join(link, "daily", "via-link.md");
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, "# through a link\n");
+
+    const result = copySessionWritesToWorktree({
+      vaultPath: link,
+      worktreePath: worktree,
+      parentCwd: link,
+      touchedFiles: [note],
+    });
+
+    expect(result.copied).toEqual(["daily/via-link.md"]);
+    expect(
+      fs.readFileSync(path.join(worktree, "daily", "via-link.md"), "utf-8"),
+    ).toBe("# through a link\n");
+  });
+
+  test("skips a file modified after the decision (N5: content is sampled at build time)", () => {
+    const note = path.join(vault, "daily", "late-edit.md");
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, "# decided state\n");
+    // The decision is taken at "now"; the file is then edited afterwards —
+    // something pi, the user's editor or a shutdown hook can do while the
+    // detached build runs.
+    const decidedAt = Date.now() - 60_000;
+    fs.utimesSync(note, new Date(), new Date(Date.now() + 5_000));
+
+    const result = copySessionWritesToWorktree({
+      vaultPath: vault,
+      worktreePath: worktree,
+      parentCwd: vault,
+      touchedFiles: [note],
+      notModifiedAfterMs: decidedAt,
+    });
+
+    // Nothing is copied and nothing is committed: the post-decision bytes
+    // were never part of this distill, and the write stays in the shared
+    // checkout for the next one. (The vault's dirty state is the backstop
+    // that keeps it from being stranded.)
+    expect(result.copied).toEqual([]);
+    expect(result.skipped).toEqual([
+      { path: "daily/late-edit.md", reason: "modified-after-snapshot" },
+    ]);
+    expect(result.autocommit).toBeNull();
+    expect(fs.existsSync(path.join(worktree, "daily", "late-edit.md"))).toBe(
+      false,
+    );
+  });
+
+  test("copies a file whose mtime predates the decision", () => {
+    const note = path.join(vault, "daily", "on-time.md");
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, "# on time\n");
+    fs.utimesSync(note, new Date(), new Date(Date.now() - 60_000));
+
+    const result = copySessionWritesToWorktree({
+      vaultPath: vault,
+      worktreePath: worktree,
+      parentCwd: vault,
+      touchedFiles: [note],
+      notModifiedAfterMs: Date.now(),
+    });
+
+    expect(result.copied).toEqual(["daily/on-time.md"]);
+    expect(
+      fs.readFileSync(path.join(worktree, "daily", "on-time.md"), "utf-8"),
+    ).toBe("# on time\n");
+  });
 });

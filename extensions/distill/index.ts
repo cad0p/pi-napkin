@@ -35,14 +35,17 @@ import {
   findDistillOutcomeForBranch,
   getDistillState,
   getDistillTouchedFilesPostSquash,
+  readRunState,
+  resolveCacheRoot,
   resolveDistillErrorDir,
+  runStateHasLivePid,
+  runStatePath,
   spawnDistillInWorktree,
 } from "./distill-workspace";
 import {
   markDistillFailureLedgerSeen,
   surfaceDistillFailureLedger,
   surfaceHealthFindings,
-  surfaceSetupError,
 } from "./health-notify";
 import { isAutoDistillEligible } from "./session-eligibility";
 import { getSessionTouchedFiles } from "./session-touched-files";
@@ -116,6 +119,33 @@ export interface VaultConfig {
  */
 const DEFAULT_MAX_DISTILL_DURATION_MS = 10 * 60 * 1000;
 
+/** Upper bound for the agent budget, matching the run-state validator. */
+const MAX_DISTILL_DURATION_SECS = 24 * 3600;
+
+/**
+ * The agent task's wall-clock budget in whole seconds, as the wrapper's
+ * `timeout(1)` receives it.
+ *
+ * Clamped to at least 1: the wrapper (and the run-state validator) refuse
+ * a non-positive budget, and a vault configured with a sub-second
+ * `maxDurationMinutes` (a test knob, or a hand-edited config) rounds to 0
+ * — which would turn every distill into a refused build instead of a
+ * short budget.
+ */
+export function getMaxDistillDurationSecs(config?: DistillConfig): number {
+  // Clamped on BOTH ends against the run-state validator's bounds. The
+  // lower end keeps a sub-second configured budget from rounding to 0 (the
+  // wrapper and validator refuse a non-positive budget); the upper end
+  // keeps `distill.maxDurationMinutes` above one day from producing a
+  // record every build then rejects — that would silently disable
+  // distillation for a legitimate, if unusual, config edit (review round-2
+  // adversarial N9).
+  return Math.min(
+    MAX_DISTILL_DURATION_SECS,
+    Math.max(1, Math.round(getMaxDistillDurationMs(config) / 1000)),
+  );
+}
+
 export function getMaxDistillDurationMs(config?: DistillConfig): number {
   const minutes = config?.maxDurationMinutes;
   if (typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0) {
@@ -143,6 +173,17 @@ const IDLE_STATUS_REPAINT_INTERVAL_MS = 1000;
  * state; production's coarser rate is intentional.
  */
 const DISTILL_POLL_TICK_MS = 2000;
+
+/**
+ * Grace period before an ownerless build is declared abandoned (#173).
+ *
+ * "Ownerless" means the run-state file names no live wrapper or helper
+ * pid and is not terminal. Right after the spawn the helper may not have
+ * written its pid yet, so the poller must not judge liveness in that
+ * window; one minute comfortably covers node startup + the first
+ * transition, and is far shorter than the agent's own budget.
+ */
+const DEAD_OWNER_GRACE_MS = 60_000;
 
 /**
  * Custom entry type used to persist `/distill-auto-this-session` state into the
@@ -1007,48 +1048,27 @@ export default function (pi: ExtensionAPI) {
             fs.existsSync(path.join(vaultInfo.contentPath, ".git")) &&
             sessionFile
           ) {
-            // Full health-check before the shutdown distill spawns. The
-            // shutdown handler is the last chance to surface a notify
-            // before the session ends; an error finding aborts the
-            // spawn (corrupt config, malformed markers, etc.) so the
-            // wrapper doesn't get handed an unusable vault.
-            const setup = ensureVaultReadyForDistill(
-              {
-                contentPath: vaultInfo.contentPath,
-                configPath: vaultInfo.configPath,
-              },
-              "full",
-            );
-            const { hasErrors } = surfaceHealthFindings(ctx, setup.findings);
-            surfaceSetupError(ctx, setup.error);
-            if (!hasErrors && !setup.error) {
-              const modelStr = config.model
-                ? `${config.model.provider}/${config.model.id}`
-                : undefined;
-              let sessionTouchedFiles: string[] = [];
-              try {
-                sessionTouchedFiles = Array.from(
-                  getSessionTouchedFiles(ctx.sessionManager),
-                );
-              } catch {
-                // Best-effort: a session-read failure must not block shutdown distill.
-              }
-              spawnDistillInWorktree({
-                vault: vaultInfo.contentPath,
-                sessionFile,
-                parentCwd: ctx.cwd,
-                sessionTouchedFiles,
-                maxDurationSecs: Math.round(
-                  getMaxDistillDurationMs(config) / 1000,
-                ),
-                model: modelStr,
-              });
-              // Mark this size as "spawned" so if the parent re-enters shutdown
-              // (unlikely but possible with session switch), we don't duplicate.
-              lastSpawnedSize = currentSize;
-            }
-            // On error: do not advance lastSpawnedSize so a subsequent
-            // recovery attempt can re-fire.
+            // #173: the full health check and the touched-files extraction
+            // moved into the detached build helper — they cost 150-350 ms
+            // of the shutdown critical path and the shell prompt is already
+            // waiting. The spawn below is the cheap synchronous minimum
+            // (stat, request write, detached spawn): pi exits immediately
+            // and the helper builds the workspace after pi is gone. Health
+            // failures surface through the forensic log + outcome sidecar +
+            // the next session_start's failure ledger.
+            const modelStr = config.model
+              ? `${config.model.provider}/${config.model.id}`
+              : undefined;
+            spawnDistillInWorktree({
+              vault: vaultInfo.contentPath,
+              sessionFile,
+              parentCwd: ctx.cwd,
+              maxDurationSecs: getMaxDistillDurationSecs(config),
+              model: modelStr,
+            });
+            // Mark this size as "spawned" so if the parent re-enters shutdown
+            // (unlikely but possible with session switch), we don't duplicate.
+            lastSpawnedSize = currentSize;
           }
         }
       }
@@ -1181,6 +1201,36 @@ export default function (pi: ExtensionAPI) {
        * omit or return null.
        */
       checkOutcome?: () => DistillOutcome | null;
+      /**
+       * Optional epoch-ms start of the CURRENT phase. The build helper
+       * rewrites the run-state file's `runningAt` once the workspace
+       * exists, and the agent's wall-clock budget begins there: charging
+       * workspace-build time to that budget made a timeout structurally
+       * guaranteed on a large vault (review round-1, adversarial
+       * blocking finding 3). Absent → the spawn time is the clock.
+       */
+      phaseStartMs?: () => number | null;
+      /**
+       * Optional probe for an abandoned run: non-null once the run's
+       * owner (wrapper shell / build helper) is provably gone with no
+       * terminal record written. The probe appends its own ledger line
+       * and returns the human reason; the poller surfaces it once.
+       */
+      deadOwner?: () => string | null;
+      /**
+       * Error dir for the ledger-dedupe call, when the strategy has one.
+       * The poller marks the failure it just surfaced as seen so the
+       * next `session_start` does not notify the same failure twice
+       * (review round-1 functional findings 8/9).
+       */
+      errorDir?: string;
+      /**
+       * True when `target` is ours to delete on timeout (the tmpdir
+       * path). The worktree target is NEVER destroyed from pi: the run is
+       * detached and a live agent would be torn down mid-call, which is
+       * exactly the failure the detached design exists to avoid.
+       */
+      destroyTargetOnTimeout?: boolean;
     } | null;
   }
 
@@ -1364,6 +1414,10 @@ export default function (pi: ExtensionAPI) {
       onComplete,
       checkFailure,
       checkOutcome,
+      phaseStartMs,
+      deadOwner,
+      errorDir: strategyErrorDir,
+      destroyTargetOnTimeout,
     } = spawned;
 
     // Record the size we spawned on so a shutdown firing between here and
@@ -1372,6 +1426,27 @@ export default function (pi: ExtensionAPI) {
 
     isRunning = true;
     const startTime = Date.now();
+    // #173: the worktree (target) no longer exists at spawn time — the
+    // detached helper builds it over the next seconds-to-minutes. The
+    // pre-#173 completion rule "target disappeared" would fire instantly.
+    // Track whether the target was ever observed; before it appears, only
+    // a terminal probe (outcome sidecar or forensic error log from a
+    // failed build) may complete the run.
+    let targetSeen = false;
+    // Set when the poller proves the run's owner is gone (see the
+    // DEAD_OWNER_GRACE_MS branch below); carries the human reason into
+    // the failure notification.
+    let deadOwnerReason: string | null = null;
+
+    /** Read the strategy's outcome sidecar, swallowing probe errors. */
+    const safeCheckOutcome = (): DistillOutcome | null => {
+      if (!checkOutcome) return null;
+      try {
+        return checkOutcome();
+      } catch {
+        return null;
+      }
+    };
 
     if (ctx.hasUI && theme && showStatus) {
       ctx.ui.setStatus(
@@ -1387,16 +1462,80 @@ export default function (pi: ExtensionAPI) {
     // them.
     const pollTick = (): void => {
       const elapsed = Math.floor((Date.now() - startTime) / 1000);
-      const timedOut = Date.now() - startTime > getMaxDistillDurationMs(config);
-
-      if (fs.existsSync(target) && !timedOut) {
-        if (ctx.hasUI && theme && showStatus) {
-          ctx.ui.setStatus(
-            "napkin-distill",
-            theme.fg("accent", "●") + theme.fg("dim", ` distill ${elapsed}s`),
-          );
+      // #173: the agent budget starts when the workspace exists, not at
+      // spawn. The helper's build (worktree checkout, session fork, full
+      // health check) legitimately takes tens of seconds on a real vault,
+      // and charging it to the agent's wall clock made a timeout
+      // structurally guaranteed on an at-budget run. Before `runningAt`
+      // lands, the spawn time stays the clock, which bounds a build that
+      // never finishes.
+      let phaseStart = startTime;
+      try {
+        const reported = phaseStartMs?.();
+        if (
+          typeof reported === "number" &&
+          Number.isFinite(reported) &&
+          reported > 0
+        ) {
+          phaseStart = reported;
         }
-        return;
+      } catch {
+        phaseStart = startTime;
+      }
+      const timedOut =
+        Date.now() - phaseStart > getMaxDistillDurationMs(config);
+
+      const targetExists = fs.existsSync(target);
+      if (targetExists) targetSeen = true;
+
+      if (!timedOut) {
+        if (targetExists) {
+          if (ctx.hasUI && theme && showStatus) {
+            ctx.ui.setStatus(
+              "napkin-distill",
+              theme.fg("accent", "●") + theme.fg("dim", ` distill ${elapsed}s`),
+            );
+          }
+          return;
+        }
+        if (!targetSeen) {
+          // Build phase (#173): the helper is creating the workspace in
+          // its own process. A terminal artifact already present means the
+          // build FAILED before the worktree ever existed — fall through
+          // to completion handling which surfaces it. Otherwise keep
+          // waiting; the timeout below is the backstop for a build that
+          // dies without writing anything (same cover the pre-#173 design
+          // had for a SIGKILLed wrapper).
+          let buildEnded = false;
+          try {
+            buildEnded = Boolean(checkFailure?.() || checkOutcome?.());
+          } catch {
+            buildEnded = false;
+          }
+          if (!buildEnded && Date.now() - startTime > DEAD_OWNER_GRACE_MS) {
+            // The build can also die WITHOUT writing anything (helper
+            // killed before its first forensic write, missing node,
+            // ENOMEM). Nothing on disk distinguishes that from a slow
+            // build, so the run-state file's pid liveness decides —
+            // after a grace long enough to cover the helper's own start.
+            try {
+              deadOwnerReason = deadOwner?.() ?? null;
+            } catch {
+              deadOwnerReason = null;
+            }
+            buildEnded = deadOwnerReason !== null;
+          }
+          if (!buildEnded) {
+            if (ctx.hasUI && theme && showStatus) {
+              ctx.ui.setStatus(
+                "napkin-distill",
+                theme.fg("accent", "●") +
+                  theme.fg("dim", ` distill: building ${elapsed}s`),
+              );
+            }
+            return;
+          }
+        }
       }
 
       if (pollHandle) {
@@ -1406,10 +1545,17 @@ export default function (pi: ExtensionAPI) {
       isRunning = false;
 
       if (timedOut) {
-        try {
-          spawnCleanup();
-        } catch {
-          // ignore — best-effort cleanup on timeout
+        // #173: only the tmpdir target is ours to delete. The worktree
+        // belongs to the detached run — deleting it here would yank the
+        // workspace out from under a live agent and destroy the only copy
+        // of its output; the wrapper's own timeout(1) ends the agent and
+        // the next sweep reclaims the finished worktree.
+        if (destroyTargetOnTimeout) {
+          try {
+            spawnCleanup();
+          } catch {
+            // ignore — best-effort cleanup on timeout
+          }
         }
         if (ctx.hasUI && theme) {
           if (showStatus) {
@@ -1437,6 +1583,27 @@ export default function (pi: ExtensionAPI) {
       // present in the error dir, the run failed even though the worktree
       // is gone. Surface the failure in the UI so the user can act on it
       // instead of the run silently disappearing.
+      if (deadOwnerReason !== null) {
+        // Abandoned run: the probe already appended the ledger line.
+        // Mark it seen because the notify below is the same failure.
+        if (strategyErrorDir) {
+          markDistillFailureLedgerSeen(strategyErrorDir);
+        }
+        if (ctx.hasUI && theme) {
+          if (showStatus) {
+            ctx.ui.setStatus(
+              "napkin-distill",
+              theme.fg("error", "✗") + theme.fg("dim", " distill: abandoned"),
+            );
+          }
+          ctx.ui.notify(
+            `Distillation abandoned: ${deadOwnerReason}. The next distill retries from scratch.`,
+            "error",
+          );
+        }
+        return;
+      }
+
       let failureLogPath: string | null = null;
       if (checkFailure) {
         try {
@@ -1448,14 +1615,34 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (failureLogPath) {
+        // The forensic log is the failure signal; the outcome sidecar
+        // (when the wrapper got far enough to write one) carries the
+        // machine reason and a recovery hint. Surface both instead of a
+        // bare path, and mark the same ledger entry as seen so the next
+        // `session_start` does not notify this failure a second time
+        // (review round-1 functional findings 8/9).
+        const failureOutcome = safeCheckOutcome();
+        const reason = failureOutcome?.outcomeClass.startsWith("failed:")
+          ? failureOutcome.outcomeClass.slice("failed:".length)
+          : null;
+        const message = reason
+          ? failureOutcome?.recoveryHint
+            ? `Distillation failed: ${reason} — ${failureOutcome.recoveryHint}`
+            : `Distillation failed: ${reason} (log: ${failureLogPath})`
+          : `Distillation failed: see ${failureLogPath}`;
+        if (strategyErrorDir) markDistillFailureLedgerSeen(strategyErrorDir);
         if (ctx.hasUI && theme) {
           if (showStatus) {
             ctx.ui.setStatus(
               "napkin-distill",
-              theme.fg("error", "✗") + theme.fg("dim", " distill: failed"),
+              theme.fg("error", "✗") +
+                theme.fg(
+                  "dim",
+                  reason ? ` distill: ${reason}` : " distill: failed",
+                ),
             );
           }
-          ctx.ui.notify(`Distillation failed: see ${failureLogPath}`, "error");
+          ctx.ui.notify(message, "error");
         }
         return;
       }
@@ -1482,14 +1669,7 @@ export default function (pi: ExtensionAPI) {
       // tmpdir `/distill` on git-less or disabled vaults) skip this
       // entire dispatch and fall through to the default info
       // notification.
-      let outcome: DistillOutcome | null = null;
-      if (checkOutcome) {
-        try {
-          outcome = checkOutcome();
-        } catch {
-          outcome = null;
-        }
-      }
+      const outcome: DistillOutcome | null = safeCheckOutcome();
 
       if (ctx.hasUI && theme) {
         let level: "info" | "warning" | "error" = "info";
@@ -1568,20 +1748,11 @@ export default function (pi: ExtensionAPI) {
           path.join(args.vaultContentPath, ".git"),
         );
         if (gitPresent && args.config.enabled) {
-          // Full health-check before the worktree-based spawn. Surfaces
-          // auto-recovered findings as info notifies; aborts the spawn
-          // when any error finding fires (corrupt config, malformed
-          // gitignore markers, etc.).
-          const setup = ensureVaultReadyForDistill(
-            {
-              contentPath: args.vaultContentPath,
-              configPath: args.vaultConfigPath,
-            },
-            "full",
-          );
-          const { hasErrors } = surfaceHealthFindings(args.ctx, setup.findings);
-          surfaceSetupError(args.ctx, setup.error);
-          if (hasErrors || setup.error) return null;
+          // #173: the full health check moved into the detached build
+          // helper — running it here cost 130-160 ms of main-thread block
+          // per spawn. Health-check failures now surface through the
+          // outcome sidecar + forensic log exactly like wrapper failures
+          // (poll-time notify), plus the session_start failure ledger.
           return worktreeSpawnFn(args);
         }
         return tmpdirSpawnFn(args);
@@ -1610,20 +1781,12 @@ export default function (pi: ExtensionAPI) {
         return { ok: true };
       },
       spawnFn: (args) => {
-        // Full health-check before each tick: rewires drift in the
-        // managed gitignore block, re-emits structured findings, aborts
-        // the spawn on any error finding (corrupt config, malformed
-        // markers). Auto-distill always uses the worktree path.
-        const setup = ensureVaultReadyForDistill(
-          {
-            contentPath: args.vaultContentPath,
-            configPath: args.vaultConfigPath,
-          },
-          "full",
-        );
-        const { hasErrors } = surfaceHealthFindings(args.ctx, setup.findings);
-        surfaceSetupError(args.ctx, setup.error);
-        if (hasErrors || setup.error) return null;
+        // #173: the full health check moved into the detached build
+        // helper (it cost 130-160 ms of main-thread block per tick).
+        // Error findings abort the build there and surface through the
+        // outcome sidecar + forensic log + session_start ledger; the
+        // check's auto-recovery work (gitignore repair, seeding) still
+        // runs, just off the main thread.
         return worktreeSpawnFn(args);
       },
     });
@@ -1648,12 +1811,20 @@ export default function (pi: ExtensionAPI) {
     vaultConfigPath: string;
     sessionFile: string;
     config: DistillConfig;
-  }): { target: string; cleanup: () => void } | null {
+  }): {
+    target: string;
+    cleanup: () => void;
+    destroyTargetOnTimeout?: boolean;
+  } | null {
     const { vaultContentPath, sessionFile, config } = args;
     const tmpDir = spawnDistill(sessionFile, vaultContentPath, config);
     if (!tmpDir) return null;
     return {
       target: tmpDir,
+      // The tmpdir IS this strategy's completion marker and holds only a
+      // session fork, so removing it on timeout stays correct (pre-#173
+      // behaviour). The worktree path deliberately omits this flag.
+      destroyTargetOnTimeout: true,
       cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
     };
   }
@@ -1684,40 +1855,87 @@ export default function (pi: ExtensionAPI) {
     onComplete?: (ctx: RunCtx) => void;
     checkFailure?: () => string | null;
     checkOutcome?: () => DistillOutcome | null;
+    phaseStartMs?: () => number | null;
+    deadOwner?: () => string | null;
+    errorDir?: string;
   } | null {
     const { ctx: c, vaultContentPath, sessionFile, config } = args;
     try {
       const modelStr = config.model
         ? `${config.model.provider}/${config.model.id}`
         : undefined;
-      let sessionTouchedFiles: string[] = [];
-      try {
-        sessionTouchedFiles = Array.from(
-          getSessionTouchedFiles(c.sessionManager),
-        );
-      } catch {
-        // Best-effort: overlap detection already treats session extraction as
-        // advisory; the distill spawn must not fail because it couldn't read
-        // the parent session's in-memory entries.
-      }
+      // #173: the spawn is now non-blocking — the sweep, full health
+      // check, worktree creation, session fork, touched-files extraction
+      // and prompt build all run in the detached wrapper's helper. This
+      // call only validates cheap gates, snapshots the session byte
+      // length, writes the run-state request and spawns the wrapper.
       const result = spawnDistillInWorktree({
         vault: vaultContentPath,
         sessionFile,
         parentCwd: c.cwd,
-        sessionTouchedFiles,
-        maxDurationSecs: Math.round(getMaxDistillDurationMs(config) / 1000),
+        maxDurationSecs: getMaxDistillDurationSecs(config),
         model: modelStr,
       });
-      // Capture startSha so the completion handler can diff post-squash
-      // against the main vault's HEAD. The wrapper removes the worktree
-      // (including meta.json) before completion fires, so we have to
-      // capture it here on the JS side.
-      const startSha = result.workspace.startSha;
+      // startSha is unknown at spawn time now — the helper records it in
+      // the run-state file once the worktree exists. The completion
+      // handler reads it back from there; the file outlives the worktree
+      // in the cache root until the sweep's terminal-record GC.
+      const stateFilePath = runStatePath(
+        resolveCacheRoot(vaultContentPath),
+        result.workspace.branchName,
+      );
       // Same for the branch suffix and error dir — needed by the
       // failure-surfacing probe (R7-SC-3) since the worktree is gone
       // by the time we look.
       const branchShort = result.workspace.branchName.replace(/^distill\//, "");
       const errorDir = resolveDistillErrorDir(vaultContentPath);
+      // Run-state probes (#173). The file is the parent's only view of
+      // the detached run's phase and liveness; both probes are read-only
+      // and swallow I/O races (a swept or GC'd record is not an error).
+      let deadOwnerReported = false;
+      const phaseStartMs = (): number | null => {
+        const runningAt = readRunState(stateFilePath)?.runningAt;
+        if (!runningAt) return null;
+        const ms = Date.parse(runningAt);
+        return Number.isFinite(ms) ? ms : null;
+      };
+      const deadOwner = (): string | null => {
+        if (deadOwnerReported) return null;
+        const state = readRunState(stateFilePath);
+        if (state) {
+          // While the request is still `queued` no owner pid has been
+          // recorded yet (the helper writes wrapperPid/buildPid at the
+          // `building` transition), so absence of a live pid proves
+          // nothing. Judge staleness by the file's own age instead: a
+          // loaded host can delay node startup past the poller's grace
+          // (review round-2 adversarial N8).
+          if (state.state === "queued") {
+            try {
+              const age = Date.now() - fs.statSync(stateFilePath).mtimeMs;
+              if (age < DEAD_OWNER_GRACE_MS) return null;
+            } catch {
+              return null;
+            }
+          } else if (runStateHasLivePid(state)) {
+            return null;
+          } else if (state.state !== "finished" && state.state !== "failed") {
+            // Non-terminal, ownerless, past the queued window: dead.
+          }
+        }
+        deadOwnerReported = true;
+        const reason = state
+          ? `the run owner exited without writing a result (state '${state.state}', no live pid)`
+          : "the distill wrapper exited before recording any run state";
+        try {
+          fs.appendFileSync(
+            path.join(errorDir, "failures.log"),
+            `${new Date().toISOString()} failed:abandoned branch=${result.workspace.branchName} ${reason}\n`,
+          );
+        } catch {
+          // best-effort: the notification is the primary signal.
+        }
+        return reason;
+      };
       return {
         target: result.workspace.worktreePath,
         cleanup: () => {
@@ -1728,10 +1946,17 @@ export default function (pi: ExtensionAPI) {
           }
         },
         onComplete: (rctx) => {
-          postOverlapNoticeOnCompletion(rctx, vaultContentPath, startSha);
+          postOverlapNoticeOnCompletion(
+            rctx,
+            vaultContentPath,
+            readRunState(stateFilePath)?.startSha,
+          );
         },
         checkFailure: () => findDistillErrorLogForBranch(errorDir, branchShort),
         checkOutcome: () => findDistillOutcomeForBranch(errorDir, branchShort),
+        phaseStartMs,
+        deadOwner,
+        errorDir,
       };
     } catch (err) {
       const theme = c.hasUI ? c.ui.theme : null;
