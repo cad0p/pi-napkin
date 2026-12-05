@@ -288,6 +288,8 @@ export interface DistillChildFence {
   readonly branch?: string;
   /** The boundary entry the wrapper pinned for Q6 (e)'s trailer. */
   readonly throughEntryId?: string;
+  /** Why the named writable root is unusable; every write then fails closed. */
+  readonly writableRootRefusal?: string;
 }
 
 /** The fence's mode, or the stricter one when a caller names none. */
@@ -340,10 +342,31 @@ export function resolveDistillChildFence(
     worktree && worktree.length > 0 ? path.resolve(worktree) : undefined;
   const resolvedVault =
     vault && vault.length > 0 ? path.resolve(vault) : undefined;
-  if (resolvedScratch !== undefined) {
+  if (scratch !== undefined) {
+    // A defined-but-empty value is a wrapper bug, not "legacy mode": ops mode
+    // is selected by the variable being present at all, and an empty path
+    // leaves no writable root (round-3 FN2). A scratch that nests with the
+    // vault is refused too: #175 autocommits the main checkout, so a scratch
+    // under the vault would turn a direct write into a landed note (D2).
+    let refusal: string | undefined;
+    if (resolvedScratch === undefined) {
+      refusal =
+        "NAPKIN_DISTILL_SCRATCH is empty, so this run has no scratch directory";
+    } else if (resolvedVault !== undefined) {
+      const scratchReal = realpathDeepestAncestor(resolvedScratch);
+      const vaultReal = realpathDeepestAncestor(resolvedVault);
+      if (
+        isWithin(scratchReal, vaultReal) ||
+        isWithin(vaultReal, scratchReal)
+      ) {
+        refusal =
+          "the scratch directory and the vault nest inside each other, so a write would reach a note";
+      }
+    }
     return {
       mode: "ops",
-      writableRoot: resolvedScratch,
+      writableRoot: refusal === undefined ? resolvedScratch : undefined,
+      writableRootRefusal: refusal,
       vaultRoot: resolvedVault,
       defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
       branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
@@ -799,6 +822,7 @@ interface FenceContext {
   readonly defaultBranch?: string;
   readonly branch?: string;
   readonly throughEntryId?: string;
+  readonly writableRootRefusal?: string;
 }
 
 function toContext(fence: DistillChildFence): FenceContext {
@@ -815,6 +839,7 @@ function toContext(fence: DistillChildFence): FenceContext {
     defaultBranch: fence.defaultBranch,
     branch: fence.branch,
     throughEntryId: fence.throughEntryId,
+    writableRootRefusal: fence.writableRootRefusal,
   };
 }
 
@@ -839,6 +864,9 @@ function writablePathReason(
 ): string | undefined {
   if (raw.length === 0) return "an empty path cannot be checked";
   const root = context.writableRootReal;
+  if (context.writableRootRefusal !== undefined) {
+    return context.writableRootRefusal;
+  }
   if (root === undefined) {
     return "no distill scratch directory was named, so no path is writable";
   }

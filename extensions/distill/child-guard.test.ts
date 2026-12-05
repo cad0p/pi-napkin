@@ -1229,6 +1229,30 @@ describe("ops mode — the r3 child's writable surface", () => {
     ).toBeDefined();
   });
 
+  test("an empty scratch or a scratch nested with the vault fails closed", () => {
+    const empty = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: "",
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+    });
+    expect(empty.mode).toBe("ops");
+    expect(empty.writableRoot).toBeUndefined();
+    expect(empty.writableRootRefusal).toBeDefined();
+    for (const scratch of [VAULT + "/.distill-runs/a1", VAULT]) {
+      const nested = resolveDistillChildFence({
+        [DISTILL_CHILD_SCRATCH_ENV]: scratch,
+        [DISTILL_CHILD_VAULT_ENV]: VAULT,
+      });
+      expect(nested.writableRoot, scratch).toBeUndefined();
+      const decision = evaluateDistillChildCall(
+        { toolName: "write", input: { path: VAULT + "/note.md" } },
+        { cwd: PARENT_CWD },
+        nested,
+      );
+      expect(decision.rule, scratch).toBeDefined();
+      expect(decision.reason).toContain("nest inside each other");
+    }
+  });
+
   test("no scratch named fails closed: no path is writable", () => {
     const fence: DistillChildFence = { mode: "ops", vaultRoot: VAULT };
     const decision = evaluateDistillChildCall(
@@ -1477,13 +1501,14 @@ describe("ops mode — the round-2 regressions stay closed", () => {
 });
 
 describe("mode selection is data: scratch wins, nothing fails closed", () => {
-  test("an empty scratch value is not ops mode", () => {
+  test("a defined scratch value means ops mode, empty included", () => {
     const fence = resolveDistillChildFence({
       [DISTILL_CHILD_SCRATCH_ENV]: "",
+      [DISTILL_CHILD_WORKTREE_ENV]: WORKTREE,
       [DISTILL_CHILD_VAULT_ENV]: VAULT,
     });
-    expect(fence.mode).toBe("worktree");
-    expect(fence.writableRoot).toBe(VAULT);
+    expect(fence.mode).toBe("ops");
+    expect(fence.writableRoot).toBeUndefined();
   });
 
   test("a scratch directory outranks a worktree named beside it", () => {
