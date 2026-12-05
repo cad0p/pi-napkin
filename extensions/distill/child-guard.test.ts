@@ -1552,3 +1552,39 @@ describe("mode selection is data: scratch wins, nothing fails closed", () => {
     expect(fence.vaultRoot).toBe(VAULT);
   });
 });
+
+describe("round-3/4 fold rows: the spellings that slipped through", () => {
+  test("template verbs, the bundled writers and the inline-value split", () => {
+    for (const command of [
+      "napkin template insert Debugging --file open-source/x.md",
+      "napkin template --name list insert Debugging",
+      "sort -nT /tmp/x notes.md",
+      "sort -no /tmp/x notes.md",
+      "sort -Ro /tmp/x notes.md",
+      "date -us 2026-01-01",
+      "file -C -m /tmp/x",
+      "napkin land --through=8f2a=x --status",
+      "napkin land --ops=a=/../../loot.json --run r1",
+      "napkin land --run=a=b/c --status",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+    for (const command of [
+      "napkin template list",
+      "napkin template read Debugging",
+      "napkin template --json list",
+      "sort -n notes.md",
+      "date -Iseconds",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --summary 'distill: fold review / #171'",
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --label land",
+      "napkin land --ops=" + SCRATCH + "/ops.json --run r1 --through=8f2a",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --default-branch release/2026",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+});

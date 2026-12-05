@@ -585,7 +585,8 @@ const READ_ONLY_TOOL_OPTION_RULES: Readonly<
       ? "`rg " + arg + "` executes a program per file"
       : undefined,
   sort: (arg) => {
-    if (arg === "-o" || /^-o./.test(arg)) return "`sort -o` writes a file";
+    // Bundled short flags count: -no and -Ro write a named file too.
+    if (/^-[^-]*o/.test(arg)) return "`sort -o` writes a file";
     if (/^--output(=|$)/.test(arg)) return "`sort --output` writes a file";
     if (/^--compress-program(=|$)/.test(arg)) {
       return "`sort --compress-program` executes a program";
@@ -607,7 +608,7 @@ const READ_ONLY_TOOL_OPTION_RULES: Readonly<
     return undefined;
   },
   date: (arg) =>
-    arg === "-s" || /^--set(=|$)/.test(arg)
+    /^-[^-]*s/.test(arg) || /^--set(=|$)/.test(arg)
       ? "`date --set` changes the system clock"
       : undefined,
 };
@@ -1161,7 +1162,10 @@ function napkinLandReason(
   cwd: string,
   context: FenceContext,
 ): string | undefined {
-  const rest = args.filter((arg) => arg !== NAPKIN_LAND_SUBCOMMAND);
+  // Drop the subcommand once, by position: a summary that happens to read
+  // "land" must not be removed from the argument list (round-4 D3).
+  const at = args.indexOf(NAPKIN_LAND_SUBCOMMAND);
+  const rest = [...args.slice(0, at), ...args.slice(at + 1)];
   let helpTopic = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index];
@@ -1183,7 +1187,11 @@ function napkinLandReason(
       index += 1;
       continue;
     }
-    const [flag, inline] = arg.split("=", 2);
+    // Split on the FIRST "=" only: an inline value may contain "=" and
+    // must not be truncated into a different path or label (round-4 D1).
+    const eq = arg.indexOf("=");
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    const inline = eq === -1 ? undefined : arg.slice(eq + 1);
     if (NAPKIN_LAND_PATH_OPTIONS.has(flag)) {
       if (inline === undefined || inline.length === 0) {
         return "`napkin land " + flag + "=` with no path";
@@ -1329,7 +1337,12 @@ function napkinReason(
     // The verb must be the token right after the subcommand: a flag's value
     // (`template --name list insert`) must not stand in for it.
     const verb = args[args.indexOf(subcommand) + 1];
-    if (verb !== undefined && verb.startsWith("-")) {
+    if (
+      verb !== undefined &&
+      verb.startsWith("-") &&
+      verb !== "--help" &&
+      verb !== "-h"
+    ) {
       return (
         "`napkin " +
         subcommand +
