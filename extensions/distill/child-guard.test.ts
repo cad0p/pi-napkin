@@ -25,7 +25,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 
 import {
   appendDistillChildRefusal,
@@ -33,12 +33,11 @@ import {
   DISTILL_BRANCH_ENV,
   DISTILL_CHILD_BLOCK_REASON,
   DISTILL_CHILD_REFUSALS_FILE,
-  DISTILL_CHILD_WORKTREE_BLOCK_REASON,
   DISTILL_CHILD_SCRATCH_ENV,
   DISTILL_CHILD_VAULT_ENV,
+  DISTILL_CHILD_WORKTREE_BLOCK_REASON,
   DISTILL_CHILD_WORKTREE_ENV,
   DISTILL_DEFAULT_BRANCH_ENV,
-  DISTILL_ERROR_DIR_ENV,
   DISTILL_NO_RECURSE_ENV,
   type DistillChildFence,
   distillChildGuardHandler,
