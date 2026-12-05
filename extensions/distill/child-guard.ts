@@ -403,6 +403,17 @@ const NAPKIN_READ_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "vault",
 ]);
 
+/**
+ * Read subcommands whose SECOND token selects a verb, and the verbs that
+ * only read. `napkin template` is a namespace: `list` and `read` print a
+ * template, and `insert` writes the note named by --file (napkin's
+ * insertTemplate appends to it). Judging the first token alone let a
+ * writer through under a read name (round-3 RT1/D1/FN1).
+ */
+const NAPKIN_READ_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
+  template: new Set(["list", "read"]),
+};
+
 /** The one `napkin` subcommand that may change the vault in ops mode. */
 const NAPKIN_LAND_SUBCOMMAND = "land";
 
@@ -411,7 +422,10 @@ const NAPKIN_LAND_SUBCOMMAND = "land";
  * cannot point the landing at an ops file somebody else wrote. Every
  * other option is a label or a switch and is checked by shape below.
  */
-const NAPKIN_LAND_PATH_OPTIONS: ReadonlySet<string> = new Set(["--ops"]);
+const NAPKIN_LAND_PATH_OPTIONS: ReadonlySet<string> = new Set([
+  "--ops",
+  "--scratch",
+]);
 
 /** Land options whose value is a label (run id, entry id, summary, ref). */
 const NAPKIN_LAND_LABEL_OPTIONS: ReadonlySet<string> = new Set([
@@ -421,7 +435,6 @@ const NAPKIN_LAND_LABEL_OPTIONS: ReadonlySet<string> = new Set([
   "--label",
   "--default-branch",
   "--origin",
-  "--scratch",
   "--skip-recent-seconds",
 ]);
 
@@ -467,12 +480,13 @@ const NAPKIN_SUBCOMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `napkin` verbs refused even though a sibling spelling is allowed. The
- * allow-set above already excludes them; the list exists so the refusal
+ * `napkin` subcommands refused even though a sibling spelling is allowed.
+ * The allow-sets above already exclude them; the list exists so the refusal
  * says why (they rewrite the vault's own state or open a second vault).
+ * Checked at the SUBCOMMAND position only: `napkin search update` searches
+ * for the word "update" and is not a write (round-3 FN3).
  */
-const NAPKIN_REFUSED_ARGUMENTS: ReadonlySet<string> = new Set([
-  "--vault",
+const NAPKIN_REFUSED_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "update",
   "init",
   "graph",
@@ -481,6 +495,9 @@ const NAPKIN_REFUSED_ARGUMENTS: ReadonlySet<string> = new Set([
   "canvas",
   "bookmark",
 ]);
+
+/** The one global flag refused wherever it appears: it opens another vault. */
+const NAPKIN_REFUSED_FLAGS: readonly string[] = ["--vault"];
 
 /** Read-only text tools: allowed with the option rules patched below. */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -1121,14 +1138,15 @@ function napkinLandReason(
         path.isAbsolute(value) ||
         hasTraversal(value) ||
         value.startsWith("-") ||
-        /[\n\r]/.test(value)
+        /[\n\r]/.test(value) ||
+        /[\\/]/.test(value)
       ) {
         return (
           "`napkin land " +
           flag +
           " " +
           value +
-          "` is not label-shaped (no path, no newline)"
+          "` is not label-shaped (no path separator, no newline)"
         );
       }
       continue;
@@ -1146,19 +1164,23 @@ function napkinReason(
   context: FenceContext,
 ): string | undefined {
   for (const arg of args) {
-    const verb = arg.split("=")[0];
-    if (
-      NAPKIN_REFUSED_ARGUMENTS.has(arg) ||
-      NAPKIN_REFUSED_ARGUMENTS.has(verb)
-    ) {
+    const flag = arg.split("=")[0];
+    if (NAPKIN_REFUSED_FLAGS.includes(flag)) {
       return (
         "`napkin " +
         arg +
-        "` opens another vault or rewrites the vault's own state"
+        "` opens another vault; a distill run reads the one it was spawned for"
       );
     }
   }
   const subcommand = args.find((arg) => !arg.startsWith("-"));
+  if (subcommand !== undefined && NAPKIN_REFUSED_SUBCOMMANDS.has(subcommand)) {
+    return (
+      "`napkin " +
+      subcommand +
+      "` rewrites the vault's own state; the only writer is `napkin land`"
+    );
+  }
   if (subcommand === undefined) return "`napkin` with no subcommand";
   if (context.mode === "ops") {
     if (subcommand === NAPKIN_LAND_SUBCOMMAND) {
@@ -1177,6 +1199,33 @@ function napkinReason(
       subcommand +
       "` is not in the distill child's napkin allow-list"
     );
+  }
+  if (context.writableRootReal === undefined) {
+    // Fail closed: with no writable tree named, even a legacy writer
+    // subcommand would write into whatever vault cwd resolves to (TM-2).
+    return (
+      "`napkin " +
+      subcommand +
+      "` writes the vault, and no writable tree was named for this run"
+    );
+  }
+  const verbs =
+    context.mode === "ops" ? NAPKIN_READ_VERBS[subcommand] : undefined;
+  if (verbs !== undefined) {
+    const verb = args
+      .slice(args.indexOf(subcommand) + 1)
+      .find((arg) => !arg.startsWith("-"));
+    if (verb !== undefined && !verbs.has(verb)) {
+      return (
+        "`napkin " +
+        subcommand +
+        " " +
+        verb +
+        "` writes the vault; only " +
+        [...verbs].join("/") +
+        " read it"
+      );
+    }
   }
   for (const arg of args) {
     if (arg.startsWith("-")) continue;
