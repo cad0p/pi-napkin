@@ -592,7 +592,7 @@ const READ_ONLY_TOOL_OPTION_RULES: Readonly<
     }
     if (
       arg === "-T" ||
-      /^-T./.test(arg) ||
+      /^-[^-]*T/.test(arg) ||
       /^--temporary-directory(=|$)/.test(arg)
     ) {
       return "`sort -T` writes its temporary files outside the fence";
@@ -1326,9 +1326,20 @@ function napkinReason(
   }
   const verbs = NAPKIN_READ_VERBS[subcommand];
   if (verbs !== undefined) {
-    const verb = args
-      .slice(args.indexOf(subcommand) + 1)
-      .find((arg) => !arg.startsWith("-"));
+    // The verb must be the token right after the subcommand: a flag's value
+    // (`template --name list insert`) must not stand in for it.
+    const verb = args[args.indexOf(subcommand) + 1];
+    if (verb !== undefined && verb.startsWith("-")) {
+      return (
+        "`napkin " +
+        subcommand +
+        " " +
+        verb +
+        "`: name the verb (" +
+        [...verbs].join("/") +
+        ") before its flags"
+      );
+    }
     if (verb !== undefined && !verbs.has(verb)) {
       return (
         "`napkin " +
