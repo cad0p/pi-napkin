@@ -1257,9 +1257,14 @@ function napkinReason(
       "` is not in the distill child's napkin allow-list"
     );
   }
-  if (context.writableRootReal === undefined) {
-    // Fail closed: with no writable tree named, even a legacy writer
-    // subcommand would write into whatever vault cwd resolves to (TM-2).
+  if (
+    context.mode === "worktree" &&
+    context.writableRootReal === undefined &&
+    !NAPKIN_READ_SUBCOMMANDS.has(subcommand)
+  ) {
+    // "Nothing named" refuses the CLI writers too, not only write/edit:
+    // without this arm `napkin append` writes whatever vault the cwd
+    // resolves to (round-3 TM-2).
     return (
       "`napkin " +
       subcommand +

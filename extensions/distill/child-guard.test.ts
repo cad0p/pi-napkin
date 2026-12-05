@@ -1501,6 +1501,21 @@ describe("ops mode — the round-2 regressions stay closed", () => {
 });
 
 describe("mode selection is data: scratch wins, nothing fails closed", () => {
+  test("worktree mode with no writable tree refuses the CLI writers too", () => {
+    const fence: DistillChildFence = { mode: "worktree", vaultRoot: VAULT };
+    for (const command of [
+      "napkin append open-source/a.md --content x",
+      "napkin create new-note",
+      "napkin daily append --content x",
+    ]) {
+      expect(blockReason(command, fence), command).toContain(
+        "no writable tree was named",
+      );
+    }
+    expect(blockReason("napkin overview", fence)).toBeUndefined();
+    expect(blockReason("napkin read open-source/a.md", fence)).toBeUndefined();
+  });
+
   test("a defined scratch value means ops mode, empty included", () => {
     const fence = resolveDistillChildFence({
       [DISTILL_CHILD_SCRATCH_ENV]: "",
