@@ -1227,18 +1227,14 @@ describe("ops mode — the r3 child's writable surface", () => {
       writableRoot: scratch,
       vaultRoot: roots.vault,
     };
-    expect(
-      bashCommandBlockReason("touch " + path.join(scratch, "a.md"), {
+    const call = (target: string) =>
+      evaluateDistillChildCall(
+        { toolName: "write", input: { path: target } },
+        { cwd: roots.parentCwd },
         fence,
-        cwd: roots.parentCwd,
-      }),
-    ).toBeUndefined();
-    expect(
-      bashCommandBlockReason("touch " + path.join(scratch, "link", "a.md"), {
-        fence,
-        cwd: roots.parentCwd,
-      }),
-    ).toBeDefined();
+      ).rule;
+    expect(call(path.join(scratch, "a.md"))).toBeUndefined();
+    expect(call(path.join(scratch, "link", "a.md"))).toBeDefined();
   });
 
   test("an empty scratch or a scratch nested with the vault fails closed", () => {
@@ -1274,22 +1270,6 @@ describe("ops mode — the r3 child's writable surface", () => {
     );
     expect(decision.rule).toBeDefined();
     expect(decision.reason).toContain("no distill scratch directory was named");
-  });
-
-  test("the ops file can be written through a heredoc inside the scratch", () => {
-    const command =
-      "cat > " + SCRATCH + '/ops.json <<\'EOF\'\n{"version":1,"ops":[]}\nEOF';
-    expect(opsBlockReason(command)).toBeUndefined();
-    expect(opsBlockReason("echo x >> " + VAULT + "/note.md")).toContain(
-      "only through `napkin land`",
-    );
-    expect(
-      opsBlockReason("touch /home/user/personal/github/pc-tenant/x"),
-    ).toBeDefined();
-    expect(
-      opsBlockReason("cp " + VAULT + "/a.md " + SCRATCH + "/a.md"),
-    ).toBeDefined();
-    expect(opsBlockReason("rm -r -f " + SCRATCH + "/land")).toBeUndefined();
   });
 });
 
@@ -1387,26 +1367,6 @@ describe("ops mode — napkin: read subcommands and land only", () => {
 });
 
 describe("ops mode — git is read-only in every directory", () => {
-  test("the read-only set is allowed in the vault, the scratch and the parent cwd", () => {
-    for (const directory of [VAULT, SCRATCH, PARENT_CWD]) {
-      for (const subcommand of [
-        "status",
-        "log --oneline -3",
-        "diff HEAD~1",
-        "show HEAD:a.md",
-        "rev-parse HEAD",
-        "ls-files",
-        "merge-base HEAD origin/main",
-        "cat-file -p HEAD:a.md",
-        "branch --show-current",
-        "remote get-url origin",
-      ]) {
-        const command = "git -C " + directory + " " + subcommand;
-        expect(opsBlockReason(command), command).toBeUndefined();
-      }
-    }
-  });
-
   test("every mutating subcommand is refused, including inside the scratch", () => {
     const mutating = [
       "add -A",
@@ -1448,7 +1408,7 @@ describe("ops mode — git is read-only in every directory", () => {
         const command = "git -C " + directory + " " + subcommand;
         const reason = opsBlockReason(command);
         expect(reason, command).toBeDefined();
-        expect(reason).toContain("read-only");
+        expect(reason).toContain("the only executable is");
       }
     }
   });
@@ -1553,36 +1513,38 @@ describe("mode selection is data: scratch wins, nothing fails closed", () => {
   });
 });
 
-describe("round-3/4 fold rows: the spellings that slipped through", () => {
-  test("template verbs, the bundled writers and the inline-value split", () => {
+describe("ops mode — one executable, by construction", () => {
+  test("only napkin and the cwd builtins run; every other program is refused", () => {
     for (const command of [
-      "napkin template insert Debugging --file open-source/x.md",
-      "napkin template --name list insert Debugging",
-      "sort -nT /tmp/x notes.md",
-      "sort -no /tmp/x notes.md",
-      "sort -Ro /tmp/x notes.md",
-      "date -us 2026-01-01",
-      "file -C -m /tmp/x",
-      "napkin land --through=8f2a=x --status",
-      "napkin land --ops=a=/../../loot.json --run r1",
-      "napkin land --run=a=b/c --status",
-    ]) {
-      expect(opsBlockReason(command), command).toBeDefined();
-    }
-    for (const command of [
-      "napkin template list",
-      "napkin template read Debugging",
-      "napkin template --json list",
+      "sort --out=/home/user/Goldmine/x <scratch>/a.txt",
       "sort -n notes.md",
+      "git -C /home/user/Goldmine log --out=/tmp/x",
+      "git -C /home/user/Goldmine status",
+      "date --se=2026-01-01",
       "date -Iseconds",
-      "napkin land --ops " +
-        SCRATCH +
-        "/ops.json --run r1 --summary 'distill: fold review / #171'",
-      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --label land",
-      "napkin land --ops=" + SCRATCH + "/ops.json --run r1 --through=8f2a",
-      "napkin land --ops " +
-        SCRATCH +
-        "/ops.json --run r1 --default-branch release/2026",
+      "file --compil x",
+      "cat <scratch>/ops.json",
+      "rm -r -f <scratch>/land",
+      "cp <vault>/a.md <scratch>/a.md",
+      "rg pre <scratch>",
+      "head -1 <scratch>/ops.json",
+    ]) {
+      const expanded = command
+        .replaceAll("<scratch>", SCRATCH)
+        .replaceAll("<vault>", VAULT);
+      expect(opsBlockReason(expanded), expanded).toContain(
+        "the only executable is",
+      );
+    }
+  });
+
+  test("napkin read subcommands, land and the tracked cd still pass", () => {
+    for (const command of [
+      "napkin overview",
+      "napkin read open-source/a.md",
+      "napkin land --status",
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --through 8f2a",
+      "cd " + SCRATCH + " && napkin land --status",
     ]) {
       expect(opsBlockReason(command), command).toBeUndefined();
     }

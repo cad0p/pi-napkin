@@ -1824,6 +1824,24 @@ function commandReason(
   const name = getBasename(ref);
   const args = argumentValues(command);
 
+  if (context.mode === "ops") {
+    // One executable, by construction. Round 4 closed the same class round 1
+    // did: a refusal list of flags inside an allowed binary fails open
+    // (getopt abbreviations, bundles, "=" forms — `sort --out=` wrote a
+    // named file). In ops mode the only program is `napkin`; reads go
+    // through pi's own tools, the model's codemode calls are judged the same
+    // way, and every vault change goes through `napkin land`.
+    if (name === "cd" || name === "pushd") {
+      return directoryChangeReason(name, args);
+    }
+    if (name === "napkin") return napkinReason(args, cwd, context);
+    return (
+      "`" +
+      name +
+      "` is not the ops-mode allow-list: the only executable is `napkin` (read subcommands and `land`), because a flag list inside an allowed binary is the class that kept failing open"
+    );
+  }
+
   if (name === "cd" || name === "pushd") {
     return directoryChangeReason(name, args);
   }
