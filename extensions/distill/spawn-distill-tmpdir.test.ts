@@ -150,6 +150,24 @@ describe("spawnDistill (tmpdir argv-based path, SEC-1)", () => {
     expect(calls[0].args[1]).not.toContain("claude-sonnet-4-5");
   });
 
+  test("prompt opens with the copy-not-yours paragraph (#111)", () => {
+    // Same fence as the worktree prompt: the tmpdir child runs on a fork
+    // of the parent session too, so it must be told the transcript above is
+    // a copy before it is told what the distill is.
+    const { spawnFn, calls } = makeMockSpawn();
+    const tmpDir = spawnDistill(
+      sessionFile,
+      cwd,
+      { enabled: true, intervalMinutes: 60, onShutdown: true },
+      spawnFn,
+    );
+    if (tmpDir) tmpDirs.push(tmpDir);
+
+    const prompt = calls[0].args[6];
+    expect(prompt.split("\n\n")[0]).toMatch(/copy of another live session/i);
+    expect(prompt.split("\n\n")[0]).toMatch(/only task is the distill below/i);
+  });
+
   test("prompt does NOT contain the worktree-isolation prefix (R7-CC-11)", () => {
     // POST-R6-CACHE moved the worktree-isolation framing into
     // `distill-prompt.md`, used only by the worktree spawn path. The
