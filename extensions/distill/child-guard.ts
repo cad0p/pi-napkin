@@ -251,6 +251,12 @@ export const DISTILL_CHILD_VAULT_ENV = "NAPKIN_DISTILL_VAULT";
 export const DISTILL_DEFAULT_BRANCH_ENV = "NAPKIN_DISTILL_DEFAULT_BRANCH";
 /** The distill branch: `<B>` in S4's vault-zone fast-forward merge. */
 export const DISTILL_BRANCH_ENV = "NAPKIN_DISTILL_BRANCH";
+/**
+ * The boundary entry the wrapper pinned for this run (Q6 (e)). The landed
+ * commit's `Distill-Through:` trailer advances the next run's boundary, so
+ * the value is the wrapper's, never the model's.
+ */
+export const DISTILL_THROUGH_ENV = "NAPKIN_DISTILL_THROUGH";
 /** The wrapper's error dir; the refusal witness lands here when it is set. */
 export const DISTILL_ERROR_DIR_ENV = "NAPKIN_DISTILL_ERROR_DIR";
 
@@ -280,6 +286,8 @@ export interface DistillChildFence {
   readonly vaultRoot?: string;
   readonly defaultBranch?: string;
   readonly branch?: string;
+  /** The boundary entry the wrapper pinned for Q6 (e)'s trailer. */
+  readonly throughEntryId?: string;
 }
 
 /** The fence's mode, or the stricter one when a caller names none. */
@@ -339,6 +347,7 @@ export function resolveDistillChildFence(
       vaultRoot: resolvedVault,
       defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
       branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
+      throughEntryId: nonEmpty(env[DISTILL_THROUGH_ENV]),
     };
   }
   return {
@@ -347,6 +356,7 @@ export function resolveDistillChildFence(
     vaultRoot: resolvedWorktree === undefined ? undefined : resolvedVault,
     defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
     branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
+    throughEntryId: nonEmpty(env[DISTILL_THROUGH_ENV]),
   };
 }
 
@@ -788,6 +798,7 @@ interface FenceContext {
   readonly vaultRootReal?: string;
   readonly defaultBranch?: string;
   readonly branch?: string;
+  readonly throughEntryId?: string;
 }
 
 function toContext(fence: DistillChildFence): FenceContext {
@@ -803,6 +814,7 @@ function toContext(fence: DistillChildFence): FenceContext {
         : realpathDeepestAncestor(fence.vaultRoot),
     defaultBranch: fence.defaultBranch,
     branch: fence.branch,
+    throughEntryId: fence.throughEntryId,
   };
 }
 
@@ -1126,6 +1138,23 @@ function napkinLandReason(
         return "`napkin land --explain " + String(value) + "` is not a topic";
       }
       if (inline === undefined) index += 1;
+      continue;
+    }
+    if (flag === "--through") {
+      // Q6 (e): this trailer advances the next run's boundary, so it must be
+      // the wrapper's value (round-3 D4), never the model's.
+      const value = inline ?? rest[index + 1];
+      if (inline === undefined) index += 1;
+      if (context.throughEntryId === undefined) {
+        return "the wrapper named no boundary entry, so `--through` would forge one";
+      }
+      if (value !== context.throughEntryId) {
+        return (
+          "`napkin land --through " +
+          String(value) +
+          "` is not this run's boundary entry"
+        );
+      }
       continue;
     }
     if (NAPKIN_LAND_LABEL_OPTIONS.has(flag)) {

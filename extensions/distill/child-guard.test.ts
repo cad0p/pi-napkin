@@ -65,6 +65,7 @@ const OPS_FENCE: DistillChildFence = {
   mode: "ops",
   writableRoot: SCRATCH,
   vaultRoot: VAULT,
+  throughEntryId: "8f2a",
 };
 
 function opsBlockReason(
@@ -1297,6 +1298,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
       "napkin land --ops " +
         SCRATCH +
         "/ops.json --run distill-abc-1700000000 --through 8f2a",
+      "napkin land --ops=" + SCRATCH + "/ops.json --run r1 --through=8f2a",
       "napkin land --ops " +
         SCRATCH +
         '/ops.json --run r1 --summary "distill: x"',
@@ -1324,6 +1326,10 @@ describe("ops mode — napkin: read subcommands and land only", () => {
       "napkin land --scratch ../elsewhere --status",
       "napkin land --scratch vault-scratch --status",
       "napkin land --run a/b --status",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --through 99ZZZZZZZZ",
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --through",
       "napkin land --vault /other/vault --status",
       "napkin land --ops " + SCRATCH + "/ops.json --frobnicate",
       "napkin land --ops",
