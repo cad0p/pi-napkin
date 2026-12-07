@@ -51,7 +51,12 @@
  * S3. **Bash grammar and executables.** The command is parsed with
  * unbash and walked with @cad0p/unbash-walker. Every node outside a
  * narrow grammar is refused: allowed connectors are `&&`, `||`, `;`, `|`
- * and newline; heredocs and here-strings may feed an allowed command;
+ * and newline. A `Pipeline` may be a `&&` / `||` member: it is judged by
+ * the pipeline rules (`time`, `!`, `|&` and non-command peers are
+ * refused) and every command in it is judged by the allow-list below like
+ * any other, so a pipeline is one shape, not a hole (#180). A subshell or
+ * `{ }` group inside `&&` / `||` stays refused. Heredocs and here-strings
+ * may feed an allowed command;
  * command and process substitution, background (`&`), functions,
  * arithmetic, any `NAME=value` and any `$` expansion in a command word or
  * argument are refused. Allowed executables: `napkin` (subcommand
@@ -121,7 +126,10 @@
  * A1, A3);
  * `--continue`, `--status`, `--json` and `-q` take no value.
  * `--vault` stays refused globally, and no positional may be absolute
- * or climb with `..`.
+ * or climb with `..`. A bare `napkin --help` / `-h`, or a subcommand
+ * whose only argument is `--help` / `-h` (`napkin daily --help`), is
+ * allowed for every subcommand: napkin prints usage and writes nothing.
+ * Any other token alongside the help flag keeps the writer refusal (#180).
  *
  * ## Two modes, chosen by what the wrapper names
  *
@@ -226,7 +234,14 @@ import type {
   ToolCallEvent,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import type { Command, Node, Redirect, Script, Statement } from "unbash";
+import type {
+  Command,
+  Node,
+  Pipeline,
+  Redirect,
+  Script,
+  Statement,
+} from "unbash";
 import { parse } from "unbash";
 
 /**
@@ -576,6 +591,9 @@ const NAPKIN_REFUSED_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 /** The one global flag refused wherever it appears: it opens another vault. */
 const NAPKIN_REFUSED_FLAGS: readonly string[] = ["--vault"];
+
+/** The help flags: napkin prints usage for them and writes nothing. */
+const NAPKIN_HELP_FLAGS: ReadonlySet<string> = new Set(["--help", "-h"]);
 
 /** Read-only text tools: allowed with the option rules patched below. */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -1013,9 +1031,10 @@ function argumentValues(command: Command): string[] {
 
 /**
  * S3 grammar: everything the parser produced must be a Command, or a
- * Pipeline / AndOr over Commands, in the foreground, with no assignment,
- * no expansion in a command word or argument, and no statement-level
- * redirection. Anything else fails closed.
+ * Pipeline / AndOr over Commands (a Pipeline may itself be an AndOr
+ * member), in the foreground, with no assignment, no expansion in a
+ * command word or argument, and no statement-level redirection. Anything
+ * else fails closed.
  */
 function grammarReason(script: Script): string | undefined {
   for (const statement of script.commands) {
@@ -1039,27 +1058,11 @@ function nodeGrammarReason(node: Node): string | undefined {
   switch (node.type) {
     case "Command":
       return commandGrammarReason(node);
-    case "Pipeline": {
-      if (node.time === true) return "`time` pipelines are not allowed";
-      if (node.negated === true) return "`!` pipelines are not allowed";
-      if (node.operators.some((operator) => operator === "|&")) {
-        return "`|&` is not an allowed connector";
-      }
-      for (const peer of node.commands) {
-        const reason =
-          peer.type === "Command"
-            ? commandGrammarReason(peer)
-            : peer.type + " inside a pipeline is outside the allowed grammar";
-        if (reason) return reason;
-      }
-      return undefined;
-    }
+    case "Pipeline":
+      return pipelineGrammarReason(node);
     case "AndOr": {
       for (const member of node.commands) {
-        const reason =
-          member.type === "Command"
-            ? commandGrammarReason(member)
-            : member.type + " inside && / || is outside the allowed grammar";
+        const reason = andOrMemberGrammarReason(member);
         if (reason) return reason;
       }
       return undefined;
@@ -1070,6 +1073,36 @@ function nodeGrammarReason(node: Node): string | undefined {
         " is outside the allowed grammar (only commands, pipelines and && / || / ; are)"
       );
   }
+}
+
+/**
+ * S3: one `&&` / `||` member. A Pipeline is judged by the SAME rules it
+ * gets on its own (#180) — `time`, `!`, `|&` and non-command peers stay
+ * refused — and every command in it still goes through `commandReason`
+ * (`extractAllCommandsFromAST` descends into Pipeline children of an
+ * AndOr), so this widens the connector shape, never the allow-list.
+ */
+function andOrMemberGrammarReason(member: Node): string | undefined {
+  if (member.type === "Command") return commandGrammarReason(member);
+  if (member.type === "Pipeline") return pipelineGrammarReason(member);
+  return member.type + " inside && / || is outside the allowed grammar";
+}
+
+/** S3: the Pipeline arm, shared by a bare pipeline and an AndOr member. */
+function pipelineGrammarReason(node: Pipeline): string | undefined {
+  if (node.time === true) return "`time` pipelines are not allowed";
+  if (node.negated === true) return "`!` pipelines are not allowed";
+  if (node.operators.some((operator) => operator === "|&")) {
+    return "`|&` is not an allowed connector";
+  }
+  for (const peer of node.commands) {
+    const reason =
+      peer.type === "Command"
+        ? commandGrammarReason(peer)
+        : peer.type + " inside a pipeline is outside the allowed grammar";
+    if (reason) return reason;
+  }
+  return undefined;
 }
 
 function commandGrammarReason(command: Command): string | undefined {
@@ -1351,6 +1384,22 @@ function landValueReason(flag: string, value: string): string | undefined {
   return value.startsWith("-") ? "the value starts with '-'" : undefined;
 }
 
+/**
+ * A pure help call: bare `napkin --help` / `-h`, or a subcommand whose
+ * ONLY argument is `--help` / `-h` (#180). Napkin prints the usage and
+ * writes nothing, so a writer subcommand's name is not enough to refuse it.
+ * Any other token alongside keeps every refusal below: `napkin daily
+ * --help today` and `napkin --help daily` stay writer-shaped.
+ */
+function isNapkinHelpOnly(args: readonly string[]): boolean {
+  if (args.length === 1) return NAPKIN_HELP_FLAGS.has(args[0]);
+  return (
+    args.length === 2 &&
+    !args[0].startsWith("-") &&
+    NAPKIN_HELP_FLAGS.has(args[1])
+  );
+}
+
 /** S3: `napkin`, with its subcommand allow-set and path belts. */
 function napkinReason(
   args: readonly string[],
@@ -1367,6 +1416,10 @@ function napkinReason(
       );
     }
   }
+  // #180: help is structure, not a write. `napkin daily --help` and
+  // `napkin --help` print usage; the subcommand allow-sets below then only
+  // ever judge a call that would DO something.
+  if (isNapkinHelpOnly(args)) return undefined;
   const subcommand = args.find((arg) => !arg.startsWith("-"));
   if (subcommand !== undefined && NAPKIN_REFUSED_SUBCOMMANDS.has(subcommand)) {
     return (
