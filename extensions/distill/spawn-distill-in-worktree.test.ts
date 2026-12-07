@@ -18,6 +18,7 @@ import {
   DISTILL_PROMPT_CACHE_KEY_ENV,
   type DistillWorkspace,
   detectDefaultBranch,
+  readRunState,
   resolveCacheRoot,
   runStatePath,
   spawnDistillInWorktree,
@@ -368,6 +369,84 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
   //   - "sweeps a finished merged worktree before spawning the next distill"
   //       → the sweep still runs before every build, but in the helper;
   //         covered by create-workspace.test.ts.
+  test("records the parent's boundary and the resolved cap in the run-state (r3 Q5/Q6)", () => {
+    const { spawnFn } = makeMockSpawn();
+    const state = readRunState(
+      runStatePath(
+        resolveCacheRoot(vault),
+        spawnDistillInWorktree({
+          vault,
+          sessionFile,
+          parentCwd: sessionDir,
+          maxDurationSecs: 600,
+          throughEntryId: "leaf-entry-1",
+          maxParallel: 2,
+          spawnFn,
+        }).workspace.branchName,
+      ),
+    );
+    workspaces.push({
+      worktreePath: state?.worktreePath as string,
+      branchName: state?.branchName as string,
+    });
+    expect(state?.throughEntryId).toBe("leaf-entry-1");
+    expect(state?.maxParallel).toBe(2);
+    // The snapshot is still taken here: the helper verifies the parent's
+    // boundary against exactly these bytes.
+    expect(state?.snapshotBytes).toBe(fs.statSync(sessionFile).size);
+  });
+
+  test("refuses a boundary that is not a session entry id", () => {
+    const { spawnFn } = makeMockSpawn();
+    expect(() =>
+      spawnDistillInWorktree({
+        vault,
+        sessionFile,
+        parentCwd: sessionDir,
+        maxDurationSecs: 600,
+        throughEntryId: "not an id",
+        spawnFn,
+      }),
+    ).toThrow(/throughEntryId/);
+  });
+
+  test("the spawn path runs no git and no full session parse (main-thread cost, #173)", () => {
+    // A git on PATH that records every invocation. The spawn path must not
+    // reach it: the boundary comes from the in-memory leaf, the cap from
+    // config, and everything git-shaped belongs to the detached helper.
+    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "spawn-git-shim-"));
+    const marker = path.join(shimDir, "git-was-called");
+    fs.writeFileSync(
+      path.join(shimDir, "git"),
+      `#!/usr/bin/env bash\ntouch '${marker}'\nexit 127\n`,
+      { mode: 0o755 },
+    );
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${shimDir}:${savedPath ?? ""}`;
+    try {
+      const { spawnFn } = makeMockSpawn();
+      const started = Date.now();
+      const result = spawnDistillInWorktree({
+        vault,
+        sessionFile,
+        parentCwd: sessionDir,
+        maxDurationSecs: 600,
+        throughEntryId: "leaf-entry-2",
+        maxParallel: 4,
+        spawnFn,
+      });
+      workspaces.push(result.workspace);
+      const elapsed = Date.now() - started;
+      expect(fs.existsSync(marker)).toBe(false);
+      // A full session parse or a git call would blow well past this; the
+      // measured production block is 1.7-6.8 ms.
+      expect(elapsed).toBeLessThan(250);
+    } finally {
+      process.env.PATH = savedPath;
+      fs.rmSync(shimDir, { recursive: true, force: true });
+    }
+  });
+
   test("cleans up the new workspace when spawn throws synchronously", () => {
     const throwingSpawn = (() => {
       throw new Error("spawn ENOMEM");

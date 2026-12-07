@@ -248,6 +248,12 @@ export function resolveCacheRoot(vaultContentPath: string): string {
 /** Lifecycle states of one distill run. Append-only schema: readers MUST tolerate unknown fields and unknown future states. */
 export type DistillRunStateName =
   | "queued"
+  /**
+   * Waiting for a per-vault slot or for the same session's previous run
+   * (r3 §9 Q5 (b)). The helper is alive and owns the record; nothing has
+   * been built yet. Both pipelines queue the same way.
+   */
+  | "waiting"
   | "building"
   | "running"
   | "finished"
@@ -328,10 +334,23 @@ export interface DistillRunState {
    * at `worktreePath` instead of a worktree and lands through `napkin land`.
    */
   pipeline?: "ops" | "worktree";
-  /** Ops runs: the last entry of the snapshotted prefix (`Distill-Through`). */
+  /**
+   * The run's boundary (`Distill-Through`), written by the PARENT from its
+   * in-memory session leaf at decision time (r3 §9 Q6 (e)) and verified by
+   * the helper against the snapshotted prefix. Absent on records written
+   * before the claim schema, where the helper derives it from the prefix.
+   */
   throughEntryId?: string;
   /** Ops runs: the previous landed distill of this session's branch. */
   previousDistill?: { commit: string; through: string };
+  /**
+   * Cap on concurrent runs for this vault (`distill.maxParallel`), resolved
+   * by the parent and re-validated by the helper. Absent on records written
+   * before the cap: the helper falls back to the default.
+   */
+  maxParallel?: number;
+  /** ISO-8601 when the helper started waiting for a queue slot. */
+  waitingAt?: string;
 }
 
 /**
@@ -476,7 +495,7 @@ export function validateRunState(state: DistillRunState): string[] {
   };
   need(state.version === 1, `version must be 1 (got ${state.version})`);
   need(
-    ["queued", "building", "running", "finished", "failed"].includes(
+    ["queued", "waiting", "building", "running", "finished", "failed"].includes(
       state.state,
     ),
     `unknown state '${state.state}'`,
@@ -541,6 +560,21 @@ export function validateRunState(state: DistillRunState): string[] {
   need(
     Number.isSafeInteger(state.spawnedByPid) && state.spawnedByPid > 0,
     `spawnedByPid must be a positive integer`,
+  );
+  // The cap decides how many runs a vault may hold at once, so a corrupt
+  // value must not silently mean "unlimited" or "zero".
+  need(
+    state.maxParallel === undefined ||
+      (Number.isSafeInteger(state.maxParallel) &&
+        state.maxParallel >= 1 &&
+        state.maxParallel <= 64),
+    `maxParallel must be an integer in [1, 64]`,
+  );
+  need(
+    state.waitingAt === undefined ||
+      (typeof state.waitingAt === "string" &&
+        !Number.isNaN(Date.parse(state.waitingAt))),
+    `waitingAt must be an ISO-8601 timestamp`,
   );
   // `queuedAt` gates the decision-time filter on session writes: an
   // unparseable value silently turns that filter off, so a wrote-after-the-
@@ -2204,6 +2238,21 @@ export interface SpawnDistillOptions {
    */
   pipeline?: "ops" | "worktree";
   /**
+   * The boundary the run covers (r3 §9 Q6 (e)): the session leaf id the
+   * caller read from its in-memory session manager. The caller MUST read it
+   * before this call (this function stats the session file immediately, so
+   * the leaf is by construction inside the snapshot). The helper treats it
+   * as the run's `Distill-Through` and verifies it against the prefix
+   * instead of re-deriving the boundary from the byte count.
+   */
+  throughEntryId?: string;
+  /**
+   * `distill.maxParallel`, resolved by the caller. Absent means the helper's
+   * default (4). Recorded here because the helper must not read vault
+   * config itself: the parent already did, cheaply, off the same load.
+   */
+  maxParallel?: number;
+  /**
    * Override for the `spawn` function — wired by unit tests to capture calls
    * without actually starting processes. Defaults to the node:child_process
    * export at module load time.
@@ -2295,6 +2344,14 @@ export function spawnDistillInWorktree(
 ): SpawnDistillResult {
   const { vault, sessionFile, parentCwd, model, maxDurationSecs } = opts;
   const pipeline = opts.pipeline === "worktree" ? "worktree" : "ops";
+  if (
+    opts.throughEntryId !== undefined &&
+    !/^[A-Za-z0-9_-]{1,64}$/.test(opts.throughEntryId)
+  ) {
+    throw new DistillError(
+      `throughEntryId is not a session entry id: ${JSON.stringify(opts.throughEntryId)}`,
+    );
+  }
   const spawnFn = opts.spawnFn ?? spawn;
 
   // Cheap pre-spawn validation. These are the same contracts
@@ -2385,6 +2442,10 @@ export function spawnDistillInWorktree(
     spawnedByPid: process.pid,
     ...(sessionInode ? { sessionInode } : {}),
     pipeline,
+    ...(opts.throughEntryId ? { throughEntryId: opts.throughEntryId } : {}),
+    ...(opts.maxParallel !== undefined
+      ? { maxParallel: opts.maxParallel }
+      : {}),
   };
   try {
     // 0700: the cache root holds session-content copies (prefix, fork,

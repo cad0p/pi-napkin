@@ -220,6 +220,7 @@ Or edit `<vault>/.napkin/config.json` directly:
 | `distill.enabled` | `false` | Master switch. When false, nothing auto-distill related happens. |
 | `distill.intervalMinutes` | `60` | Timer interval. |
 | `distill.maxDurationMinutes` | `10` | Maximum wall-clock duration a detached distill subprocess is allowed before the parent's poll loop declares it stuck and force-cleans its worktree. Values `<= 0` or non-finite silently fall back to the 10-minute default so a bad config can't disable the timeout entirely. Lower this for short-session vaults where a 10-minute hang is unacceptable; raise it for vaults with large merge windows or slow providers. |
+| `distill.maxParallel` | `4` | How many distill runs one vault may have in flight at once. Runs past the cap wait in line (FIFO by queue time) inside the detached helper and start when a slot frees; a crashed holder's slot is reclaimed by pid liveness, and a wait longer than the agent budget plus 3 minutes fails as `failed:queue-timeout`. Values are clamped to 1–64. The cap bounds RAM and model spend — landing stays lock-free (`napkin land`'s CAS push). |
 | `distill.pipeline` | `"ops"` | `"ops"`: the run reads the main checkout, writes its note changes as ops into a scratch directory, and `napkin land` commits and pushes them — no worktree (see [Ops pipeline](#ops-pipeline-default)). `"worktree"`: the previous pipeline (a git worktree per run, the agent integrates with git), kept for one release as the fallback while the ops pipeline is on trial (#176). Any other value means `"ops"`. |
 | `distill.onShutdown` | `true` | Also run a final distill at pi shutdown, to capture anything the interval missed. |
 | `distill.model.provider` | `"anthropic"` | Model provider for the distill subprocess. |
@@ -233,6 +234,11 @@ When enabled, on session start the extension:
 2. Sweeps stale distill worktrees left by crashed pi instances (`cleanupStaleWorktrees`). The same conservative sweep also runs immediately before each new distill spawn, so long-lived sessions do not accumulate debris between restarts. A worktree is removed only when its run is finished, its checkout has no uncommitted or untracked output, and its branch head is an ancestor of the default branch; anything else is kept and reported.
 3. Arms a timer (`intervalMinutes`) that spawns a detached `pi -p` subprocess on tick.
 4. On shutdown (unless `distill.onShutdown` is false or the session file is already captured), spawns one final distill.
+
+Two decisions gate a spawn, both off pi's main thread requirements:
+
+- **A claim in the session, confirmed by the vault.** Each spawn appends a hidden `napkin-distill-claim` CustomEntry (`{runId, throughEntryId}`, not in LLM context) to the session the owning pi has open, and the landed commit carries `Distill-Run: <runId>` / `Distill-Through: <entryId>`. The next run starts after the newest claim on the current branch the vault confirms; an unconfirmed claim (no-content, failed) falls back to the previous confirmed one, so nothing is skipped. The auto paths skip the spawn entirely when the only entries after the last claim are pi-napkin's own — which is what makes a reopened, unchanged session stop re-distilling. The claim is read back by a branch walk, so a rewound-away claim never counts. The git check lives in the helper; pi's side is an in-memory `getLeafId`/`getBranch` read.
+- **A cap on concurrency.** `distill.maxParallel` runs per vault (default 4), FIFO, and one run per session at a time — the second run for the same session waits for the first to land, then starts after the boundary the first one recorded.
 
 Each distill subprocess gets its own isolated copy of the vault via `git worktree add`. See [Concurrency](#concurrency) below.
 
@@ -281,6 +287,10 @@ Set `distill.pipeline: "worktree"` to go back to the worktree pipeline described
 
 Running multiple pi sessions against the same vault (for example, autonomous agent fleets spawning many sessions in parallel) or having Obsidian open while a distill is running would race on file writes. pi-napkin uses git worktrees to make this safe.
 
+### At most N runs at a time
+
+`distill.maxParallel` (default 4, clamped 1–64) caps how many runs a vault has in flight. Every run-state request in the per-vault cache root is a queue entry: a run may start when fewer than `maxParallel` live runs are ahead of it in `queuedAt` order and no live run of the same session is ahead of it. The wait happens in the detached build helper — never in pi, so a shutdown distill still returns the shell immediately — and is visible as run-state `waiting`. Liveness is the same pid token the sweep uses (`wrapperPid`/`buildPid`), so a crashed holder never wedges the queue. A run that waits longer than its own agent budget plus three minutes fails as `failed:queue-timeout` with the blocking runs named in the hint. Both pipelines (`ops` and the `worktree` fallback) queue the same way.
+
 ### Worktree per distill
 
 Each auto-distill invocation (interval fire or shutdown) creates its own temporary branch and worktree under `$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<branch-suffix>/` (typically `~/.cache/napkin-distill/…`). pi runs at the **parent session's cwd** (not the worktree) so the system prompt's `Current working directory:` line stays byte-identical to the parent's, preserving prompt-cache hits. Vault writes from the agent's bash tool are routed back to the worktree by a per-distill napkin shim at `<worktree>/.napkin/distill/bin/napkin` that injects `--vault <worktree>` into every napkin invocation. See [Where worktrees live](#where-worktrees-live) for why the worktree dir is external to the vault.
@@ -321,6 +331,7 @@ Known `failed:<reason>` codes:
 | `divergent-history` | After the agent's push, `origin/<default>` and local `<default>` diverged in a way that doesn't look like a fast-forward (unexpected; benign third-party push or — defensively — a force-push). | Inspect `origin/<default>` vs local. If a teammate landed a commit during distill, `git pull --no-rebase` to integrate. |
 | `agent-exit-nonzero` | The agent's `pi -p` invocation exited non-zero with no other diagnostic. | See the error log next to the sidecar for the agent's stderr. |
 | `agent-timeout` | `timeout(1)` killed the agent after `distill.maxDurationMinutes` minutes. | Bump `distill.maxDurationMinutes` if your conversations routinely produce long distills, or check the error log for what the agent was doing when it timed out. |
+| `queue-timeout` | The run waited longer than its agent budget plus three minutes for a distill slot (or for the same session's previous run). The hint names the live runs that were ahead of it. | Check `/distill-status` for stuck runs; raise `distill.maxParallel` if the vault legitimately runs more in parallel, or investigate the holder named in the hint. |
 
 A missing sidecar AND missing error log means the wrapper itself was killed before writing either (SIGKILL, OOM). The JS-side poller surfaces this as "distill terminated abnormally".
 
@@ -502,6 +513,8 @@ The distill wrapper (`extensions/distill/scripts/distill-wrapper.sh`) reads seve
 | `NAPKIN_DISTILL_HALT_AFTER_SHIM=1` | Halt right after the per-distill napkin shim is installed at `<worktree>/.napkin/distill/bin/napkin`. Lets tests inspect the shim contents and PATH injection without the cleanup trap firing. |
 | `NAPKIN_DISTILL_FORCE_CLEANUP=1` | Force the salvage / cleanup path to run unconditionally (even on success). Used to test salvage idempotency. |
 | `NAPKIN_DISTILL_TIMEOUT_KILL_GRACE_SECS=<n>` | Override the `timeout(1) -k` grace window (default 30s) — the delay between SIGTERM and SIGKILL when the agent exceeds `distill.maxDurationMinutes`. Used to keep timeout tests fast. |
+| `NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS=<n>` | Override the queue wait bound (default: `distill.maxDurationMinutes` plus 3 minutes). Used by the queue-timeout test so it does not wait out a real bound. |
+| `NAPKIN_DISTILL_QUEUE_POLL_MS=<n>` | Override the queue poll cadence (default 500 ms). Used by the queue tests so a wait resolves in tens of milliseconds. |
 
 Production never sets any of these. If you find one in your environment by accident, `unset` it and re-run — the wrapper falls back to its normal behaviour automatically.
 

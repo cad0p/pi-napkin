@@ -379,6 +379,12 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     // a NEW run-state request appears (the spawn contract post-#173 —
     // the first request file is never removed by the timeout cleanup,
     // so two files means the second spawn went ahead).
+    //
+    // The session gets a new assistant message first: the claim skip
+    // (r3 §9 Q6 (e)) deliberately suppresses a second run whose session has
+    // no entry after the last claim, and this test is about isRunning, not
+    // about the skip.
+    sm.appendMessage({ role: "assistant", content: "after the timeout" });
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
     expect(countRequestFiles(vault)).toBe(2);
