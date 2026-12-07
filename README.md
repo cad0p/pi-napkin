@@ -220,6 +220,7 @@ Or edit `<vault>/.napkin/config.json` directly:
 | `distill.enabled` | `false` | Master switch. When false, nothing auto-distill related happens. |
 | `distill.intervalMinutes` | `60` | Timer interval. |
 | `distill.maxDurationMinutes` | `10` | Maximum wall-clock duration a detached distill subprocess is allowed before the parent's poll loop declares it stuck and force-cleans its worktree. Values `<= 0` or non-finite silently fall back to the 10-minute default so a bad config can't disable the timeout entirely. Lower this for short-session vaults where a 10-minute hang is unacceptable; raise it for vaults with large merge windows or slow providers. |
+| `distill.pipeline` | `"ops"` | `"ops"`: the run reads the main checkout, writes its note changes as ops into a scratch directory, and `napkin land` commits and pushes them — no worktree (see [Ops pipeline](#ops-pipeline-default)). `"worktree"`: the previous pipeline (a git worktree per run, the agent integrates with git), kept for one release as the fallback while the ops pipeline is on trial (#176). Any other value means `"ops"`. |
 | `distill.onShutdown` | `true` | Also run a final distill at pi shutdown, to capture anything the interval missed. |
 | `distill.model.provider` | `"anthropic"` | Model provider for the distill subprocess. |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model ID. Prefer a cheap, fast model — distill is automated, not interactive. |
@@ -265,6 +266,16 @@ To pause for the current session only (e.g., you're drafting sensitive content y
 ```
 
 Toggles back on with `/distill-auto-this-session on`. State persists across pi restarts of that same session.
+
+## Ops pipeline (default)
+
+Since #176 an auto-distill run creates no worktree. The wrapper's build helper makes a per-run scratch directory at `$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<run>/` holding only the session fork, the run's metadata, a napkin shim and, later, the ops file. The child resumes the forked session at the parent's cwd (prompt-cache parity, unchanged), reads the main checkout with napkin's read commands, and writes its note changes as one ops file (`<scratch>/ops.json`: `create`, `append`, `replace`, `daily`). It then runs `napkin land` (from the bundled `@cad0p/napkin`), which builds two commits from blobs on a fresh `origin/<default>` — (a) `autocommit:` of every uncommitted file in the main checkout, (b) `distill:` with the ops and the trailers `Distill-Run: <run>` and `Distill-Through: <entry id>` — pushes them with a plain push as the compare-and-swap, and fast-forwards the main checkout. A conflict hands the run back to the same agent (`napkin land --explain conflicts`).
+
+The prompt names the boundary by session entry id (the last entry of the snapshot) and the previous distill of this session (the newest `Distill-Through` trailer on the default branch whose entry is on the session's current branch), so the child distills only what is new.
+
+The child fence (`extensions/distill/child-guard.ts`) runs in ops mode: the scratch directory is the only writable root, git is read-only everywhere, and `napkin land` is the only command that changes the vault, with `--run` pinned to the run's id. After the agent exits the wrapper runs a deterministic final land: if the run has not landed and is not blocked on a conflict, it lands the child's ops file (or an empty op list, so commit (a) still lands). Outcomes: `merged-content` (origin carries the run), `merged-local` (no origin), `no-content` (nothing to land), `failed:land-conflict` (a conflict the agent left unresolved; the ops file is copied next to the error log), `failed:land-error`, `failed:land-status`, `failed:napkin-land-missing`, plus the agent-timeout / agent-exit-nonzero codes below.
+
+Set `distill.pipeline: "worktree"` to go back to the worktree pipeline described in the rest of this section for one release. Known residual of that fallback (#176 item 4): its per-flag git refusals fail open on getopt abbreviations (`sort --out=`), bundled short flags and `=` forms; the worktree arm is deleted after the trial week instead of hardened.
 
 ## Concurrency
 

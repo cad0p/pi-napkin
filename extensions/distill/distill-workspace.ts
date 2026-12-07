@@ -322,6 +322,16 @@ export interface DistillRunState {
   autocommit?: string | null;
   /** Short failure description on the failed state. */
   failureReason?: string;
+  /**
+   * Which integration the run uses (#176). Absent on records written before
+   * the switch, which are worktree runs. `ops` builds a scratch directory
+   * at `worktreePath` instead of a worktree and lands through `napkin land`.
+   */
+  pipeline?: "ops" | "worktree";
+  /** Ops runs: the last entry of the snapshotted prefix (`Distill-Through`). */
+  throughEntryId?: string;
+  /** Ops runs: the previous landed distill of this session's branch. */
+  previousDistill?: { commit: string; through: string };
 }
 
 /**
@@ -493,6 +503,18 @@ export function validateRunState(state: DistillRunState): string[] {
   need(
     /^distill\/[0-9a-f]{6,32}-\d{6,}$/.test(state.branchName),
     `branchName '${state.branchName}' does not match the generated shape`,
+  );
+  need(
+    state.pipeline === undefined ||
+      state.pipeline === "ops" ||
+      state.pipeline === "worktree",
+    `pipeline must be "ops" or "worktree" (got ${JSON.stringify(state.pipeline)})`,
+  );
+  need(
+    state.throughEntryId === undefined ||
+      (typeof state.throughEntryId === "string" &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(state.throughEntryId)),
+    `throughEntryId must be an entry id`,
   );
   need(
     Number.isSafeInteger(state.snapshotBytes) && state.snapshotBytes >= 0,
@@ -1536,9 +1558,9 @@ export function sweepStaleWorktrees(
   const listRes = runGit(vaultPath, ["worktree", "list", "--porcelain"]);
   if (listRes.status !== 0) return result;
 
-  const entries = parseWorktreeList(listRes.stdout).filter((e) =>
-    e.branch.startsWith("distill/"),
-  );
+  const allWorktrees = parseWorktreeList(listRes.stdout);
+  const registeredPaths = new Set(allWorktrees.map((e) => e.path));
+  const entries = allWorktrees.filter((e) => e.branch.startsWith("distill/"));
   const defaultBranch = detectDefaultBranch(vaultPath);
 
   for (const entry of entries) {
@@ -1775,6 +1797,25 @@ export function sweepStaleWorktrees(
           }
           continue;
         }
+        // Ops-run scratch directories (#176): plain directories at the path a
+        // worktree would take, never registered with git. A wrapper that is
+        // SIGKILLed skips its trap and leaves one behind. They hold a session
+        // copy and an ops file, never user work (napkin land reads the main
+        // checkout), so the bar is the run-state's: not live, past the grace.
+        if (/^[0-9a-f]{6,32}-\d{6,}$/.test(name)) {
+          const dirPath = path.join(cacheRoot, name);
+          if (
+            !registeredPaths.has(dirPath) &&
+            isReclaimableScratchDir(dirPath, cacheRoot, name, now)
+          ) {
+            try {
+              fs.rmSync(dirPath, { recursive: true, force: true });
+            } catch {
+              // best-effort — retried next sweep
+            }
+          }
+          continue;
+        }
         if (!isState && !isTemp && !isPrefix) continue;
         const filePath = path.join(cacheRoot, name);
         let ageMs = 0;
@@ -1807,6 +1848,35 @@ export function sweepStaleWorktrees(
   }
 
   return result;
+}
+
+/**
+ * True when a directory in the cache root is an ops run's scratch that no
+ * live run owns (#176): no `.git` entry (a worktree whose registration
+ * vanished may still hold commits, and is left to the operator), no live
+ * pid in its run-state or meta.json, and older than the 60-minute grace.
+ */
+function isReclaimableScratchDir(
+  dirPath: string,
+  cacheRoot: string,
+  name: string,
+  now: number,
+): boolean {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (fs.existsSync(path.join(dirPath, ".git"))) return false;
+    if (now - st.mtimeMs < STALE_META_AGE_MS) return false;
+  } catch {
+    return false;
+  }
+  const state = readRunState(path.join(cacheRoot, `${name}.request.json`));
+  if (state && runStateHasLivePid(state)) return false;
+  const meta = readDistillMeta(dirPath);
+  if (meta && !meta.finishedAt && meta.pid > 0 && isPidAlive(meta.pid)) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -2033,6 +2103,12 @@ export interface SpawnDistillOptions {
    */
   maxDurationSecs: number;
   /**
+   * Integration pipeline (#176): `ops` (default) lands through
+   * `napkin land` from a scratch directory; `worktree` is the
+   * one-release fallback (`distill.pipeline: "worktree"`).
+   */
+  pipeline?: "ops" | "worktree";
+  /**
    * Override for the `spawn` function — wired by unit tests to capture calls
    * without actually starting processes. Defaults to the node:child_process
    * export at module load time.
@@ -2123,6 +2199,7 @@ export function spawnDistillInWorktree(
   opts: SpawnDistillOptions,
 ): SpawnDistillResult {
   const { vault, sessionFile, parentCwd, model, maxDurationSecs } = opts;
+  const pipeline = opts.pipeline === "worktree" ? "worktree" : "ops";
   const spawnFn = opts.spawnFn ?? spawn;
 
   // Cheap pre-spawn validation. These are the same contracts
@@ -2212,6 +2289,7 @@ export function spawnDistillInWorktree(
     queuedAt: new Date().toISOString(),
     spawnedByPid: process.pid,
     ...(sessionInode ? { sessionInode } : {}),
+    pipeline,
   };
   try {
     // 0700: the cache root holds session-content copies (prefix, fork,

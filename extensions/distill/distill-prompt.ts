@@ -210,3 +210,110 @@ export function buildDistillPromptFromFile(
 export function buildDistillPrompt(inputs: DistillPromptInputs): string {
   return buildDistillPromptFromFile(DISTILL_PROMPT_PATH, inputs);
 }
+
+/** Absolute path to the ops-pipeline prompt markdown (issue #176). */
+export const DISTILL_OPS_PROMPT_PATH: string = path.join(
+  _here,
+  "distill-prompt-ops.md",
+);
+
+/**
+ * Inputs to {@link buildDistillOpsPrompt}. The ops child writes one ops
+ * file in its scratch directory and lands it with `napkin land`; it never
+ * names a worktree, a branch or a git command (r3 §9 Q1 a', Q2, Q7 c).
+ */
+export interface DistillOpsPromptInputs {
+  /** The run's scratch directory (`NAPKIN_DISTILL_SCRATCH`). */
+  scratchPath: string;
+  /** The main vault the run reads and `napkin land` writes. */
+  vaultPath: string;
+  /** The run id `napkin land --run` takes (the `Distill-Run` trailer). */
+  runId: string;
+  /** The boundary entry the run distills through (`Distill-Through`). */
+  throughEntryId: string;
+  /** The session label commit (a)'s subject names (`--label`). */
+  runLabel: string;
+  /** The previous landed distill of this session's branch, when one exists. */
+  previous?: { commit: string; through: string };
+}
+
+const REQUIRED_OPS_PLACEHOLDERS = [
+  "{{vaultPath}}",
+  "{{throughEntryId}}",
+  "{{previousBoundary}}",
+  "{{scratchPath}}",
+  "{{runId}}",
+  "{{runLabel}}",
+] as const;
+
+/** The sentence that names where the previous distill of this session stopped. */
+export function describePreviousBoundary(
+  previous: DistillOpsPromptInputs["previous"],
+): string {
+  if (previous === undefined) {
+    return "No earlier distill of this session's branch is recorded in the vault, so the whole conversation is in scope.";
+  }
+  return (
+    "The previous distill of this session landed as commit `" +
+    previous.commit.slice(0, 12) +
+    "` through entry `" +
+    previous.through +
+    "`: capture only what happened after that entry. What it captured is already in the vault, so search before you add."
+  );
+}
+
+/** Ops-pipeline counterpart of {@link buildDistillPromptFromFile}. */
+export function buildDistillOpsPromptFromFile(
+  promptPath: string,
+  inputs: DistillOpsPromptInputs,
+): string {
+  validateInput("scratchPath", inputs.scratchPath);
+  validateInput("vaultPath", inputs.vaultPath);
+  validateInput("runId", inputs.runId);
+  validateInput("throughEntryId", inputs.throughEntryId);
+  validateInput("runLabel", inputs.runLabel);
+  if (inputs.previous !== undefined) {
+    validateInput("previous.commit", inputs.previous.commit);
+    validateInput("previous.through", inputs.previous.through);
+  }
+  let template: string;
+  try {
+    template = fs.readFileSync(promptPath, "utf-8");
+  } catch (err) {
+    throw new Error(
+      `buildDistillOpsPrompt: failed to read prompt template at ${promptPath}: ${(err as Error).message}`,
+    );
+  }
+  if (template.length === 0) {
+    throw new Error(
+      `buildDistillOpsPrompt: prompt template at ${promptPath} is empty`,
+    );
+  }
+  for (const placeholder of REQUIRED_OPS_PLACEHOLDERS) {
+    if (!template.includes(placeholder)) {
+      throw new Error(
+        `buildDistillOpsPrompt: prompt template at ${promptPath} is missing required placeholder '${placeholder}'`,
+      );
+    }
+  }
+  // {{previousBoundary}} first: its text is generated here and holds no
+  // placeholder, so substituting it before the rest cannot re-expand.
+  const substitutions: Array<[string, string]> = [
+    ["{{previousBoundary}}", describePreviousBoundary(inputs.previous)],
+    ["{{scratchPath}}", inputs.scratchPath],
+    ["{{vaultPath}}", inputs.vaultPath],
+    ["{{runId}}", inputs.runId],
+    ["{{runLabel}}", inputs.runLabel],
+    ["{{throughEntryId}}", inputs.throughEntryId],
+  ];
+  let result = template;
+  for (const [placeholder, value] of substitutions) {
+    result = result.replaceAll(placeholder, value);
+  }
+  return result;
+}
+
+/** Read the shipped ops prompt and substitute its placeholders. */
+export function buildDistillOpsPrompt(inputs: DistillOpsPromptInputs): string {
+  return buildDistillOpsPromptFromFile(DISTILL_OPS_PROMPT_PATH, inputs);
+}

@@ -1,0 +1,333 @@
+/**
+ * The ops pipeline end to end (issue #176): the wrapper in --request mode,
+ * a real build helper, the real napkin land, a bare origin, and a stub pi
+ * standing in for the child. The stub does what the ops prompt asks (or
+ * fails to), and the assertions read the vault, origin and the cache root,
+ * never the stub's word.
+ */
+
+import type { spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { NAPKIN_MARKER } from "@cad0p/napkin";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { withNapkinOnPath } from "./_test-helpers";
+import { ensureVaultReadyForDistill } from "./auto-setup";
+import {
+  readRunState,
+  resolveCacheRoot,
+  resolveDistillErrorDir,
+  runStatePath,
+  spawnDistillInWorktree,
+} from "./distill-workspace";
+import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
+
+function git(args: string[]): string {
+  const r = spawnSync("git", args, { encoding: "utf-8" });
+  if (r.status !== 0) {
+    throw new Error(
+      `git ${args.join(" ")} failed (rc ${r.status}): ${r.stderr || r.stdout}`,
+    );
+  }
+  return r.stdout.trim();
+}
+
+function makeNoopSpawnFn(): typeof spawn {
+  return (() => {
+    const emitter = new EventEmitter() as EventEmitter & {
+      unref: () => void;
+      pid: number;
+    };
+    emitter.unref = () => {};
+    emitter.pid = 12345;
+    return emitter;
+  }) as unknown as typeof spawn;
+}
+
+function lastEntryId(sessionFile: string): string {
+  const ids = fs
+    .readFileSync(sessionFile, "utf-8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as { type?: string; id?: string })
+    .filter((e) => e.type !== "session" && typeof e.id === "string")
+    .map((e) => e.id as string);
+  return ids[ids.length - 1];
+}
+
+describe("ops pipeline end to end (#176)", () => {
+  let root: string;
+  let vault: string;
+  let origin: string;
+  let sessionDir: string;
+  let sessionFile: string;
+  let stub: string;
+  let probe: string;
+  let savedXdg: string | undefined;
+  let napkinPath: { restore: () => void } | null = null;
+
+  beforeEach(() => {
+    napkinPath = withNapkinOnPath();
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "ops-e2e-"));
+    savedXdg = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = path.join(root, "cache");
+
+    vault = path.join(root, "vault");
+    fs.mkdirSync(vault);
+    git(["-C", vault, "init", "-q", "-b", "main"]);
+    git(["-C", vault, "config", "commit.gpgsign", "false"]);
+    git(["-C", vault, "config", "user.name", "t"]);
+    git(["-C", vault, "config", "user.email", "t@example.com"]);
+    fs.mkdirSync(path.join(vault, NAPKIN_MARKER));
+    fs.writeFileSync(
+      path.join(vault, NAPKIN_MARKER, "config.json"),
+      JSON.stringify({ vault: { root: ".." }, distill: { enabled: true } }),
+    );
+    fs.mkdirSync(path.join(vault, "notes"));
+    fs.writeFileSync(
+      path.join(vault, "notes", "x.md"),
+      "# x\n\n## Log\n\n- one\n",
+    );
+    git(["-C", vault, "add", "-A"]);
+    git(["-C", vault, "commit", "-q", "-m", "seed"]);
+    // A vault that has distilled before: the health check's scaffold
+    // (managed .gitignore block, git config) is already committed, so the
+    // run's own check finds nothing to add.
+    ensureVaultReadyForDistill(
+      { contentPath: vault, configPath: path.join(vault, NAPKIN_MARKER) },
+      "full",
+    );
+    origin = path.join(root, "origin.git");
+    git(["init", "-q", "--bare", "-b", "main", origin]);
+    git(["-C", vault, "remote", "add", "origin", origin]);
+    git(["-C", vault, "push", "-q", "-u", "origin", "main"]);
+
+    sessionDir = path.join(root, "sessions");
+    fs.mkdirSync(sessionDir);
+    const sm = SessionManager.create(root, sessionDir);
+    sm.appendMessage({ role: "user", content: "hello" });
+    sm.appendMessage({ role: "assistant", content: "hi" });
+    sessionFile = sm.getSessionFile() as string;
+
+    stub = path.join(root, "pi-stub.sh");
+    probe = path.join(root, "probe.env");
+  });
+
+  afterEach(() => {
+    napkinPath?.restore();
+    napkinPath = null;
+    if (savedXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = savedXdg;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  /** The stub child: records its environment, then runs `body`. */
+  function writeStub(body: string): void {
+    fs.writeFileSync(
+      stub,
+      [
+        "#!/usr/bin/env bash",
+        "set -u",
+        `env | grep '^NAPKIN_DISTILL_' | sort > ${JSON.stringify(probe)}`,
+        'S="$NAPKIN_DISTILL_SCRATCH"',
+        body,
+        "exit 0",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+  }
+
+  function runDistill(): {
+    status: number | null;
+    outcome: string;
+    runId: string;
+    worktreePath: string;
+    errorDir: string;
+  } {
+    const result = spawnDistillInWorktree({
+      vault,
+      sessionFile,
+      parentCwd: root,
+      maxDurationSecs: 120,
+      pipeline: "ops",
+      spawnFn: makeNoopSpawnFn(),
+    });
+    const cacheRoot = resolveCacheRoot(vault);
+    const stateFile = runStatePath(cacheRoot, result.workspace.branchName);
+    const errorDir = resolveDistillErrorDir(vault);
+    const r = spawnSync(
+      "bash",
+      [
+        DISTILL_WRAPPER_SCRIPT,
+        "--request",
+        stateFile,
+        errorDir,
+        cacheRoot,
+        vault,
+      ],
+      {
+        cwd: root,
+        encoding: "utf-8",
+        timeout: 120_000,
+        env: {
+          ...process.env,
+          NAPKIN_DISTILL_NODE: process.execPath,
+          NAPKIN_DISTILL_PI_BIN: stub,
+        },
+      },
+    );
+    const runId = result.workspace.branchName.slice("distill/".length);
+    const outcomeFile = fs
+      .readdirSync(errorDir)
+      .find((name) => name.endsWith(`-${runId}.outcome`));
+    const outcome = outcomeFile
+      ? fs.readFileSync(path.join(errorDir, outcomeFile), "utf-8")
+      : "";
+    expect(readRunState(stateFile)?.pipeline).toBe("ops");
+    return {
+      status: r.status,
+      outcome,
+      runId,
+      worktreePath: result.workspace.worktreePath,
+      errorDir,
+    };
+  }
+
+  function expectNoWorkspaceLeft(worktreePath: string): void {
+    expect(fs.existsSync(worktreePath)).toBe(false);
+    expect(git(["-C", vault, "worktree", "list", "--porcelain"])).not.toContain(
+      "distill/",
+    );
+    expect(git(["-C", vault, "branch", "--list", "distill/*"])).toBe("");
+  }
+
+  test("the child lands its ops: two commits on origin with both trailers, checkout clean at the tip", () => {
+    // Another session's uncommitted write: commit (a) carries it.
+    fs.writeFileSync(path.join(vault, "notes", "other.md"), "# other\n");
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(vault, "notes", "other.md"), past, past);
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"e2e capture","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- two"}]}
+EOF
+napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" --label stub >/dev/null`);
+
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(run.outcome.split("\n")[0]).toBe("merged-content");
+
+    const tip = git(["--git-dir", origin, "rev-parse", "main"]);
+    expect(git(["--git-dir", origin, "log", "-1", "--format=%s", "main"])).toBe(
+      "distill: e2e capture",
+    );
+    const body = git(["--git-dir", origin, "log", "-1", "--format=%B", "main"]);
+    expect(body).toContain(`Distill-Run: ${run.runId}`);
+    expect(body).toContain(`Distill-Through: ${lastEntryId(sessionFile)}`);
+    expect(
+      git(["--git-dir", origin, "log", "-1", "--format=%s", "main~1"]),
+    ).toMatch(/^autocommit: 1 file written by session/);
+    expect(git(["--git-dir", origin, "show", "main:notes/x.md"])).toContain(
+      "- two",
+    );
+
+    // The checkout is fast-forwarded and clean.
+    expect(git(["-C", vault, "rev-parse", "HEAD"])).toBe(tip);
+    expect(git(["-C", vault, "status", "--porcelain"])).toBe("");
+    expectNoWorkspaceLeft(run.worktreePath);
+
+    // The child ran in ops mode: scratch named, no worktree, run pinned.
+    const env = fs.readFileSync(probe, "utf-8");
+    expect(env).toContain(`NAPKIN_DISTILL_SCRATCH=${run.worktreePath}\n`);
+    expect(env).toContain(`NAPKIN_DISTILL_RUN=${run.runId}\n`);
+    expect(env).toContain(
+      `NAPKIN_DISTILL_THROUGH=${lastEntryId(sessionFile)}\n`,
+    );
+    expect(env).not.toContain("NAPKIN_DISTILL_WORKTREE=");
+    expect(env).not.toContain("NAPKIN_DISTILL_BRANCH=");
+  }, 120_000);
+
+  test("ops written but not landed: the wrapper's final land lands them", () => {
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"left for the wrapper","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- wrapper landed this"}]}
+EOF`);
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(run.outcome.split("\n")[0]).toBe("merged-content");
+    const body = git(["--git-dir", origin, "log", "-1", "--format=%B", "main"]);
+    expect(body).toContain("distill: left for the wrapper");
+    expect(body).toContain(`Distill-Run: ${run.runId}`);
+    expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+
+  test("nothing to capture on a clean checkout: no-content, nothing pushed", () => {
+    const before = git(["--git-dir", origin, "rev-parse", "main"]);
+    writeStub(":");
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(run.outcome.split("\n")[0]).toBe("no-content");
+    expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
+    expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+
+  test("a conflict the child leaves unresolved fails as land-conflict and keeps the ops file", () => {
+    const before = git(["--git-dir", origin, "rev-parse", "main"]);
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"stale anchor","ops":[{"op":"replace","path":"notes/x.md","old":"- gone","new":"- new"}]}
+EOF
+napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" >/dev/null 2>&1 || true`);
+    const run = runDistill();
+    expect(run.status).toBe(1);
+    expect(run.outcome.split("\n")[0]).toBe("failed:land-conflict");
+    expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
+    const kept = fs
+      .readdirSync(run.errorDir)
+      .find((name) => name.endsWith(`-${run.runId}.ops.json`));
+    expect(kept).toBeDefined();
+    expect(
+      fs.readFileSync(path.join(run.errorDir, kept as string), "utf-8"),
+    ).toContain("stale anchor");
+    expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+
+  test("a local commit origin lacks is pushed before the run, so the checkout ends at the tip", () => {
+    fs.writeFileSync(path.join(vault, "notes", "local.md"), "# local\n");
+    git(["-C", vault, "add", "notes/local.md"]);
+    git(["-C", vault, "commit", "-q", "-m", "local only"]);
+    const local = git(["-C", vault, "rev-parse", "HEAD"]);
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"after local","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- after"}]}
+EOF`);
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(run.outcome.split("\n")[0]).toBe("merged-content");
+    const tip = git(["--git-dir", origin, "rev-parse", "main"]);
+    expect(
+      spawnSync("git", [
+        "--git-dir",
+        origin,
+        "merge-base",
+        "--is-ancestor",
+        local,
+        tip,
+      ]).status,
+    ).toBe(0);
+    expect(git(["-C", vault, "rev-parse", "HEAD"])).toBe(tip);
+  }, 120_000);
+
+  test("a crashed child lands nothing and fails loudly", () => {
+    const before = git(["--git-dir", origin, "rev-parse", "main"]);
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"half done","ops":[{"op":"append","path":"notes/x.md","text":"- half"}]}
+EOF
+exit 3`);
+    const run = runDistill();
+    expect(run.status).toBe(1);
+    expect(run.outcome.split("\n")[0]).toBe("failed:agent-exit-nonzero");
+    expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
+    expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+});

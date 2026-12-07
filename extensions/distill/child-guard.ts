@@ -257,6 +257,12 @@ export const DISTILL_BRANCH_ENV = "NAPKIN_DISTILL_BRANCH";
  * the value is the wrapper's, never the model's.
  */
 export const DISTILL_THROUGH_ENV = "NAPKIN_DISTILL_THROUGH";
+/**
+ * The run id the wrapper pinned (#176). It names the `Distill-Run`
+ * trailer the wrapper looks for to tell a landed run from one that still
+ * needs its final land, so a land under another id would be landed twice.
+ */
+export const DISTILL_RUN_ENV = "NAPKIN_DISTILL_RUN";
 /** The wrapper's error dir; the refusal witness lands here when it is set. */
 export const DISTILL_ERROR_DIR_ENV = "NAPKIN_DISTILL_ERROR_DIR";
 
@@ -288,6 +294,8 @@ export interface DistillChildFence {
   readonly branch?: string;
   /** The boundary entry the wrapper pinned for Q6 (e)'s trailer. */
   readonly throughEntryId?: string;
+  /** The run id the wrapper pinned for the `Distill-Run` trailer (#176). */
+  readonly runId?: string;
   /** Why the named writable root is unusable; every write then fails closed. */
   readonly writableRootRefusal?: string;
 }
@@ -371,6 +379,7 @@ export function resolveDistillChildFence(
       defaultBranch: nonEmpty(env[DISTILL_DEFAULT_BRANCH_ENV]),
       branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
       throughEntryId: nonEmpty(env[DISTILL_THROUGH_ENV]),
+      runId: nonEmpty(env[DISTILL_RUN_ENV]),
     };
   }
   return {
@@ -481,6 +490,19 @@ const NAPKIN_LAND_SWITCHES: ReadonlySet<string> = new Set([
   "--help",
   "-h",
 ]);
+
+/**
+ * Every option the fence lets through to `napkin land`, for the contract
+ * test (#176 item 5): each must appear in `napkin land --help` or in
+ * napkin's global options, so a flag renamed in napkin fails CI here
+ * instead of failing a run.
+ */
+export const NAPKIN_LAND_ALLOWED_OPTIONS: readonly string[] = [
+  ...NAPKIN_LAND_PATH_OPTIONS,
+  ...NAPKIN_LAND_LABEL_OPTIONS,
+  ...NAPKIN_LAND_SWITCHES,
+  "--explain",
+];
 
 /** The progressive-disclosure topics land's own help accepts. */
 const NAPKIN_LAND_HELP_TOPIC = /^[a-z][a-z-]{0,31}$/;
@@ -855,6 +877,7 @@ interface FenceContext {
   readonly defaultBranch?: string;
   readonly branch?: string;
   readonly throughEntryId?: string;
+  readonly runId?: string;
   readonly writableRootRefusal?: string;
 }
 
@@ -872,6 +895,7 @@ function toContext(fence: DistillChildFence): FenceContext {
     defaultBranch: fence.defaultBranch,
     branch: fence.branch,
     throughEntryId: fence.throughEntryId,
+    runId: fence.runId,
     writableRootRefusal: fence.writableRootRefusal,
   };
 }
@@ -1222,6 +1246,16 @@ function napkinLandReason(
           String(value) +
           "` is not this run's boundary entry"
         );
+      }
+      continue;
+    }
+    if (flag === "--run" && context.runId !== undefined) {
+      // #176: the wrapper finds a landed run by its Distill-Run trailer; a
+      // land under another id would be missed and landed a second time.
+      const value = inline ?? rest[index + 1];
+      if (inline === undefined) index += 1;
+      if (value !== context.runId) {
+        return "`napkin land --run " + String(value) + "` is not this run's id";
       }
       continue;
     }

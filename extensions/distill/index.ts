@@ -47,6 +47,7 @@ import {
   surfaceDistillFailureLedger,
   surfaceHealthFindings,
 } from "./health-notify";
+import { resolveDistillPipeline } from "./ops-run";
 import { isAutoDistillEligible } from "./session-eligibility";
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
@@ -99,6 +100,14 @@ export interface DistillConfig {
    */
   onShutdown: boolean;
   model?: { provider: string; id: string };
+  /**
+   * How a distill lands (#176). `"ops"` (the default): the child writes
+   * note ops in a scratch directory and `napkin land` commits and pushes
+   * them — no worktree. `"worktree"`: the previous pipeline (a git
+   * worktree per run, the agent runs git), kept for one release as the
+   * fallback while the ops pipeline is on trial.
+   */
+  pipeline?: "ops" | "worktree";
 }
 
 export interface VaultConfig {
@@ -1065,6 +1074,7 @@ export default function (pi: ExtensionAPI) {
               parentCwd: ctx.cwd,
               maxDurationSecs: getMaxDistillDurationSecs(config),
               model: modelStr,
+              pipeline: resolveDistillPipeline(config.pipeline),
             });
             // Mark this size as "spawned" so if the parent re-enters shutdown
             // (unlikely but possible with session switch), we don't duplicate.
@@ -1875,6 +1885,7 @@ export default function (pi: ExtensionAPI) {
         parentCwd: c.cwd,
         maxDurationSecs: getMaxDistillDurationSecs(config),
         model: modelStr,
+        pipeline: resolveDistillPipeline(config.pipeline),
       });
       // startSha is unknown at spawn time now — the helper records it in
       // the run-state file once the worktree exists. The completion
