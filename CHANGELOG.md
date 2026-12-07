@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Integrate against origin inside the worktree + two-commit session autocommit ([#170](https://github.com/cad0p/pi-napkin/pull/170))
 - *(distill)* Non-blocking distill spawn (closes #173)
 - *(distill)* A distill child cannot act as the session it distills (closes #111)
+- *(distill)* Fence allows a pipeline inside && / || and napkin <cmd> --help; ops prompt names napkin as the only executable (closes #180)
 
 ### 💼 Other
 
