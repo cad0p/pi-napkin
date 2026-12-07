@@ -506,3 +506,21 @@ describe("distill-prompt.md — shipped artifact is unmodified by tests (CI-A-5)
     expect(currentHash).toBe(expectedHash);
   });
 });
+
+describe("distill-prompt-ops.md — bash shape matches the ops fence (#180)", () => {
+  test("tells the child napkin is the only executable and not to pipe into text tools", async () => {
+    const { buildDistillOpsPrompt } = await import("./distill-prompt");
+    const prompt = buildDistillOpsPrompt({
+      scratchPath: "/data/x/scratch",
+      vaultPath: "/data/x/vault",
+      runId: "abc123-1796670993",
+      throughEntryId: "c835ffe6",
+      runLabel: "01a25185",
+    });
+    expect(prompt).toContain(
+      "`napkin` is the only executable this run may start",
+    );
+    expect(prompt).toMatch(/do not pipe its output into `grep`, `head`/);
+    expect(prompt).toContain("the `grep`, `find` and `read` tools");
+  });
+});

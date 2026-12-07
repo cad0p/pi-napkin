@@ -826,6 +826,101 @@ describe("S3 — napkin, the file commands and the read-only tools", () => {
   });
 });
 
+describe("S3 — a pipeline inside && / || is judged by the pipeline rules (#180)", () => {
+  // The 2026-12-07 ops run wrote these lines to child-refusals.log with
+  // "Pipeline inside && / ||". In worktree mode every command in them is on
+  // that mode's allow-list, so only the grammar refused them.
+  test("the run's refused shapes are allowed once a pipeline is an AndOr member", () => {
+    for (const command of [
+      "cd " +
+        VAULT +
+        " && napkin search \"goldmine-sync stale tree checkout diverged\" 2>&1 | grep '^\\*\\*' | head -12",
+      "cd " +
+        VAULT +
+        " && napkin search \"napkin land LFS clean filter\" 2>&1 | grep '^\\*\\*' | head -8",
+      "cd " + VAULT + " && napkin outline open-source/a.md 2>&1 | head -20",
+      "cd " +
+        VAULT +
+        " && napkin template list 2>&1 | head -20; ls " +
+        WORKTREE +
+        " | tail -2",
+    ]) {
+      expect(blockReason(command), command).toBeUndefined();
+    }
+    expect(
+      opsBlockReason(
+        "cd " + VAULT + " && napkin overview | napkin read _about.md",
+      ),
+    ).toBeUndefined();
+  });
+
+  test("the per-command allow-list still judges every peer of the pipeline", () => {
+    // First peer in ops mode: a writer is a writer inside a pipeline, and a
+    // text tool is still not an ops executable.
+    expect(
+      opsBlockReason("cd " + VAULT + " && napkin append x | cat"),
+    ).toContain("only writer is `napkin land`");
+    expect(opsBlockReason("cd " + VAULT + " && rm -rf x | cat")).toContain(
+      "the only executable is",
+    );
+    expect(
+      opsBlockReason("cd " + VAULT + " && napkin search x | head -8"),
+    ).toContain("the only executable is");
+    // Worktree mode: the path rule judges the first, the middle and the
+    // last peer of a pipeline that sits inside an && list.
+    for (const command of [
+      "cd " + VAULT + " && rm -f x | cat",
+      "cd " +
+        WORKTREE +
+        " && napkin search x | rm -f " +
+        VAULT +
+        "/x | head -8",
+      "cd " +
+        WORKTREE +
+        " && napkin search x | head -8 | rm -f " +
+        VAULT +
+        "/x",
+      "cd " +
+        WORKTREE +
+        " && napkin search x | head -8 || rm -f " +
+        VAULT +
+        "/x",
+    ]) {
+      expect(blockReason(command), command).toContain("outside the");
+    }
+    expect(
+      blockReason(
+        "cd " + WORKTREE + " && napkin search x | head -8 || napkin read a.md",
+      ),
+    ).toBeUndefined();
+  });
+
+  test("subshells, brace groups and the pipeline-only refusals stay closed in &&", () => {
+    for (const command of [
+      "cd " + WORKTREE + " && (napkin search x | head -8)",
+      "cd " + WORKTREE + " && { napkin search x | head -8; }",
+      "cd " + WORKTREE + " && time napkin search x | head -8",
+      "cd " + WORKTREE + " && ! napkin search x | head -8",
+      "cd " + WORKTREE + " && napkin search x 2>&1 |& head -8",
+      "cd " + WORKTREE + " && rm -rf x | cat",
+    ]) {
+      expect(blockReason(command), command).toBeDefined();
+    }
+    expect(blockReason("cd " + WORKTREE + " && (napkin search x)")).toContain(
+      "inside && / ||",
+    );
+    expect(
+      blockReason("cd " + WORKTREE + " && time napkin search x"),
+    ).toContain("`time` pipelines are not allowed");
+    expect(blockReason("cd " + WORKTREE + " && ! napkin search x")).toContain(
+      "`!` pipelines are not allowed",
+    );
+    expect(
+      blockReason("cd " + WORKTREE + " && napkin search x |& head -8"),
+    ).toContain("`|&` is not an allowed connector");
+  });
+});
+
 describe("item 6 — the rendered prompt's own commands pass", () => {
   /**
    * The prompt documents commands with placeholders. Substitute the ones a
@@ -1311,6 +1406,38 @@ describe("ops mode — napkin: read subcommands and land only", () => {
       expect(reason, command).toBeDefined();
       expect(reason).toContain("only writer is `napkin land`");
     }
+  });
+
+  test("help is structure: napkin --help and <subcommand> --help alone are allowed (#180)", () => {
+    for (const command of [
+      "napkin --help",
+      "napkin -h",
+      "napkin daily --help",
+      "napkin daily -h",
+      "napkin append --help",
+      "napkin create -h",
+      "napkin config --help",
+      "cd " + VAULT + " && napkin daily --help",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+    // Anything alongside the help flag keeps the writer refusal: only the
+    // two-token shape prints usage and nothing else.
+    for (const command of [
+      "napkin daily --help today",
+      "napkin daily today --help",
+      "napkin append --help --content x",
+      "napkin daily --help --json",
+      "napkin --help daily",
+      "napkin -h daily",
+      "napkin --vault /other/vault --help",
+    ]) {
+      const reason = opsBlockReason(command);
+      expect(reason, command).toBeDefined();
+    }
+    expect(opsBlockReason("napkin daily --help today")).toContain(
+      "only writer is `napkin land`",
+    );
   });
 
   test("napkin land is allowed with its own flags, including --help topics", () => {
