@@ -110,20 +110,30 @@
  * am, rebase, commit-tree, pull and any alias.
  *
  * S3a. **napkin.** Ops mode allows the read subcommands (`overview`,
- * `search`, `read`, `outline`, `template`, `vault`) and **`land`
- * only**. `create`, `append`, `prepend`, `move`, `rename`,
- * `delete`, `daily`, `tag`, `property`, `task`, `link`, `file`
- * are refused: the only path that changes the vault is `napkin land`
- * (Q7's precondition), and a child that could `napkin append` would
- * bypass the CAS push that makes landing safe. `land`'s `--ops` must
- * resolve inside W, and so must `--scratch`; `--run` and `--through`
- * must equal the wrapper's values (NAPKIN_DISTILL_RUN,
- * NAPKIN_DISTILL_THROUGH); `--summary` and `--label` must be label-shaped
- * (no path, no newline). `--origin`, `--default-branch` and
- * `--skip-recent-seconds` are refused: the wrapper pins the remote and the
- * branch through the environment, and the recent-write window is what
- * keeps another session's half-written note out of commit (a) (#179 review
- * A1, A3);
+ * `search`, `read`, `outline`, `template <list|read>`, `vault`),
+ * the read-only `file` namespace (`file <info|list|folder|folders|
+ * outline|wordcount> ...`) and `daily`'s two read verbs (`daily
+ * path`, `daily read`) — #183, the two calls a real ops run lost — and
+ * nothing else but **`land`**. `file` earns the whole namespace because
+ * napkin 0.14.0-20261205.0 has no verb under it that writes and none of
+ * those six takes a flag that writes; `daily` earns only those two verbs,
+ * because `today` creates today's note and `append`/`prepend` write it,
+ * and a bare `napkin daily` is refused with them: without a verb it only
+ * prints usage, but "no verb" stays out of the allow-set instead of being
+ * guessed at. `create`, `append`, `prepend`, `move`, `rename`,
+ * `delete`, `tag`, `property`, `task`, `link`, any other `file`
+ * verb (`file move`, an unknown one: fail closed) and `daily
+ * today|append|prepend` are refused: the only path that changes the vault
+ * is `napkin land` (Q7's precondition), and a child that could `napkin
+ * append` would bypass the CAS push that makes landing safe.
+ * `land`'s `--ops` must resolve inside W, and so must `--scratch`;
+ * `--run` and `--through` must equal the wrapper's values
+ * (NAPKIN_DISTILL_RUN, NAPKIN_DISTILL_THROUGH); `--summary` and `--label`
+ * must be label-shaped (no path, no newline). `--origin`,
+ * `--default-branch` and `--skip-recent-seconds` are refused: the wrapper
+ * pins the remote and the branch through the environment, and the
+ * recent-write window is what keeps another session's half-written note
+ * out of commit (a) (#179 review A1, A3);
  * `--continue`, `--status`, `--json` and `-q` take no value.
  * `--vault` stays refused globally, and no positional may be absolute
  * or climb with `..`. A bare `napkin --help` / `-h`, or a subcommand
@@ -495,6 +505,20 @@ const NAPKIN_READ_SUBCOMMANDS: ReadonlySet<string> = new Set([
  */
 const NAPKIN_READ_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
   template: new Set(["list", "read"]),
+};
+
+/**
+ * Ops-mode namespaces: subcommands that read only in some forms and write
+ * in every other one (#183). `file` is read-only as a whole in napkin
+ * 0.14.0-20261205.0 (info, list, folder, folders, outline, wordcount; no
+ * flag on those six writes), and `daily` reads only through `path` and
+ * `read` — `today` creates today's note, `append` and `prepend` write
+ * it. Read in OPS MODE ONLY, so the legacy worktree pipeline keeps the
+ * whole namespace it had and is not narrowed here.
+ */
+const NAPKIN_OPS_READ_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
+  file: new Set(["info", "list", "folder", "folders", "outline", "wordcount"]),
+  daily: new Set(["path", "read"]),
 };
 
 /** The one `napkin` subcommand that may change the vault in ops mode. */
@@ -1400,6 +1424,57 @@ function isNapkinHelpOnly(args: readonly string[]): boolean {
   );
 }
 
+/** S3a's writer sentence: the one thing an ops-mode CLI write is told. */
+function napkinWriterReason(subject: string): string {
+  return (
+    subject +
+    " writes the vault; in a distill run the only writer is `napkin land`"
+  );
+}
+
+/**
+ * S3a (#183): a namespaced read subcommand is allowed only with one of its
+ * read verbs. Every other form keeps the writer reason, so the model is
+ * told what still writes the vault and not only that its call was refused.
+ */
+function napkinOpsReadVerbReason(
+  subcommand: string,
+  verb: string | undefined,
+  verbs: ReadonlySet<string>,
+): string {
+  const readOnly = [...verbs].join("/");
+  if (verb === undefined) {
+    return (
+      "`napkin " +
+      subcommand +
+      "` names no read command; only " +
+      readOnly +
+      " read the vault (every other form writes it), and in a " +
+      "distill run the only writer is `napkin land`"
+    );
+  }
+  if (verb.startsWith("-")) {
+    return (
+      "`napkin " +
+      subcommand +
+      " " +
+      verb +
+      "`: name the read command (" +
+      readOnly +
+      ") before its flags; in a distill run the only writer is `napkin land`"
+    );
+  }
+  return (
+    "`napkin " +
+    subcommand +
+    " " +
+    verb +
+    "` writes the vault; only " +
+    readOnly +
+    " read it, and in a distill run the only writer is `napkin land`"
+  );
+}
+
 /** S3: `napkin`, with its subcommand allow-set and path belts. */
 function napkinReason(
   args: readonly string[],
@@ -1433,12 +1508,17 @@ function napkinReason(
     if (subcommand === NAPKIN_LAND_SUBCOMMAND) {
       return napkinLandReason(args, cwd, context);
     }
-    if (!NAPKIN_READ_SUBCOMMANDS.has(subcommand)) {
-      return (
-        "`napkin " +
-        subcommand +
-        "` writes the vault; in a distill run the only writer is `napkin land`"
-      );
+    const verbs = NAPKIN_OPS_READ_VERBS[subcommand];
+    if (verbs !== undefined) {
+      // #183: the verb must be the token right after the subcommand, never
+      // a flag's value, and an absent verb is refused rather than guessed
+      // at (a bare `napkin daily` is not a read).
+      const verb = args[args.indexOf(subcommand) + 1];
+      if (verb === undefined || !verbs.has(verb)) {
+        return napkinOpsReadVerbReason(subcommand, verb, verbs);
+      }
+    } else if (!NAPKIN_READ_SUBCOMMANDS.has(subcommand)) {
+      return napkinWriterReason("`napkin " + subcommand + "`");
     }
   } else if (!NAPKIN_SUBCOMMANDS.has(subcommand)) {
     return (

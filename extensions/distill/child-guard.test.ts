@@ -1387,6 +1387,91 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
+  // #183: a real ops run lost these two read-only calls (run
+  // f48a2b-1796682246, child-refusals.log at 22:24:28 and 22:24:32 UTC).
+  // `daily path` is how a child locates today's note without creating it,
+  // and `file list --folder <path>` is how it lists a folder now that `ls`
+  // is not in the ops allow-set.
+  test("the two read-only calls the f48a2b run lost are allowed (#183)", () => {
+    for (const command of [
+      "napkin daily path",
+      "napkin file list --folder personal/github/pc-tenant",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+
+  test("every read verb of `napkin file` is allowed in ops mode (#183)", () => {
+    for (const command of [
+      "napkin file info open-source/a.md",
+      "napkin file list",
+      "napkin file list --folder open-source --ext md --total",
+      "napkin file folder open-source",
+      "napkin file folder open-source --info files",
+      "napkin file folders",
+      "napkin file folders --folder open-source --total",
+      "napkin file outline open-source/a.md",
+      "napkin file outline --file open-source/a.md --format json",
+      "napkin file wordcount open-source/a.md",
+      "napkin file wordcount --file open-source/a.md --words",
+      "napkin daily read",
+      "cd " + VAULT + " && napkin file list --folder personal/github/pc-tenant",
+      "cd " + VAULT + " && napkin daily path",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+
+  test("`file` and `daily` writers keep the writer reason in ops mode (#183)", () => {
+    for (const command of [
+      "napkin daily today",
+      "napkin daily append x",
+      "napkin daily prepend x",
+      "napkin daily",
+      "napkin file move a b",
+    ]) {
+      expect(opsBlockReason(command), command).toContain(
+        "only writer is `napkin land`",
+      );
+    }
+  });
+
+  test("an unknown `file` verb and a flag-only namespace stay refused (#183)", () => {
+    for (const command of [
+      "napkin file move a b",
+      "napkin file attach a b",
+      "napkin file",
+      "napkin file --folder list",
+      "napkin daily --json",
+      "napkin daily help",
+      "napkin --vault /x file list",
+      "napkin --vault=/x daily path",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+
+  test("the path belts still judge a namespace's operands (#183)", () => {
+    for (const command of [
+      "napkin file folder /etc",
+      "napkin file list --folder ../elsewhere",
+      "napkin file outline --file /home/user/Goldmine/a.md",
+      "napkin daily read /abs/n.md",
+    ]) {
+      expect(opsBlockReason(command), command).toBeDefined();
+    }
+  });
+
+  test("worktree mode keeps the whole `file` and `daily` namespaces (#183)", () => {
+    for (const command of [
+      "napkin daily today",
+      "napkin daily append --content x",
+      "napkin file move a b",
+    ]) {
+      expect(blockReason(command), command).toBeUndefined();
+    }
+  });
+
   test("every vault-writing subcommand is refused and says land is the writer", () => {
     for (const command of [
       "napkin create new-note",
