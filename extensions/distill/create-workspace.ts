@@ -42,7 +42,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { ensureVaultReadyForDistill } from "./auto-setup";
-import { buildDistillPrompt } from "./distill-prompt";
+import { buildDistillOpsPrompt, buildDistillPrompt } from "./distill-prompt";
 import {
   cleanupDistillWorkspace,
   cleanupStaleWorktrees,
@@ -58,6 +58,12 @@ import {
   transitionRunState,
   validateRunState,
 } from "./distill-workspace";
+import {
+  createDistillScratchDir,
+  findPreviousDistill,
+  readSessionBoundary,
+  resolveBundledNapkinCli,
+} from "./ops-run";
 import { copySessionPrefixStreaming, forEachSessionLine } from "./session-fork";
 import { extractFileOpsFromMessage } from "./session-touched-files";
 
@@ -567,14 +573,27 @@ function build(stateFile: string): void {
         prefixPath,
       );
 
+      // Ops runs (#176) never copy session writes: `napkin land`'s commit
+      // (a) carries every uncommitted file in the main checkout. They read
+      // the boundary from the prefix instead.
+      const ops = req.pipeline === "ops";
+
       // Touched-files extraction — moved out of pi by the decision; the
       // prefix copy parses exactly the entries the parent decided on. A
       // failure here is fatal: an empty extraction would silently strand
       // the session's direct vault writes out of the autocommit.
       step = "touched-files";
-      const touched = extractTouchedFilesFromPrefix(prefixPath);
+      const touched = ops ? [] : extractTouchedFilesFromPrefix(prefixPath);
 
-      step = "worktree";
+      step = "boundary";
+      const boundary = ops ? readSessionBoundary(prefixPath) : undefined;
+      if (ops && boundary?.throughEntryId === undefined) {
+        throw new Error(
+          "the session prefix holds no entry, so the run has no boundary",
+        );
+      }
+
+      step = ops ? "scratch" : "worktree";
       // Ownership is recorded the instant OUR worktree exists. From here on
       // failBuild may roll it back; before here it never touches a path the
       // record merely names (N1).
@@ -586,7 +605,9 @@ function build(stateFile: string): void {
           forkSourceFile: prefixPath,
           branchName: req.branchName,
           pid: wrapperPid,
-          worktreeFactory: createWorkspaceWorktreeForDistill,
+          worktreeFactory: ops
+            ? createDistillScratchDir
+            : createWorkspaceWorktreeForDistill,
         },
       );
 
@@ -612,12 +633,33 @@ function build(stateFile: string): void {
 
       step = "prompt";
       const defaultBranch = detectDefaultBranch(req.vault);
-      const prompt = buildDistillPrompt({
-        worktreePath: ws.worktreePath,
-        vaultPath: req.vault,
-        branchName: req.branchName,
-        defaultBranch,
-      });
+      const throughEntryId = boundary?.throughEntryId;
+      const previousDistill =
+        ops && boundary
+          ? findPreviousDistill({
+              vault: req.vault,
+              defaultBranch,
+              branchIds: boundary.branchIds,
+            })
+          : undefined;
+      const prompt =
+        ops && throughEntryId !== undefined
+          ? buildDistillOpsPrompt({
+              scratchPath: ws.worktreePath,
+              vaultPath: req.vault,
+              runId: req.branchName.slice("distill/".length),
+              throughEntryId,
+              runLabel: req.parentSessionId
+                ? req.parentSessionId.slice(0, 8)
+                : "unknown",
+              previous: previousDistill,
+            })
+          : buildDistillPrompt({
+              worktreePath: ws.worktreePath,
+              vaultPath: req.vault,
+              branchName: req.branchName,
+              defaultBranch,
+            });
       fs.writeFileSync(
         path.join(ws.worktreePath, DISTILL_SUBDIR, "prompt.txt"),
         prompt,
@@ -629,6 +671,8 @@ function build(stateFile: string): void {
         runningAt: isoNow(),
         ...(ws.startSha ? { startSha: ws.startSha } : {}),
         defaultBranch,
+        ...(throughEntryId !== undefined ? { throughEntryId } : {}),
+        ...(previousDistill !== undefined ? { previousDistill } : {}),
       });
     } finally {
       try {
@@ -684,6 +728,19 @@ function emitEnv(stateFile: string): void {
     ["PARENT_CWD", req.parentCwd],
     ["MAX_DURATION_SECS", String(req.maxDurationSecs)],
     ["EXPECTED_CACHE_ROOT", req.cacheRoot],
+    // #176: the pipeline and what the ops child is pinned to. Worktree
+    // runs emit them empty, so the wrapper's `set -u` reads stay defined.
+    ["PIPELINE", req.pipeline === "ops" ? "ops" : "worktree"],
+    ["RUN_ID", req.branchName.slice("distill/".length)],
+    ["THROUGH_ENTRY_ID", req.throughEntryId ?? ""],
+    [
+      "RUN_LABEL",
+      req.parentSessionId ? req.parentSessionId.slice(0, 8) : "unknown",
+    ],
+    [
+      "NAPKIN_CLI",
+      req.pipeline === "ops" ? (resolveBundledNapkinCli() ?? "") : "",
+    ],
   ];
   for (const [key, value] of pairs) {
     process.stdout.write(`${key}=${shq(value)}\n`);

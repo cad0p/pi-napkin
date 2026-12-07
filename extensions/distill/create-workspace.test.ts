@@ -137,6 +137,7 @@ function queueDistillRequest(
   vault: string,
   sessionFile: string,
   parentCwd: string,
+  pipeline: "ops" | "worktree" = "worktree",
 ): {
   stateFile: string;
   branchName: string;
@@ -149,6 +150,7 @@ function queueDistillRequest(
     parentCwd,
     maxDurationSecs: 600,
     spawnFn: makeNoopSpawnFn(),
+    pipeline,
   });
   return {
     stateFile: runStatePath(
@@ -498,5 +500,173 @@ describe("create-workspace build helper (#173)", () => {
     expect(r.status).toBe(75);
     expect(r.stderr).toContain("refusing to build");
     expect(fs.existsSync(req.worktreePath)).toBe(false);
+  }, 60_000);
+});
+
+/** Ids of every entry in a session file, in file order (header excluded). */
+function sessionEntryIds(sessionFile: string): string[] {
+  return fs
+    .readFileSync(sessionFile, "utf-8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as { type?: string; id?: string })
+    .filter((entry) => entry.type !== "session" && typeof entry.id === "string")
+    .map((entry) => entry.id as string);
+}
+
+describe("create-workspace build helper, ops pipeline (#176)", () => {
+  let vault: string;
+  let sessionDir: string;
+  let sessionFile: string;
+  let xdgCacheDir: string;
+  let savedXdgCache: string | undefined;
+  let _napkinPath: { restore: () => void } | undefined;
+
+  beforeEach(() => {
+    savedXdgCache = process.env.XDG_CACHE_HOME;
+    xdgCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "cw-ops-xdg-"));
+    process.env.XDG_CACHE_HOME = xdgCacheDir;
+    _napkinPath = withNapkinOnPath();
+    vault = createVault();
+    sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "cw-ops-session-"));
+    sessionFile = createSeededSessionFile(sessionDir, sessionDir);
+  });
+
+  afterEach(() => {
+    _napkinPath?.restore();
+    fs.rmSync(vault, { recursive: true, force: true });
+    fs.rmSync(sessionDir, { recursive: true, force: true });
+    fs.rmSync(xdgCacheDir, { recursive: true, force: true });
+    if (savedXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = savedXdgCache;
+  });
+
+  test("builds a scratch directory, not a worktree, and pins the boundary", () => {
+    // A direct vault write the session made: an ops run never copies it,
+    // because napkin land's commit (a) carries the main checkout itself.
+    const directFile = path.join(vault, "direct-write.md");
+    fs.writeFileSync(directFile, "# direct\n");
+    appendWriteToolCallMessage(sessionFile, directFile);
+
+    const req = queueDistillRequest(vault, sessionFile, sessionDir, "ops");
+    const r = runBuildHelper(req.stateFile);
+    expect(r.stderr).toBe("");
+    expect(r.status).toBe(0);
+
+    // A plain directory: no .git entry, no registration, no branch.
+    expect(fs.statSync(req.worktreePath).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(req.worktreePath, ".git"))).toBe(false);
+    expect(git(vault, ["worktree", "list", "--porcelain"])).not.toContain(
+      req.worktreePath,
+    );
+    expect(git(vault, ["branch", "--list", "distill/*"])).toBe("");
+    expect(fs.statSync(req.worktreePath).mode & 0o777).toBe(0o700);
+    // Nothing of the vault is copied in.
+    expect(fs.existsSync(path.join(req.worktreePath, "direct-write.md"))).toBe(
+      false,
+    );
+    expect(fs.existsSync(path.join(req.worktreePath, "seed.md"))).toBe(false);
+    expect(fs.existsSync(req.sessionForkPath)).toBe(true);
+
+    // The boundary is the prefix's last entry.
+    const state = readRunState(req.stateFile);
+    const ids = sessionEntryIds(sessionFile);
+    expect(state?.state).toBe("running");
+    expect(state?.pipeline).toBe("ops");
+    expect(state?.throughEntryId).toBe(ids[ids.length - 1]);
+    expect(state?.previousDistill).toBeUndefined();
+
+    // The prompt is the ops prompt: scratch, run id, napkin land, no git.
+    const prompt = fs.readFileSync(
+      path.join(req.worktreePath, NAPKIN_MARKER, "distill", "prompt.txt"),
+      "utf-8",
+    );
+    const runId = req.branchName.slice("distill/".length);
+    expect(prompt).toContain(`${req.worktreePath}/ops.json`);
+    expect(prompt).toContain(`--run ${runId}`);
+    expect(prompt).toContain(`entry \`${ids[ids.length - 1]}\``);
+    expect(prompt).toContain("No earlier distill of this session");
+    expect(prompt).not.toContain("git -C");
+    expect(prompt).not.toContain("{{");
+  }, 60_000);
+
+  test("names the previous landed distill of this session's branch", () => {
+    const ids = sessionEntryIds(sessionFile);
+    const earlier = ids[0];
+    git(vault, [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "distill: earlier",
+      "-m",
+      `Distill-Run: abc123-1700000000\nDistill-Through: ${earlier}`,
+    ]);
+    // A newer distill of ANOTHER session: its boundary is not on this
+    // session's branch, so it must not be taken for this one's.
+    git(vault, [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "distill: other session",
+      "-m",
+      "Distill-Run: def456-1700000001\nDistill-Through: ffffffff",
+    ]);
+    const earlierSha = git(vault, ["rev-parse", "HEAD~1"]);
+
+    const req = queueDistillRequest(vault, sessionFile, sessionDir, "ops");
+    const r = runBuildHelper(req.stateFile);
+    expect(r.status).toBe(0);
+
+    const state = readRunState(req.stateFile);
+    expect(state?.previousDistill).toEqual({
+      commit: earlierSha,
+      through: earlier,
+    });
+    const prompt = fs.readFileSync(
+      path.join(req.worktreePath, NAPKIN_MARKER, "distill", "prompt.txt"),
+      "utf-8",
+    );
+    expect(prompt).toContain(earlierSha.slice(0, 12));
+    expect(prompt).toContain(`through entry \`${earlier}\``);
+  }, 60_000);
+
+  test("emit-env names the pipeline, the pins and a napkin CLI that has land", () => {
+    const req = queueDistillRequest(vault, sessionFile, sessionDir, "ops");
+    expect(runBuildHelper(req.stateFile).status).toBe(0);
+    const env = spawnSync(TSX_BIN, [HELPER_TS, "--emit-env", req.stateFile], {
+      encoding: "utf-8",
+      timeout: 60_000,
+    });
+    expect(env.status).toBe(0);
+    const pairs = new Map<string, string>();
+    for (const line of env.stdout.split("\n")) {
+      const at = line.indexOf("=");
+      if (at > 0) {
+        // shq single-quotes every value; strip one level for the check.
+        pairs.set(line.slice(0, at), line.slice(at + 1).replace(/^'|'$/g, ""));
+      }
+    }
+    const ids = sessionEntryIds(sessionFile);
+    expect(pairs.get("PIPELINE")).toBe("ops");
+    expect(pairs.get("RUN_ID")).toBe(req.branchName.slice("distill/".length));
+    expect(pairs.get("THROUGH_ENTRY_ID")).toBe(ids[ids.length - 1]);
+    const cli = pairs.get("NAPKIN_CLI") ?? "";
+    expect(path.isAbsolute(cli)).toBe(true);
+    const help = spawnSync(process.execPath, [cli, "land", "--help"], {
+      encoding: "utf-8",
+      timeout: 60_000,
+    });
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain("--ops");
   }, 60_000);
 });

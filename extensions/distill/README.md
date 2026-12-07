@@ -10,7 +10,19 @@ Pi extension that automatically distills knowledge from conversations into your 
 4. The model extracts structured notes using your vault's templates
 5. Notes are written directly into the vault
 
-## Integration: origin-first, two commits
+## Ops pipeline (default since #176)
+
+By default a run creates no worktree: a scratch directory under the cache root
+holds the session fork, the run metadata and the child's `ops.json`, and
+`napkin land` (bundled `@cad0p/napkin`) commits (a) every uncommitted file in
+the main checkout and (b) the ops, with `Distill-Run` / `Distill-Through`
+trailers, on a fresh origin tip, then pushes as a compare-and-swap. The child
+never runs git and never writes the vault; the wrapper finishes with a
+deterministic land when the child did not. The prompt is
+`distill-prompt-ops.md`. `distill.pipeline: "worktree"` selects the pipeline
+below for one release as the trial fallback.
+
+## Integration (worktree fallback): origin-first, two commits
 
 Distill is also the session's autocommit path, with a clean split between the
 two kinds of work:
@@ -103,6 +115,7 @@ All distill settings live in `.napkin/config.json` under the `distill` key:
 | `distill.intervalMinutes` | `60` | How often to check for new content |
 | `distill.model.provider` | `"anthropic"` | LLM provider |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model for distillation |
+| `distill.pipeline` | `"ops"` | `"ops"` (scratch dir + `napkin land`) or `"worktree"` (the one-release fallback) |
 
 
 ## Manual trigger

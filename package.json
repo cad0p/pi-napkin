@@ -40,6 +40,7 @@
     "!extensions/**/_test-helpers.ts",
     "extensions/**/scripts/**",
     "extensions/distill/distill-prompt.md",
+    "extensions/distill/distill-prompt-ops.md",
     "extensions/**/README.md",
     "!extensions/**/test-fixtures/**",
     "dist/steering",
@@ -63,6 +64,7 @@
     "lint": "biome check extensions/",
     "lint:fix": "biome check --write extensions/",
     "typecheck": "tsc --noEmit",
+    "pretest": "node scripts/build-helper.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "verify:e2e": "node --import tsx scripts/verify-e2e.ts"

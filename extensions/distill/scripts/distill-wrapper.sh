@@ -232,6 +232,13 @@ MODEL="${MODEL:-}"
 PARENT_CWD="${PARENT_CWD:-}"
 MAX_DURATION_SECS="${MAX_DURATION_SECS:-}"
 EXPECTED_CACHE_ROOT="${EXPECTED_CACHE_ROOT:-}"
+# #176: the pipeline and the ops run's pins, emitted by the helper in mode
+# B. Mode A (positional) is always the worktree pipeline.
+PIPELINE="${PIPELINE:-worktree}"
+RUN_ID="${RUN_ID:-}"
+THROUGH_ENTRY_ID="${THROUGH_ENTRY_ID:-}"
+RUN_LABEL="${RUN_LABEL:-unknown}"
+NAPKIN_CLI="${NAPKIN_CLI:-}"
 # Set when this wrapper discovers it does NOT own the run (another wrapper
 # already owns the request, or the build helper refused as a non-owner).
 # Everything destructive in the trap is skipped in that case: a losing
@@ -1155,7 +1162,16 @@ cleanup() {
   # `${VAULT:-/}` because mode B may reach the trap before the build
   # populated VAULT (N2).
   cd "${VAULT:-/}" 2>/dev/null || cd /
-  if [ -n "${VAULT:-}" ] && [ -n "${WORKTREE:-}" ] && [ -d "$WORKTREE" ]; then
+  # An ops run has no worktree and no branch (#179 review F10): its scratch
+  # is a plain directory, removed below; no git runs here for it. PIPELINE
+  # arrives with --emit-env, so a mode-B run that fails before the build
+  # finished still runs the worktree teardown below; on a scratch path it
+  # is a no-op (no registration, no branch) — #179 round-2 R5.
+  local is_ops=0
+  if [ "${PIPELINE:-worktree}" = "ops" ]; then
+    is_ops=1
+  fi
+  if [ "$is_ops" -eq 0 ] && [ -n "${VAULT:-}" ] && [ -n "${WORKTREE:-}" ] && [ -d "$WORKTREE" ]; then
     git -C "$VAULT" worktree remove --force "$WORKTREE" 2>/dev/null || true
   fi
   # In production this fires on every exit because the gitignored
@@ -1168,10 +1184,12 @@ cleanup() {
   # path (SEC-A-2 defense-in-depth). Pass EXPECTED_CACHE_ROOT so
   # safe_rm_worktree's descendant check (SEC-2 / CORR-3) verifies the
   # worktree is under the cache root.
-  if [ -n "${WORKTREE:-}" ] && [ -d "$WORKTREE" ]; then
+  # An ops run blocked on a conflict keeps its scratch for --continue
+  # (#179 review A2); the sweep reclaims it after the kept window.
+  if [ -n "${WORKTREE:-}" ] && [ -d "$WORKTREE" ] && [ "${OPS_KEEP_SCRATCH:-0}" != "1" ]; then
     safe_rm_worktree "$WORKTREE" "${EXPECTED_CACHE_ROOT:-}" || true
   fi
-  if [ -n "${VAULT:-}" ]; then
+  if [ "$is_ops" -eq 0 ] && [ -n "${VAULT:-}" ]; then
     # Prune in case the worktree entry is stale but the dir is gone.
     git -C "$VAULT" worktree prune 2>/dev/null || true
     # -D (force) because the distill branch is never marked "merged" (we
@@ -1400,6 +1418,365 @@ fi
 if [ "${NAPKIN_DISTILL_HALT_AFTER_META:-}" = "1" ]; then
   trap - EXIT
   exit 0
+fi
+
+# --- Ops pipeline (issue #176): scratch directory + napkin land ------------
+#
+# r3 §9 Q1 (a'), Q2, Q7 (c), Q10 (a). The helper built a plain scratch
+# directory at $WORKTREE instead of a git worktree: it holds the session
+# fork, meta.json and the shim under .napkin/distill/ (which the fence
+# keeps read-only), and the child's ops file. The child resumes the
+# session at the parent's cwd (cache parity), reads the main vault, writes
+# <scratch>/ops.json and runs `napkin land`, which is the only writer of
+# the vault: commit (a) carries the main checkout's uncommitted files,
+# commit (b) the ops, and the push is the compare-and-swap.
+#
+# After the child exits the wrapper decides from the vault, not from the
+# child's word:
+#   landed   a commit with `Distill-Run: $RUN_ID` is on the default branch
+#            (`napkin land --status --run`) -> merged-content / merged-local
+#   pending  land is blocked on a conflict the child did not resolve
+#            -> failed:land-conflict (the ops file is kept in the error dir)
+#   neither  the wrapper runs the final land itself, deterministically:
+#            the child's ops file when it wrote one, else an empty op list so
+#            commit (a) still lands; `nothing to land` -> no-content.
+# An ops run never reaches the worktree code below this block.
+if [ "$PIPELINE" = "ops" ]; then
+  SCRATCH="$WORKTREE"
+  OPS_FILE="$SCRATCH/ops.json"
+  OPS_INTERNAL_DIR="$SCRATCH/.napkin/distill"
+  # napkin land derives the vault's prefix inside the repo by comparing the
+  # path it is given with git's (physical) top level, so a vault reached
+  # through a symlink (macOS /var -> /private/var, a symlinked home) gets a
+  # bogus prefix and every op misses its path. Hand it the physical path.
+  LAND_VAULT="$(cd "$VAULT" 2>/dev/null && pwd -P)" || LAND_VAULT=""
+  LAND_VAULT="${LAND_VAULT:-$VAULT}"
+  OPS_TIMEOUT_TERM_RC=124
+  OPS_TIMEOUT_KILL_RC=137
+
+  ops_fail() {
+    local reason="$1"
+    local hint="${2:-}"
+    mkdir -p "$ERROR_DIR" 2>/dev/null || true
+    if [ -f "$OPS_FILE" ] && [ ! -L "$OPS_FILE" ]; then
+      local kept="$ERROR_DIR/${TIMESTAMP}-$$-${BRANCH_SHORT}.ops.json"
+      if cp "$OPS_FILE" "$kept" 2>/dev/null; then
+        log_error "the run's ops file is kept at $kept"
+        # First, so a hint that ends in a command stays runnable as written.
+        hint="The ops file is kept at $kept.${hint:+ $hint}"
+      fi
+    fi
+    write_outcome "failed:$reason" "$hint"
+    printf '%s %s branch=%s dangling=none\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "failed:$reason" "$BRANCH" \
+      >> "$FAILURE_SURFACE_PATH" 2>/dev/null || true
+    exit 1
+  }
+
+  if [ -z "$RUN_ID" ] || [ -z "$THROUGH_ENTRY_ID" ]; then
+    log_error "ops run without a run id or a boundary entry (RUN_ID='$RUN_ID' THROUGH_ENTRY_ID='$THROUGH_ENTRY_ID')"
+    ops_fail "ops-setup" "The build helper named no run id or boundary entry; nothing was landed."
+  fi
+
+  # The napkin that lands: the dependency's CLI under pi's own node (the
+  # global napkin may predate `land`), else a PATH napkin that has it.
+  LAND_CMD=()
+  _path_napkin=""
+  if [ -n "$NAPKIN_CLI" ] && [ -f "$NAPKIN_CLI" ]; then
+    LAND_CMD=("$REAL_NODE" "$NAPKIN_CLI")
+  else
+    _path_napkin="$(command -v napkin || true)"
+    case "$_path_napkin" in
+      */.napkin/distill/bin/napkin) _path_napkin="" ;;
+    esac
+    if [ -n "$_path_napkin" ]; then
+      LAND_CMD=("$_path_napkin")
+    fi
+  fi
+  if [ "${#LAND_CMD[@]}" -eq 0 ] || ! "${LAND_CMD[@]}" land --help >/dev/null 2>&1; then
+    log_error "no napkin with 'land' is runnable (NAPKIN_CLI='$NAPKIN_CLI', PATH napkin='$_path_napkin')"
+    log_error "  PATH=$PATH"
+    ops_fail "napkin-land-missing" "No napkin with 'napkin land' was found (pi-napkin's own @cad0p/napkin dependency did not resolve)."
+  fi
+
+  # Pinned for the child and for the wrapper's own land alike: napkin land
+  # reads the boundary, the branch and the scratch from the environment,
+  # and refuses a flag that disagrees with them.
+  export NAPKIN_DISTILL_SCRATCH="$SCRATCH"
+  export NAPKIN_DISTILL_THROUGH="$THROUGH_ENTRY_ID"
+  export NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH"
+  # The remote too (#179 review A1): land refuses an --origin that disagrees
+  # with this, and the wrapper's own status probe reads the same remote, so
+  # a run can never land somewhere the probe does not look.
+  export NAPKIN_DISTILL_ORIGIN="origin"
+
+  # A run blocked on a conflict keeps its scratch (#179 review A2): napkin's
+  # private state names <scratch>/ops.json and <scratch>/land/conflicts/,
+  # and `--continue` needs both. The session fork is dropped (it is the
+  # bulk and nothing resumes it); the marker tells the sweep to keep the
+  # rest for OPS_KEPT_SCRATCH_DAYS days. The hint is the exact command.
+  OPS_KEEP_SCRATCH=0
+  OPS_CONFLICT_HINT=""
+  ops_keep_for_conflict() {
+    OPS_KEEP_SCRATCH=1
+    rm -f "$SESSION_FORK" 2>/dev/null || true
+    mkdir -p "$OPS_INTERNAL_DIR" 2>/dev/null || true
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$OPS_INTERNAL_DIR/kept-for-conflict" 2>/dev/null || true
+    local cmd
+    cmd="$(printf 'NAPKIN_DISTILL_SCRATCH=%q NAPKIN_DISTILL_THROUGH=%q NAPKIN_DISTILL_DEFAULT_BRANCH=%q NAPKIN_DISTILL_ORIGIN=origin' "$SCRATCH" "$THROUGH_ENTRY_ID" "$DEFAULT_BRANCH")"
+    cmd="$cmd$(printf ' %q' "${LAND_CMD[@]}")"
+    cmd="$cmd$(printf ' --vault %q land --ops %q --run %q --through %q --continue' "$LAND_VAULT" "$OPS_FILE" "$RUN_ID" "$THROUGH_ENTRY_ID")"
+    # #179 round-2 R4: promise the kept window only when the marker exists,
+    # and name what to fix by the conflict kind land reported.
+    local keep_note fix_note
+    if [ -f "$OPS_INTERNAL_DIR/kept-for-conflict" ]; then
+      keep_note="The scratch is kept at $SCRATCH for 7 days."
+    else
+      keep_note="The scratch at $SCRATCH could not be marked as kept, so the next sweep may reclaim it after an hour."
+    fi
+    if [ -d "$SCRATCH/land/conflicts" ] && [ -n "$(ls -A "$SCRATCH/land/conflicts" 2>/dev/null)" ]; then
+      fix_note="Read the sides in $SCRATCH/land/conflicts/ and write <path>.resolved there (napkin land --explain conflicts), or fix $OPS_FILE for an ops conflict."
+    else
+      fix_note="Fix the op land named in $OPS_FILE (napkin land --explain conflicts)."
+    fi
+    OPS_CONFLICT_HINT="$keep_note $fix_note Then run: $cmd"
+  }
+
+  ops_land() {
+    "${LAND_CMD[@]}" --vault "$LAND_VAULT" land "$@"
+  }
+
+  if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
+    # The shim routes the child's `napkin` to the same CLI with --vault
+    # pinned: pi runs at the parent's cwd, which need not be in the vault.
+    # It lives under .napkin/distill/, which the fence never lets the child
+    # write.
+    SHIM_DIR="$OPS_INTERNAL_DIR/bin"
+    if ! mkdir -p "$SHIM_DIR"; then
+      log_error "failed to mkdir shim dir: $SHIM_DIR"
+      ops_fail "ops-setup" "The napkin shim could not be installed."
+    fi
+    if ! {
+      printf '#!/usr/bin/env bash\n'
+      printf '# Auto-generated distill napkin shim (ops run): the vault is pinned\n'
+      printf '# and napkin land is the only writer. Removed with the scratch dir.\n'
+      printf 'exec'
+      printf ' %q' "${LAND_CMD[@]}"
+      printf ' --vault %q "$@"\n' "$LAND_VAULT"
+    } > "$SHIM_DIR/napkin" || ! chmod +x "$SHIM_DIR/napkin"; then
+      log_error "failed to write the napkin shim at $SHIM_DIR/napkin"
+      ops_fail "ops-setup" "The napkin shim could not be installed."
+    fi
+    export PATH="$SHIM_DIR:$PATH"
+  fi
+
+  # Testing hooks, same contracts as the worktree path's HALT_AFTER_SHIM
+  # and FORCE_CLEANUP below.
+  if [ "${NAPKIN_DISTILL_HALT_AFTER_SHIM:-}" = "1" ]; then
+    trap - EXIT
+    exit 0
+  fi
+  if [ "${NAPKIN_DISTILL_FORCE_CLEANUP:-}" = "1" ]; then
+    log_error "FORCE_CLEANUP hook fired post-shim-install (test hook); triggering cleanup trap"
+    exit 1
+  fi
+
+  # Local commits origin lacks (the health check's scaffold commit on a
+  # first run, or a commit the vault's own sync has not pushed yet): napkin
+  # land builds on origin's tip and carries uncommitted files only, so a
+  # local branch ahead of origin would be left diverged from the landing.
+  # The worktree pipeline merged the local branch and pushed it with the
+  # distill; the ops run pushes it first, as a plain push (the CAS). A
+  # diverged local branch is left alone: that is the owner's to resolve.
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1 && \
+     git -C "$VAULT" fetch -q origin "$DEFAULT_BRANCH" 2>/dev/null; then
+    _local_tip="$(git -C "$VAULT" rev-parse -q --verify "refs/heads/$DEFAULT_BRANCH" 2>/dev/null || true)"
+    _origin_tip="$(git -C "$VAULT" rev-parse -q --verify "refs/remotes/origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
+    if [ -n "$_local_tip" ] && [ -n "$_origin_tip" ] && \
+       [ "$_local_tip" != "$_origin_tip" ] && \
+       git -C "$VAULT" merge-base --is-ancestor "$_origin_tip" "$_local_tip" 2>/dev/null; then
+      if git -C "$VAULT" push -q origin "refs/heads/$DEFAULT_BRANCH:refs/heads/$DEFAULT_BRANCH" 2>/dev/null; then
+        # A record of what the run published before the agent ran (#179
+        # review A5): every local commit origin lacked, not only a scaffold.
+        log_warning "pushed the local $DEFAULT_BRANCH ahead of origin before the run: $(git -C "$VAULT" log --format=%h "$_origin_tip..$_local_tip" 2>/dev/null | tr '\n' ' ')"
+      else
+        log_warning "the local $DEFAULT_BRANCH is ahead of origin and could not be pushed; the landing will leave the checkout diverged"
+      fi
+    fi
+  fi
+
+  # The tip the run starts from (#179 round-2 R1): a carry-only land is
+  # recognised only on commits past it, so an earlier run's autocommit on a
+  # checkout that was behind origin can never be read as this run's.
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1; then
+    OPS_PRE_TIP="$(git -C "$VAULT" rev-parse -q --verify "refs/remotes/origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
+  else
+    OPS_PRE_TIP="$(git -C "$VAULT" rev-parse -q --verify "refs/heads/$DEFAULT_BRANCH" 2>/dev/null || true)"
+  fi
+  OPS_PRE_TIP="${OPS_PRE_TIP:-$START_SHA}"
+
+  cd "$PARENT_CWD" || ops_fail "parent-cwd-missing" "The parent session's cwd is gone: $PARENT_CWD"
+
+  AGENT_RC=0
+  if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
+    PI_BIN="${NAPKIN_DISTILL_PI_BIN:-pi}"
+    pi_args=(--session "$SESSION_FORK")
+    if [ -n "$MODEL" ]; then
+      pi_args+=(--model "$MODEL")
+    fi
+    pi_args+=(-p "$PROMPT")
+    pi_stderr="$(mktemp -t napkin-distill-pi_stderr.XXXXXX)"
+    # NAPKIN_DISTILL_SCRATCH (exported above) selects the fence's ops mode;
+    # NAPKIN_DISTILL_WORKTREE is never set on an ops run. NAPKIN_DISTILL_RUN
+    # pins `--run`; NAPKIN_DISTILL_ERROR_DIR is where refusals are logged.
+    NAPKIN_DISTILL_NO_RECURSE=1 \
+      NAPKIN_DISTILL_VAULT="$VAULT" \
+      NAPKIN_DISTILL_RUN="$RUN_ID" \
+      NAPKIN_DISTILL_LABEL="$RUN_LABEL" \
+      NAPKIN_DISTILL_ERROR_DIR="$ERROR_DIR" \
+      "$TIMEOUT_BIN" --foreground -k "$TIMEOUT_KILL_GRACE_SECS" "$MAX_DURATION_SECS" \
+        "$PI_BIN" "${pi_args[@]}" > /dev/null 2> "$pi_stderr" || AGENT_RC=$?
+    if [ "$AGENT_RC" -ne 0 ]; then
+      log_error "agent subprocess exited $AGENT_RC; stderr follows:"
+      cat "$pi_stderr" >> "$ERROR_LOG" 2>/dev/null || true
+    fi
+    rm -f "$pi_stderr"
+  fi
+
+  cd "$VAULT" 2>/dev/null || cd /
+
+  ORIGIN_CONFIGURED=0
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1; then
+    ORIGIN_CONFIGURED=1
+  fi
+  ops_landed_class() {
+    if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+      echo "merged-content"
+    else
+      echo "merged-local"
+    fi
+  }
+  ops_tip_ref() {
+    if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+      echo "refs/remotes/origin/$DEFAULT_BRANCH"
+    else
+      echo "refs/heads/$DEFAULT_BRANCH"
+    fi
+  }
+  # A carry-only land (ops that change nothing) ends at commit (a), which
+  # carries no Distill-Run trailer (#179 review F1). It is still this run's
+  # content: recognise it by its subject, which names this session's label,
+  # on the range the run could have landed: past the tip it started from
+  # (#179 round-2 R1). The fence pins --label to RUN_LABEL, so the subject
+  # names this session whichever land made it.
+  ops_carried_since_start() {
+    [ -n "$OPS_PRE_TIP" ] || return 1
+    if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+      git -C "$VAULT" fetch -q origin "$DEFAULT_BRANCH" 2>/dev/null || true
+    fi
+    local label_re
+    label_re="$(printf '%s' "$RUN_LABEL" | sed 's/[^A-Za-z0-9_-]/./g')"
+    git -C "$VAULT" log --format=%s "$OPS_PRE_TIP..$(ops_tip_ref)" 2>/dev/null \
+      | grep -Exq "autocommit: [0-9]+ files? written by session $label_re"
+  }
+  # The landing stands either way, but a checkout that did not reach the
+  # tip is silent otherwise (#179 review F4): land reports it only on the
+  # child's discarded stdout.
+  ops_check_checkout() {
+    local head tip
+    head="$(git -C "$VAULT" rev-parse -q --verify HEAD 2>/dev/null || true)"
+    tip="$(git -C "$VAULT" rev-parse -q --verify "$(ops_tip_ref)" 2>/dev/null || true)"
+    if [ -n "$tip" ] && [ "$head" != "$tip" ]; then
+      log_warning "the vault checkout is at ${head:-?}, not at the landed tip $tip; the landing stands, the checkout needs a fast-forward"
+    fi
+  }
+
+  # landed | pending | none | error, from land's own status for this run.
+  # stderr goes to a scratch file, never straight into $ERROR_LOG: the
+  # error log's existence is the parent's fatal-failure signal.
+  STATUS_ERR="$OPS_INTERNAL_DIR/status.err"
+  STATUS_JSON="$(ops_land --status --run "$RUN_ID" --json 2>"$STATUS_ERR")"
+  STATUS_RC=$?
+  RUN_STATE="error"
+  if [ "$STATUS_RC" -eq 0 ]; then
+    RUN_STATE="$(printf '%s' "$STATUS_JSON" | "$REAL_NODE" -e '
+      let s = "";
+      process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        try {
+          const j = JSON.parse(s);
+          if (j.previous && j.previous.run === process.argv[1]) process.stdout.write("landed");
+          else if (j.pending) process.stdout.write("pending");
+          else process.stdout.write("none");
+        } catch {
+          process.stdout.write("error");
+        }
+      });' "$RUN_ID" 2>/dev/null || echo error)"
+  fi
+
+  case "$RUN_STATE" in
+    landed)
+      if [ "$AGENT_RC" -ne 0 ]; then
+        log_warning "agent exited $AGENT_RC after its land succeeded; the landing stands"
+      fi
+      ops_check_checkout
+      write_outcome "$(ops_landed_class)"
+      exit 0
+      ;;
+    pending)
+      log_error "napkin land is blocked on a conflict for run $RUN_ID; status follows:"
+      printf '%s\n' "$STATUS_JSON" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_keep_for_conflict
+      ops_fail "land-conflict" "$OPS_CONFLICT_HINT"
+      ;;
+    none) : ;;
+    *)
+      log_error "napkin land --status failed (rc $STATUS_RC); refusing to land blind; stderr follows:"
+      cat "$STATUS_ERR" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_fail "land-status" "napkin land --status failed; see the error log."
+      ;;
+  esac
+
+  if [ "$AGENT_RC" -eq "$OPS_TIMEOUT_TERM_RC" ] || [ "$AGENT_RC" -eq "$OPS_TIMEOUT_KILL_RC" ]; then
+    log_error "agent task exceeded ${MAX_DURATION_SECS}s budget; SIGTERM/SIGKILL fired (rc $AGENT_RC)"
+    ops_fail "agent-timeout" "Nothing was landed; the session's vault writes stay in the checkout for the next land."
+  fi
+  if [ "$AGENT_RC" -ne 0 ]; then
+    ops_fail "agent-exit-nonzero" "Nothing was landed; the session's vault writes stay in the checkout for the next land."
+  fi
+
+  # The final land: deterministic, no model. An absent ops file is an
+  # empty op list, so commit (a) still carries the checkout's writes.
+  LAND_OPS="$OPS_FILE"
+  if [ ! -f "$LAND_OPS" ]; then
+    LAND_OPS="$OPS_INTERNAL_DIR/ops.empty.json"
+    if ! { mkdir -p "$OPS_INTERNAL_DIR" && printf '{"version":1,"ops":[]}\n' > "$LAND_OPS"; }; then
+      ops_fail "ops-setup" "The wrapper could not write an empty ops file."
+    fi
+  fi
+  LAND_OUT="$(ops_land --ops "$LAND_OPS" --run "$RUN_ID" --label "$RUN_LABEL" 2>&1)"
+  LAND_RC=$?
+  case "$LAND_RC" in
+    0)
+      if printf '%s\n' "$LAND_OUT" | grep -Eq '^landed [0-9a-f]{7,64}$' || ops_carried_since_start; then
+        ops_check_checkout
+        write_outcome "$(ops_landed_class)"
+      else
+        write_outcome "no-content"
+      fi
+      exit 0
+      ;;
+    13)
+      log_error "the wrapper's final napkin land is blocked on a conflict:"
+      printf '%s\n' "$LAND_OUT" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_keep_for_conflict
+      ops_fail "land-conflict" "$OPS_CONFLICT_HINT"
+      ;;
+    *)
+      log_error "the wrapper's final napkin land failed (rc $LAND_RC):"
+      printf '%s\n' "$LAND_OUT" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_fail "land-error" "napkin land failed; see the error log."
+      ;;
+  esac
 fi
 
 # --- Install per-distill napkin shim that auto-routes to the worktree -------

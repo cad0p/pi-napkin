@@ -495,6 +495,15 @@ describe("runAutoDistill vs runDistill routing (Item 7)", () => {
         .filter((n) => n.startsWith("napkin-distill-")),
     );
 
+    // The detached tmpdir child removes its dir as soon as pi exits; with
+    // the suite's `true` stub that raced this test's readdir and lost on a
+    // busy runner. A stub that lingers keeps the dir for the assertion.
+    const lingering = path.join(tmpdirScratch, "pi-lingers.sh");
+    fs.writeFileSync(lingering, "#!/usr/bin/env bash\nsleep 5\n", {
+      mode: 0o755,
+    });
+    process.env.NAPKIN_DISTILL_PI_BIN = lingering;
+
     // biome-ignore lint/suspicious/noExplicitAny: mock ctx
     await captured.commands.distill.handler("", disabledCtx as any);
 

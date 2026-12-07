@@ -22,6 +22,7 @@
  * `distill-child-fence.test.ts`.
  */
 
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -38,7 +39,9 @@ import {
   DISTILL_CHILD_WORKTREE_BLOCK_REASON,
   DISTILL_CHILD_WORKTREE_ENV,
   DISTILL_DEFAULT_BRANCH_ENV,
+  DISTILL_LABEL_ENV,
   DISTILL_NO_RECURSE_ENV,
+  DISTILL_RUN_ENV,
   type DistillChildFence,
   distillChildGuardHandler,
   evaluateDistillChildCall,
@@ -46,11 +49,13 @@ import {
   formatDistillChildRefusalLine,
   isDistillChild,
   isDistillChildToolAllowed,
+  NAPKIN_LAND_ALLOWED_OPTIONS,
   realpathDeepestAncestor,
   resolveDistillChildFence,
   resolveToCwdLikePi,
 } from "./child-guard";
 import { buildDistillPrompt } from "./distill-prompt";
+import { resolveBundledNapkinCli } from "./ops-run";
 
 /** The parent's cwd: what the child's shell actually runs in (cache parity). */
 const PARENT_CWD = "/home/user";
@@ -230,7 +235,6 @@ describe("tool allow-list — S1", () => {
     "kb_search",
     "kb_read",
     "kb_outline",
-    "napkin_overview",
   ]) {
     test("allows " + name, () => {
       expect(isDistillChildToolAllowed(name)).toBe(true);
@@ -1324,11 +1328,32 @@ describe("ops mode — napkin: read subcommands and land only", () => {
       "napkin land --help",
       "napkin land --help conflicts",
       "napkin land --explain ops",
-      "napkin land --ops " +
-        SCRATCH +
-        "/ops.json --run r1 --skip-recent-seconds 5",
     ]) {
       expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+
+  test("land's remote, branch and recent-write window are the wrapper's, never the child's (#179 A1, A3)", () => {
+    for (const command of [
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --origin upstream",
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --origin=origin",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --default-branch dev",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --default-branch=main",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --skip-recent-seconds 0",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --skip-recent-seconds=0",
+      "napkin land --status --origin upstream",
+    ]) {
+      expect(opsBlockReason(command), command).toMatch(
+        /not an allowed land option/,
+      );
     }
   });
 
@@ -1352,6 +1377,113 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     ]) {
       expect(opsBlockReason(command), command).toBeDefined();
     }
+  });
+
+  test("a pinned run id: --run must name it (#176)", () => {
+    const pinned: DistillChildFence = {
+      ...OPS_FENCE,
+      runId: "abc123-1700000000",
+    };
+    const ops = "napkin land --ops " + SCRATCH + "/ops.json";
+    expect(
+      opsBlockReason(ops + " --run abc123-1700000000", pinned),
+    ).toBeUndefined();
+    expect(
+      opsBlockReason(ops + " --run=abc123-1700000000", pinned),
+    ).toBeUndefined();
+    expect(
+      opsBlockReason(
+        "napkin land --status --run abc123-1700000000 --json",
+        pinned,
+      ),
+    ).toBeUndefined();
+    for (const command of [
+      ops + " --run other-1700000000",
+      ops + " --run=other-1700000000",
+      ops + " --run",
+      "napkin land --status --run abc123-1700000001",
+    ]) {
+      const reason = opsBlockReason(command, pinned);
+      expect(reason, command).toBeDefined();
+    }
+    expect(opsBlockReason(ops + " --run other-1", pinned)).toContain(
+      "is not this run's id",
+    );
+  });
+
+  test("--label is pinned to the wrapper's label and required on a land (#179 round-2 R1)", () => {
+    const pinned: DistillChildFence = {
+      ...OPS_FENCE,
+      runId: "abc123-1700000000",
+      label: "01a25185",
+    };
+    const ops =
+      "napkin land --ops " + SCRATCH + "/ops.json --run abc123-1700000000";
+    expect(opsBlockReason(ops + " --label 01a25185", pinned)).toBeUndefined();
+    expect(opsBlockReason(ops + " --label=01a25185", pinned)).toBeUndefined();
+    // Status, help and --continue do not commit under a new label.
+    for (const command of [
+      "napkin land --status --run abc123-1700000000 --json",
+      "napkin land --explain conflicts",
+      "napkin land --help ops",
+      ops + " --continue",
+    ]) {
+      expect(opsBlockReason(command, pinned), command).toBeUndefined();
+    }
+    expect(opsBlockReason(ops + " --label another-label", pinned)).toContain(
+      "is not this run's label",
+    );
+    expect(opsBlockReason(ops + " --label=x", pinned)).toContain(
+      "is not this run's label",
+    );
+    expect(opsBlockReason(ops, pinned)).toContain("without --label");
+    // No pinned label (an older wrapper): the shape check alone applies.
+    expect(
+      opsBlockReason(ops + " --label anything", {
+        ...OPS_FENCE,
+        runId: "abc123-1700000000",
+      }),
+    ).toBeUndefined();
+    const fence = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: SCRATCH,
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+      [DISTILL_LABEL_ENV]: "01a25185",
+    });
+    expect(fence.label).toBe("01a25185");
+  });
+
+  test("the pinned run id comes from NAPKIN_DISTILL_RUN", () => {
+    const fence = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: SCRATCH,
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+      [DISTILL_RUN_ENV]: "abc123-1700000000",
+    });
+    expect(fence.mode).toBe("ops");
+    expect(fence.runId).toBe("abc123-1700000000");
+  });
+
+  test("contract: every land option the fence allows exists in napkin land (#176 item 5)", () => {
+    const cli = resolveBundledNapkinCli();
+    expect(cli, "the @cad0p/napkin dependency must resolve").toBeDefined();
+    const run = (args: string[]) =>
+      spawnSync(process.execPath, [cli as string, ...args], {
+        encoding: "utf-8",
+        timeout: 60_000,
+      });
+    const land = run(["land", "--help"]);
+    const global = run(["--help"]);
+    expect(land.status).toBe(0);
+    expect(global.status).toBe(0);
+    const optionsOf = (help: string): Set<string> =>
+      new Set(help.match(/(?<![\w-])--?[a-z][a-z-]*/g) ?? []);
+    const known = new Set([
+      ...optionsOf(land.stdout),
+      ...optionsOf(global.stdout),
+    ]);
+    const missing = NAPKIN_LAND_ALLOWED_OPTIONS.filter(
+      (flag) => !known.has(flag),
+    );
+    expect(missing).toEqual([]);
   });
 
   test("--vault and the vault's own state are still refused in ops mode", () => {

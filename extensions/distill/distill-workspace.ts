@@ -322,6 +322,16 @@ export interface DistillRunState {
   autocommit?: string | null;
   /** Short failure description on the failed state. */
   failureReason?: string;
+  /**
+   * Which integration the run uses (#176). Absent on records written before
+   * the switch, which are worktree runs. `ops` builds a scratch directory
+   * at `worktreePath` instead of a worktree and lands through `napkin land`.
+   */
+  pipeline?: "ops" | "worktree";
+  /** Ops runs: the last entry of the snapshotted prefix (`Distill-Through`). */
+  throughEntryId?: string;
+  /** Ops runs: the previous landed distill of this session's branch. */
+  previousDistill?: { commit: string; through: string };
 }
 
 /**
@@ -493,6 +503,30 @@ export function validateRunState(state: DistillRunState): string[] {
   need(
     /^distill\/[0-9a-f]{6,32}-\d{6,}$/.test(state.branchName),
     `branchName '${state.branchName}' does not match the generated shape`,
+  );
+  need(
+    state.pipeline === undefined ||
+      state.pipeline === "ops" ||
+      state.pipeline === "worktree",
+    `pipeline must be "ops" or "worktree" (got ${JSON.stringify(state.pipeline)})`,
+  );
+  need(
+    state.throughEntryId === undefined ||
+      (typeof state.throughEntryId === "string" &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(state.throughEntryId)),
+    `throughEntryId must be an entry id`,
+  );
+  // #179 review F7: the previous distill reaches the prompt, so it must be
+  // a commit sha and an entry id, never free text from the cache dir.
+  need(
+    state.previousDistill === undefined ||
+      (typeof state.previousDistill === "object" &&
+        state.previousDistill !== null &&
+        typeof state.previousDistill.commit === "string" &&
+        /^[0-9a-f]{40,64}$/.test(state.previousDistill.commit) &&
+        typeof state.previousDistill.through === "string" &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(state.previousDistill.through)),
+    `previousDistill must be { commit: <sha>, through: <entry id> }`,
   );
   need(
     Number.isSafeInteger(state.snapshotBytes) && state.snapshotBytes >= 0,
@@ -1536,9 +1570,9 @@ export function sweepStaleWorktrees(
   const listRes = runGit(vaultPath, ["worktree", "list", "--porcelain"]);
   if (listRes.status !== 0) return result;
 
-  const entries = parseWorktreeList(listRes.stdout).filter((e) =>
-    e.branch.startsWith("distill/"),
-  );
+  const allWorktrees = parseWorktreeList(listRes.stdout);
+  const registeredPaths = new Set(allWorktrees.map((e) => e.path));
+  const entries = allWorktrees.filter((e) => e.branch.startsWith("distill/"));
   const defaultBranch = detectDefaultBranch(vaultPath);
 
   for (const entry of entries) {
@@ -1658,14 +1692,13 @@ export function sweepStaleWorktrees(
             stateForOrphan?.runningAt ??
             stateForOrphan?.buildingAt ??
             stateForOrphan?.queuedAt;
-          const orphanBudgetMs =
-            (stateForOrphan?.maxDurationSecs ?? 600) * 1000 + 90 * 1000;
+          const orphanBudgetMs = runBudgetMs(stateForOrphan?.maxDurationSecs);
           const orphanInBudget =
             stateForOrphan &&
             stateForOrphan.state !== "finished" &&
             stateForOrphan.state !== "failed" &&
             typeof orphanBasis === "string" &&
-            now - Date.parse(orphanBasis) < orphanBudgetMs;
+            elapsedSince(Date.parse(orphanBasis), now) < orphanBudgetMs;
           finished = orphanInBudget
             ? {
                 ok: false,
@@ -1735,6 +1768,33 @@ export function sweepStaleWorktrees(
     } catch (err) {
       keep(`sweep error: ${(err as Error).message}`);
     }
+  }
+
+  // Ops-run scratch directories (#176): plain directories at the path a
+  // worktree would take, never registered with git. A wrapper that is
+  // SIGKILLed skips its trap and leaves one behind. They hold a session copy
+  // and an ops file, never user work (napkin land reads the main checkout).
+  // Counted like worktrees, and reported on a dry run too (#179 review F6).
+  try {
+    const cacheRoot = resolveCacheRoot(vaultPath);
+    for (const name of fs.readdirSync(cacheRoot)) {
+      if (!SCRATCH_DIR_NAME.test(name)) continue;
+      const dirPath = path.join(cacheRoot, name);
+      if (registeredPaths.has(dirPath)) continue;
+      if (!isReclaimableScratchDir(dirPath, cacheRoot, name, now)) continue;
+      if (!dryRun) {
+        try {
+          fs.rmSync(dirPath, { recursive: true, force: true });
+        } catch {
+          continue; // best-effort — retried next sweep
+        }
+        if (fs.existsSync(dirPath)) continue;
+      }
+      result.removed += 1;
+      result.removedPaths.push(dirPath);
+    }
+  } catch {
+    // Missing/unreadable cache root — nothing to sweep.
   }
 
   // Garbage-collect run-state files (#173). These are small JSON records in
@@ -1808,6 +1868,111 @@ export function sweepStaleWorktrees(
 
   return result;
 }
+
+/**
+ * True when a directory in the cache root is an ops run's scratch that no
+ * live run owns (#176): no `.git` entry (a worktree whose registration
+ * vanished may still hold commits, and is left to the operator), no live
+ * pid in its run-state or meta.json, and older than the 60-minute grace.
+ */
+function isReclaimableScratchDir(
+  dirPath: string,
+  cacheRoot: string,
+  name: string,
+  now: number,
+): boolean {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (fs.existsSync(path.join(dirPath, ".git"))) return false;
+    if (now - st.mtimeMs < STALE_META_AGE_MS) return false;
+  } catch {
+    return false;
+  }
+  // A run blocked on a conflict keeps its scratch for `napkin land
+  // --continue` (#179 review A2), for the kept window from the marker.
+  // lstat: a symlinked marker is not a marker (#179 round-2 R3), and an
+  // expired one falls through to the liveness checks instead of reclaiming
+  // outright.
+  try {
+    const kept = fs.lstatSync(
+      path.join(dirPath, DISTILL_SUBDIR, KEPT_FOR_CONFLICT_MARKER),
+    );
+    if (
+      kept.isFile() &&
+      elapsedSince(kept.mtimeMs, now) < KEPT_CONFLICT_SCRATCH_MS
+    ) {
+      return false;
+    }
+  } catch {
+    // no marker: an ordinary run
+  }
+  const state = readRunState(path.join(cacheRoot, `${name}.request.json`));
+  if (state && runStateHasLivePid(state)) return false;
+  // #179 review F5: a SIGKILLed wrapper can leave its child running for up
+  // to the run's budget. A non-terminal record still inside that budget
+  // (plus the kill grace) may have a live agent writing here.
+  if (
+    state &&
+    state.state !== "finished" &&
+    state.state !== "failed" &&
+    typeof (state.runningAt ?? state.queuedAt) === "string"
+  ) {
+    const basis = Date.parse(state.runningAt ?? state.queuedAt);
+    if (
+      !Number.isNaN(basis) &&
+      elapsedSince(basis, now) < runBudgetMs(state.maxDurationSecs)
+    ) {
+      return false;
+    }
+  }
+  const meta = readDistillMeta(dirPath);
+  if (meta && !meta.finishedAt && meta.pid > 0 && isPidAlive(meta.pid)) {
+    return false;
+  }
+  return true;
+}
+
+/** The SIGKILL grace a run's agent may outlive its budget by. */
+const RUN_KILL_GRACE_MS = 90 * 1000;
+
+/**
+ * A run's agent budget plus the kill grace, from an unvalidated run-state
+ * (#179 round-2 R2): clamped to the one-day bound validateRunState
+ * enforces, so a corrupt `maxDurationSecs` cannot pin a directory forever.
+ */
+function runBudgetMs(maxDurationSecs: number | undefined): number {
+  const secs =
+    typeof maxDurationSecs === "number" &&
+    Number.isFinite(maxDurationSecs) &&
+    maxDurationSecs > 0
+      ? Math.min(maxDurationSecs, 24 * 3600)
+      : 600;
+  return secs * 1000 + RUN_KILL_GRACE_MS;
+}
+
+/** Clock skew tolerated before a timestamp counts as from the future. */
+const FUTURE_SKEW_MS = 60 * 1000;
+
+/**
+ * Milliseconds since `ms` (#179 round-2 R2). A timestamp from the future (a
+ * clock rollback, a corrupt record) would keep a run "in budget" until the
+ * clock caught up with it, so it is not evidence of anything: it reads as
+ * infinitely old and pins nothing, leaving the pid checks to decide.
+ */
+function elapsedSince(ms: number, now: number): number {
+  if (ms > now + FUTURE_SKEW_MS) return Number.POSITIVE_INFINITY;
+  return Math.max(0, now - ms);
+}
+
+/** The cache-root name of a run directory: the branch suffix. */
+const SCRATCH_DIR_NAME = /^[0-9a-f]{6,32}-\d{6,}$/;
+
+/** Written by the wrapper into `.napkin/distill/` of a scratch it keeps. */
+export const KEPT_FOR_CONFLICT_MARKER = "kept-for-conflict";
+
+/** How long a scratch kept for a conflict survives the sweep. */
+export const KEPT_CONFLICT_SCRATCH_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Sweep stale distill worktrees and return how many were removed. Thin
@@ -2033,6 +2198,12 @@ export interface SpawnDistillOptions {
    */
   maxDurationSecs: number;
   /**
+   * Integration pipeline (#176): `ops` (default) lands through
+   * `napkin land` from a scratch directory; `worktree` is the
+   * one-release fallback (`distill.pipeline: "worktree"`).
+   */
+  pipeline?: "ops" | "worktree";
+  /**
    * Override for the `spawn` function — wired by unit tests to capture calls
    * without actually starting processes. Defaults to the node:child_process
    * export at module load time.
@@ -2123,6 +2294,7 @@ export function spawnDistillInWorktree(
   opts: SpawnDistillOptions,
 ): SpawnDistillResult {
   const { vault, sessionFile, parentCwd, model, maxDurationSecs } = opts;
+  const pipeline = opts.pipeline === "worktree" ? "worktree" : "ops";
   const spawnFn = opts.spawnFn ?? spawn;
 
   // Cheap pre-spawn validation. These are the same contracts
@@ -2212,6 +2384,7 @@ export function spawnDistillInWorktree(
     queuedAt: new Date().toISOString(),
     spawnedByPid: process.pid,
     ...(sessionInode ? { sessionInode } : {}),
+    pipeline,
   };
   try {
     // 0700: the cache root holds session-content copies (prefix, fork,
