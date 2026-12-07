@@ -18,11 +18,14 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { withNapkinOnPath } from "./_test-helpers";
 import { ensureVaultReadyForDistill } from "./auto-setup";
 import {
+  KEPT_CONFLICT_SCRATCH_MS,
+  KEPT_FOR_CONFLICT_MARKER,
   readRunState,
   resolveCacheRoot,
   resolveDistillErrorDir,
   runStatePath,
   spawnDistillInWorktree,
+  sweepStaleWorktrees,
 } from "./distill-workspace";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 
@@ -273,7 +276,7 @@ EOF`);
     expectNoWorkspaceLeft(run.worktreePath);
   }, 120_000);
 
-  test("a conflict the child leaves unresolved fails as land-conflict and keeps the ops file", () => {
+  test("a conflict the child leaves unresolved fails as land-conflict, keeps the scratch, and the hint's command resumes it (#179 A2)", () => {
     const before = git(["--git-dir", origin, "rev-parse", "main"]);
     writeStub(`cat > "$S/ops.json" <<'EOF'
 {"version":1,"summary":"stale anchor","ops":[{"op":"replace","path":"notes/x.md","old":"- gone","new":"- new"}]}
@@ -281,7 +284,8 @@ EOF
 napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" >/dev/null 2>&1 || true`);
     const run = runDistill();
     expect(run.status).toBe(1);
-    expect(run.outcome.split("\n")[0]).toBe("failed:land-conflict");
+    const [cls, hint] = run.outcome.split("\n");
+    expect(cls).toBe("failed:land-conflict");
     expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
     const kept = fs
       .readdirSync(run.errorDir)
@@ -290,6 +294,65 @@ napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" >/dev/null 2>&1 || t
     expect(
       fs.readFileSync(path.join(run.errorDir, kept as string), "utf-8"),
     ).toContain("stale anchor");
+
+    // The scratch stays for --continue: the ops file and the marker, not
+    // the session fork; no worktree or branch exists.
+    const internal = path.join(run.worktreePath, NAPKIN_MARKER, "distill");
+    expect(fs.existsSync(path.join(run.worktreePath, "ops.json"))).toBe(true);
+    expect(fs.existsSync(path.join(internal, "kept-for-conflict"))).toBe(true);
+    expect(fs.existsSync(path.join(internal, "session.jsonl"))).toBe(false);
+    expect(git(["-C", vault, "worktree", "list", "--porcelain"])).not.toContain(
+      "distill/",
+    );
+
+    // Fix the op as the hint says, then run the printed command verbatim.
+    const marker = "then run: ";
+    expect(hint).toContain(marker);
+    const command = hint.slice(hint.indexOf(marker) + marker.length);
+    expect(command).toContain("--continue");
+    fs.writeFileSync(
+      path.join(run.worktreePath, "ops.json"),
+      JSON.stringify({
+        version: 1,
+        summary: "fixed anchor",
+        ops: [
+          { op: "replace", path: "notes/x.md", old: "- one", new: "- uno" },
+        ],
+      }),
+    );
+    const resumed = spawnSync("bash", ["-c", command], {
+      cwd: root,
+      encoding: "utf-8",
+    });
+    expect(resumed.status, resumed.stderr + resumed.stdout).toBe(0);
+    expect(resumed.stdout).toMatch(/^landed [0-9a-f]{7,64}$/m);
+    const body = git(["--git-dir", origin, "log", "-1", "--format=%B", "main"]);
+    expect(body).toContain(`Distill-Run: ${run.runId}`);
+    expect(git(["--git-dir", origin, "show", "main:notes/x.md"])).toContain(
+      "- uno",
+    );
+  }, 120_000);
+
+  test("a carry-only land (empty ops) is the run's content, not no-content (#179 F1)", () => {
+    fs.writeFileSync(path.join(vault, "notes", "session.md"), "# session\n");
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(vault, "notes", "session.md"), past, past);
+    const before = git(["--git-dir", origin, "rev-parse", "main"]);
+    // The prompt passes the session's label (the first 8 characters of its
+    // id); the wrapper recognises the carry by it.
+    const header = JSON.parse(
+      fs.readFileSync(sessionFile, "utf-8").split("\n")[0],
+    ) as { id: string };
+    const label = header.id.slice(0, 8);
+    writeStub(`printf '{"version":1,"ops":[]}' > "$S/ops.json"
+napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" --label ${label} >/dev/null`);
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(git(["--git-dir", origin, "rev-parse", "main"])).not.toBe(before);
+    expect(
+      git(["--git-dir", origin, "log", "-1", "--format=%s", "main"]),
+    ).toMatch(/^autocommit: 1 file written by session /);
+    expect(run.outcome.split("\n")[0]).toBe("merged-content");
     expectNoWorkspaceLeft(run.worktreePath);
   }, 120_000);
 
@@ -330,4 +393,102 @@ exit 3`);
     expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
     expectNoWorkspaceLeft(run.worktreePath);
   }, 120_000);
+});
+
+describe("sweep of ops scratch dirs (#179 review A2, F5, F6)", () => {
+  let root: string;
+  let vault: string;
+  let savedXdg: string | undefined;
+  const HOUR = 60 * 60 * 1000;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "ops-sweep-"));
+    savedXdg = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = path.join(root, "cache");
+    vault = path.join(root, "vault");
+    fs.mkdirSync(vault);
+    git(["-C", vault, "init", "-q", "-b", "main"]);
+    fs.mkdirSync(path.join(vault, NAPKIN_MARKER));
+    fs.writeFileSync(
+      path.join(vault, NAPKIN_MARKER, "config.json"),
+      JSON.stringify({ vault: { root: ".." } }),
+    );
+  });
+
+  afterEach(() => {
+    if (savedXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = savedXdg;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  /** A scratch dir aged `ageMs`, optionally kept for a conflict. */
+  function scratch(name: string, ageMs: number, keptAgeMs?: number): string {
+    const dir = path.join(resolveCacheRoot(vault), name);
+    const internal = path.join(dir, NAPKIN_MARKER, "distill");
+    fs.mkdirSync(internal, { recursive: true });
+    fs.writeFileSync(path.join(dir, "ops.json"), "{}");
+    if (keptAgeMs !== undefined) {
+      const marker = path.join(internal, KEPT_FOR_CONFLICT_MARKER);
+      fs.writeFileSync(marker, "x");
+      const t = new Date(Date.now() - keptAgeMs);
+      fs.utimesSync(marker, t, t);
+    }
+    const t = new Date(Date.now() - ageMs);
+    fs.utimesSync(dir, t, t);
+    return dir;
+  }
+
+  test("an old dead scratch is reclaimed and counted; a dry run reports it without deleting", () => {
+    const dir = scratch("abcdef-1700000001", 2 * HOUR);
+    const dry = sweepStaleWorktrees(
+      { contentPath: vault, configPath: path.join(vault, NAPKIN_MARKER) },
+      { dryRun: true },
+    );
+    expect(dry.removedPaths).toContain(dir);
+    expect(fs.existsSync(dir)).toBe(true);
+    const real = sweepStaleWorktrees({
+      contentPath: vault,
+      configPath: path.join(vault, NAPKIN_MARKER),
+    });
+    expect(real.removedPaths).toContain(dir);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  test("a scratch kept for a conflict survives the kept window, then goes", () => {
+    const fresh = scratch("abcdef-1700000002", 2 * HOUR, 2 * HOUR);
+    const stale = scratch(
+      "abcdef-1700000003",
+      KEPT_CONFLICT_SCRATCH_MS + HOUR,
+      KEPT_CONFLICT_SCRATCH_MS + HOUR,
+    );
+    sweepStaleWorktrees({
+      contentPath: vault,
+      configPath: path.join(vault, NAPKIN_MARKER),
+    });
+    expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.existsSync(stale)).toBe(false);
+  });
+
+  test("a non-terminal run still inside its budget keeps its scratch though every pid is dead", () => {
+    const name = "abcdef-1700000004";
+    const dir = scratch(name, 2 * HOUR);
+    fs.writeFileSync(
+      path.join(resolveCacheRoot(vault), `${name}.request.json`),
+      JSON.stringify({
+        version: 1,
+        state: "running",
+        branchName: `distill/${name}`,
+        worktreePath: dir,
+        wrapperPid: 999_999_999,
+        queuedAt: new Date(Date.now() - 2 * HOUR).toISOString(),
+        runningAt: new Date(Date.now() - 2 * HOUR).toISOString(),
+        maxDurationSecs: 4 * 3600,
+      }),
+    );
+    sweepStaleWorktrees({
+      contentPath: vault,
+      configPath: path.join(vault, NAPKIN_MARKER),
+    });
+    expect(fs.existsSync(dir)).toBe(true);
+  });
 });

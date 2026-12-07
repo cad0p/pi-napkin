@@ -31,7 +31,7 @@ Be selective. Only capture knowledge useful to someone working on this project l
 
        napkin land --ops {{scratchPath}}/ops.json --run {{runId}} --label {{runLabel}}
 
-   The run's boundary, branch and scratch directory are already set in your environment; do not pass `--through`, `--scratch`, `--origin` or `--default-branch`. Commit (a) carries every uncommitted file in the vault checkout, from any session; commit (b) is your ops. `landed <sha>` means you are done.
+   The run's boundary, remote, default branch and scratch directory are already set in your environment; do not pass `--through`, `--scratch`, `--origin`, `--default-branch` or `--skip-recent-seconds`. Commit (a) carries every uncommitted file in the vault checkout, from any session; commit (b) is your ops. `landed <sha>` means you are done.
 
    Exit 13 means a conflict, and the output names each one and the exact next command. For an `ops` conflict (missing anchor, heading or path), fix `{{scratchPath}}/ops.json`. For a `merge` conflict, read the sides in `{{scratchPath}}/land/conflicts/` and write `<path>.resolved` there (union both sides' lines for notes unless they truly contradict; use the conversation to decide). Then run the printed `--continue` command. `napkin land --explain conflicts` has the details. Stop after three `--continue` attempts that still conflict.
 

@@ -640,7 +640,6 @@ function build(stateFile: string): void {
               vault: req.vault,
               defaultBranch,
               branchIds: boundary.branchIds,
-              since: boundary.sessionStartedAt,
             })
           : undefined;
       const prompt =

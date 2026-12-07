@@ -234,7 +234,6 @@ describe("tool allow-list — S1", () => {
     "kb_search",
     "kb_read",
     "kb_outline",
-    "napkin_overview",
   ]) {
     test("allows " + name, () => {
       expect(isDistillChildToolAllowed(name)).toBe(true);
@@ -1328,11 +1327,32 @@ describe("ops mode — napkin: read subcommands and land only", () => {
       "napkin land --help",
       "napkin land --help conflicts",
       "napkin land --explain ops",
-      "napkin land --ops " +
-        SCRATCH +
-        "/ops.json --run r1 --skip-recent-seconds 5",
     ]) {
       expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+
+  test("land's remote, branch and recent-write window are the wrapper's, never the child's (#179 A1, A3)", () => {
+    for (const command of [
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --origin upstream",
+      "napkin land --ops " + SCRATCH + "/ops.json --run r1 --origin=origin",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --default-branch dev",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --default-branch=main",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --skip-recent-seconds 0",
+      "napkin land --ops " +
+        SCRATCH +
+        "/ops.json --run r1 --skip-recent-seconds=0",
+      "napkin land --status --origin upstream",
+    ]) {
+      expect(opsBlockReason(command), command).toMatch(
+        /not an allowed land option/,
+      );
     }
   });
 

@@ -28,7 +28,8 @@
  * S1. **Tool plane.** Allowed by name: `read`, `grep`, `find`, `ls`
  * (read-only, unfenced), `write` and `edit` (fenced by S2), `bash`
  * (S3, S4), `codemode` (its nested calls are judged as they arrive), and
- * `kb_*` / `napkin_*`. Every other tool stays refused.
+ * the napkin-context tools `kb_search`, `kb_read` and `kb_outline`, by
+ * exact name. Every other tool stays refused.
  *
  * S2. **Write fence.** The writable root W is the per-run scratch
  * directory in ops mode (Q7 c), the distill worktree in worktree mode and
@@ -65,8 +66,14 @@
  * Anything else — `pi`, `node`, `npx`, `sh`, `bash`, `python`,
  * `eval`, `env`, `sudo`, `xargs`, `setsid`, `at`, `crontab`,
  * `systemd-run`, `gh`, `curl`, `wget` — is refused by construction.
+ * That is the worktree-mode set. **Ops mode is narrower:** the only
+ * executables are `napkin` (S3a) and `cd`/`pushd`; git, the file commands
+ * and the text tools are refused there, because a refusal list of flags
+ * inside an allowed binary is the class that kept failing open. Reads go
+ * through pi's read/grep/find/ls tools.
  *
- * S4. **Git.** Ops mode has no zone and no mutation: the read-only set
+ * S4. **Git.** Ops mode runs no git at all (S3). The worktree mode's
+ * read-only set, kept as the description of that fallback:
  * (`status`, `log`, `diff`, `show`, `rev-parse`, `ls-files`,
  * `merge-base`, `cat-file`, `branch --show-current|--list`,
  * `remote get-url`) with `-C` the only global option, and every
@@ -104,9 +111,14 @@
  * are refused: the only path that changes the vault is `napkin land`
  * (Q7's precondition), and a child that could `napkin append` would
  * bypass the CAS push that makes landing safe. `land`'s `--ops` must
- * resolve inside W; `--run`, `--through`, `--summary`, `--label`,
- * `--default-branch`, `--origin`, `--scratch` and
- * `--skip-recent-seconds` must be label-shaped (no path, no newline);
+ * resolve inside W, and so must `--scratch`; `--run` and `--through`
+ * must equal the wrapper's values (NAPKIN_DISTILL_RUN,
+ * NAPKIN_DISTILL_THROUGH); `--summary` and `--label` must be label-shaped
+ * (no path, no newline). `--origin`, `--default-branch` and
+ * `--skip-recent-seconds` are refused: the wrapper pins the remote and the
+ * branch through the environment, and the recent-write window is what
+ * keeps another session's half-written note out of commit (a) (#179 review
+ * A1, A3);
  * `--continue`, `--status`, `--json` and `-q` take no value.
  * `--vault` stays refused globally, and no positional may be absolute
  * or climb with `..`.
@@ -424,11 +436,15 @@ const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Name prefixes of extension tools that only touch the vault. `kb_search`,
- * `kb_read` and `kb_outline` are the napkin-context tools; `napkin_*` is
- * the namespace a future vault-only tool would take.
+ * The napkin-context tools, which only read the vault. Enumerated by exact
+ * name, not by prefix: a future `napkin_*` or `kb_*` tool that writes
+ * would otherwise be allowed without touching this fence (#179 review A4).
  */
-const ALLOWED_TOOL_PREFIXES: readonly string[] = ["kb_", "napkin_"];
+const ALLOWED_VAULT_READ_TOOLS: ReadonlySet<string> = new Set([
+  "kb_search",
+  "kb_read",
+  "kb_outline",
+]);
 
 /**
  * `napkin` subcommands that only read the vault. Allowed in BOTH modes:
@@ -475,9 +491,6 @@ const NAPKIN_LAND_LABEL_OPTIONS: ReadonlySet<string> = new Set([
   "--through",
   "--summary",
   "--label",
-  "--default-branch",
-  "--origin",
-  "--skip-recent-seconds",
 ]);
 
 /** Land switches that take no value. */
@@ -793,7 +806,7 @@ const DISTILL_CWD_TRACKER: Tracker<string> = {
 /** True when a tool name is allowed by S1. */
 export function isDistillChildToolAllowed(toolName: string): boolean {
   if (ALLOWED_TOOL_NAMES.has(toolName)) return true;
-  return ALLOWED_TOOL_PREFIXES.some((prefix) => toolName.startsWith(prefix));
+  return ALLOWED_VAULT_READ_TOOLS.has(toolName);
 }
 
 /**
@@ -1279,8 +1292,7 @@ function napkinLandReason(
 
 /**
  * The shape of one land option's value. Ids (`--run`, `--label`) carry no
- * path separator; a summary is free text; a branch or remote name may
- * contain "/" (`release/2026`, `upstream/x`) but nothing a ref forbids.
+ * path separator; a summary is free text.
  */
 function landValueReason(flag: string, value: string): string | undefined {
   if (value.length === 0) return "the value is empty";
@@ -1292,21 +1304,8 @@ function landValueReason(flag: string, value: string): string | undefined {
     if (/[\\/]/.test(value)) return "an id carries no path separator";
     return undefined;
   }
-  if (flag === "--skip-recent-seconds") {
-    return /^\d+$/.test(value) ? undefined : "the value must be a number";
-  }
-  if (flag === "--summary") {
-    return value.startsWith("-") ? "the value starts with '-'" : undefined;
-  }
-  // --default-branch and --origin name a git ref or a remote.
-  if (path.isAbsolute(value)) return "the value is absolute";
-  if (hasTraversal(value)) return "the value climbs out with '..'";
-  if (value.startsWith("-")) return "the value starts with '-'";
-  if (/\s/.test(value)) return "the value contains whitespace";
-  if (!/^[A-Za-z0-9._/-]+$/.test(value)) {
-    return "the value has a character a ref or remote cannot carry";
-  }
-  return undefined;
+  // --summary is free text.
+  return value.startsWith("-") ? "the value starts with '-'" : undefined;
 }
 
 /** S3: `napkin`, with its subcommand allow-set and path belts. */

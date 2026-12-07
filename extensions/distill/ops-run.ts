@@ -34,8 +34,6 @@ export interface SessionBoundary {
   throughEntryId?: string;
   /** Ids on the branch from that entry back to the root (the current branch). */
   branchIds: ReadonlySet<string>;
-  /** The session header's timestamp, when readable. */
-  sessionStartedAt?: string;
 }
 
 /**
@@ -47,25 +45,19 @@ export interface SessionBoundary {
 export function readSessionBoundary(prefixFile: string): SessionBoundary {
   const parents = new Map<string, string | null>();
   let last: string | undefined;
-  let sessionStartedAt: string | undefined;
   forEachSessionLine(prefixFile, (line) => {
     if (!line.trim()) return;
     let entry: {
       type?: unknown;
       id?: unknown;
       parentId?: unknown;
-      timestamp?: unknown;
     };
     try {
       entry = JSON.parse(line);
     } catch {
       return;
     }
-    if (entry.type === "session") {
-      if (typeof entry.timestamp === "string")
-        sessionStartedAt = entry.timestamp;
-      return;
-    }
+    if (entry.type === "session") return;
     if (typeof entry.id !== "string" || !ENTRY_ID_SHAPE.test(entry.id)) return;
     parents.set(
       entry.id,
@@ -79,7 +71,7 @@ export function readSessionBoundary(prefixFile: string): SessionBoundary {
     branchIds.add(cursor);
     cursor = parents.get(cursor);
   }
-  return { throughEntryId: last, branchIds, sessionStartedAt };
+  return { throughEntryId: last, branchIds };
 }
 
 /** The newest landed distill of this session's current branch. */
@@ -101,7 +93,6 @@ export function findPreviousDistill(args: {
   vault: string;
   defaultBranch: string;
   branchIds: ReadonlySet<string>;
-  since?: string;
 }): PreviousDistill | undefined {
   if (args.branchIds.size === 0) return undefined;
   const refs = [
@@ -128,9 +119,9 @@ export function findPreviousDistill(args: {
     "--grep=^Distill-Through: ",
     "--format=%H%x1f%(trailers:key=Distill-Through,valueonly,separator=%x1f)%x1e",
   ];
-  if (args.since !== undefined && !Number.isNaN(Date.parse(args.since))) {
-    logArgs.push(`--since=${args.since}`);
-  }
+  // No --since (#179 review F3): a session forked or resumed into a newer
+  // file would hide its own previous distill, and the scan limit already
+  // bounds the walk (about 33 ms on 10k commits).
   logArgs.push(ref, "--");
   const res = spawnSync("git", logArgs, {
     encoding: "utf-8",

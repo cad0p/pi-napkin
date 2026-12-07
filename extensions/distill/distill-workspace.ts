@@ -516,6 +516,18 @@ export function validateRunState(state: DistillRunState): string[] {
         /^[A-Za-z0-9_-]{1,64}$/.test(state.throughEntryId)),
     `throughEntryId must be an entry id`,
   );
+  // #179 review F7: the previous distill reaches the prompt, so it must be
+  // a commit sha and an entry id, never free text from the cache dir.
+  need(
+    state.previousDistill === undefined ||
+      (typeof state.previousDistill === "object" &&
+        state.previousDistill !== null &&
+        typeof state.previousDistill.commit === "string" &&
+        /^[0-9a-f]{40,64}$/.test(state.previousDistill.commit) &&
+        typeof state.previousDistill.through === "string" &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(state.previousDistill.through)),
+    `previousDistill must be { commit: <sha>, through: <entry id> }`,
+  );
   need(
     Number.isSafeInteger(state.snapshotBytes) && state.snapshotBytes >= 0,
     `snapshotBytes must be a non-negative safe integer`,
@@ -1759,6 +1771,33 @@ export function sweepStaleWorktrees(
     }
   }
 
+  // Ops-run scratch directories (#176): plain directories at the path a
+  // worktree would take, never registered with git. A wrapper that is
+  // SIGKILLed skips its trap and leaves one behind. They hold a session copy
+  // and an ops file, never user work (napkin land reads the main checkout).
+  // Counted like worktrees, and reported on a dry run too (#179 review F6).
+  try {
+    const cacheRoot = resolveCacheRoot(vaultPath);
+    for (const name of fs.readdirSync(cacheRoot)) {
+      if (!SCRATCH_DIR_NAME.test(name)) continue;
+      const dirPath = path.join(cacheRoot, name);
+      if (registeredPaths.has(dirPath)) continue;
+      if (!isReclaimableScratchDir(dirPath, cacheRoot, name, now)) continue;
+      if (!dryRun) {
+        try {
+          fs.rmSync(dirPath, { recursive: true, force: true });
+        } catch {
+          continue; // best-effort — retried next sweep
+        }
+        if (fs.existsSync(dirPath)) continue;
+      }
+      result.removed += 1;
+      result.removedPaths.push(dirPath);
+    }
+  } catch {
+    // Missing/unreadable cache root — nothing to sweep.
+  }
+
   // Garbage-collect run-state files (#173). These are small JSON records in
   // the cache root, never user work, so the safety bar is lower than for
   // worktrees — but a file naming a LIVE pid is still never touched, and
@@ -1793,25 +1832,6 @@ export function sweepStaleWorktrees(
               });
             } catch {
               // best-effort
-            }
-          }
-          continue;
-        }
-        // Ops-run scratch directories (#176): plain directories at the path a
-        // worktree would take, never registered with git. A wrapper that is
-        // SIGKILLed skips its trap and leaves one behind. They hold a session
-        // copy and an ops file, never user work (napkin land reads the main
-        // checkout), so the bar is the run-state's: not live, past the grace.
-        if (/^[0-9a-f]{6,32}-\d{6,}$/.test(name)) {
-          const dirPath = path.join(cacheRoot, name);
-          if (
-            !registeredPaths.has(dirPath) &&
-            isReclaimableScratchDir(dirPath, cacheRoot, name, now)
-          ) {
-            try {
-              fs.rmSync(dirPath, { recursive: true, force: true });
-            } catch {
-              // best-effort — retried next sweep
             }
           }
           continue;
@@ -1870,14 +1890,47 @@ function isReclaimableScratchDir(
   } catch {
     return false;
   }
+  // A run blocked on a conflict keeps its scratch for `napkin land
+  // --continue` (#179 review A2), for the kept window from the marker.
+  try {
+    const kept = fs.statSync(
+      path.join(dirPath, DISTILL_SUBDIR, KEPT_FOR_CONFLICT_MARKER),
+    );
+    if (now - kept.mtimeMs < KEPT_CONFLICT_SCRATCH_MS) return false;
+    return true;
+  } catch {
+    // no marker: an ordinary run
+  }
   const state = readRunState(path.join(cacheRoot, `${name}.request.json`));
   if (state && runStateHasLivePid(state)) return false;
+  // #179 review F5: a SIGKILLed wrapper can leave its child running for up
+  // to the run's budget. A non-terminal record still inside that budget
+  // (plus the kill grace) may have a live agent writing here.
+  if (
+    state &&
+    state.state !== "finished" &&
+    state.state !== "failed" &&
+    typeof (state.runningAt ?? state.queuedAt) === "string"
+  ) {
+    const basis = Date.parse(state.runningAt ?? state.queuedAt);
+    const budgetMs = (state.maxDurationSecs ?? 600) * 1000 + 90 * 1000;
+    if (!Number.isNaN(basis) && now - basis < budgetMs) return false;
+  }
   const meta = readDistillMeta(dirPath);
   if (meta && !meta.finishedAt && meta.pid > 0 && isPidAlive(meta.pid)) {
     return false;
   }
   return true;
 }
+
+/** The cache-root name of a run directory: the branch suffix. */
+const SCRATCH_DIR_NAME = /^[0-9a-f]{6,32}-\d{6,}$/;
+
+/** Written by the wrapper into `.napkin/distill/` of a scratch it keeps. */
+export const KEPT_FOR_CONFLICT_MARKER = "kept-for-conflict";
+
+/** How long a scratch kept for a conflict survives the sweep. */
+export const KEPT_CONFLICT_SCRATCH_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Sweep stale distill worktrees and return how many were removed. Thin
