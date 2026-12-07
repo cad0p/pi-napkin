@@ -275,6 +275,13 @@ export const DISTILL_THROUGH_ENV = "NAPKIN_DISTILL_THROUGH";
  * needs its final land, so a land under another id would be landed twice.
  */
 export const DISTILL_RUN_ENV = "NAPKIN_DISTILL_RUN";
+/**
+ * The session label the wrapper pinned (#179 round-2 R1). Commit (a)'s
+ * subject names it, and a carry-only land has no trailer, so the wrapper
+ * recognises this run's carry by the label: a land under another label
+ * (or napkin's default) would be misread.
+ */
+export const DISTILL_LABEL_ENV = "NAPKIN_DISTILL_LABEL";
 /** The wrapper's error dir; the refusal witness lands here when it is set. */
 export const DISTILL_ERROR_DIR_ENV = "NAPKIN_DISTILL_ERROR_DIR";
 
@@ -308,6 +315,8 @@ export interface DistillChildFence {
   readonly throughEntryId?: string;
   /** The run id the wrapper pinned for the `Distill-Run` trailer (#176). */
   readonly runId?: string;
+  /** The session label the wrapper pinned for commit (a)'s subject. */
+  readonly label?: string;
   /** Why the named writable root is unusable; every write then fails closed. */
   readonly writableRootRefusal?: string;
 }
@@ -392,6 +401,7 @@ export function resolveDistillChildFence(
       branch: nonEmpty(env[DISTILL_BRANCH_ENV]),
       throughEntryId: nonEmpty(env[DISTILL_THROUGH_ENV]),
       runId: nonEmpty(env[DISTILL_RUN_ENV]),
+      label: nonEmpty(env[DISTILL_LABEL_ENV]),
     };
   }
   return {
@@ -891,6 +901,7 @@ interface FenceContext {
   readonly branch?: string;
   readonly throughEntryId?: string;
   readonly runId?: string;
+  readonly label?: string;
   readonly writableRootRefusal?: string;
 }
 
@@ -909,6 +920,7 @@ function toContext(fence: DistillChildFence): FenceContext {
     branch: fence.branch,
     throughEntryId: fence.throughEntryId,
     runId: fence.runId,
+    label: fence.label,
     writableRootRefusal: fence.writableRootRefusal,
   };
 }
@@ -1204,6 +1216,8 @@ function napkinLandReason(
   const at = args.indexOf(NAPKIN_LAND_SUBCOMMAND);
   const rest = [...args.slice(0, at), ...args.slice(at + 1)];
   let helpTopic = false;
+  let sawLabel = false;
+  let labelNotRequired = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index];
     if (helpTopic) {
@@ -1214,6 +1228,7 @@ function napkinLandReason(
     }
     if (arg === "--help" || arg === "-h") {
       helpTopic = true;
+      labelNotRequired = true;
       continue;
     }
     if (NAPKIN_LAND_PATH_OPTIONS.has(arg)) {
@@ -1243,6 +1258,7 @@ function napkinLandReason(
         return "`napkin land --explain " + String(value) + "` is not a topic";
       }
       if (inline === undefined) index += 1;
+      labelNotRequired = true;
       continue;
     }
     if (flag === "--through") {
@@ -1272,6 +1288,23 @@ function napkinLandReason(
       }
       continue;
     }
+    if (flag === "--label" && context.label !== undefined) {
+      // #179 round-2 R1: commit (a)'s subject names the label, and the
+      // wrapper finds a carry-only land by it.
+      const value = inline ?? rest[index + 1];
+      if (inline === undefined) index += 1;
+      if (value !== context.label) {
+        return (
+          "`napkin land --label " +
+          String(value) +
+          "` is not this run's label (pass --label " +
+          context.label +
+          ")"
+        );
+      }
+      sawLabel = true;
+      continue;
+    }
     if (NAPKIN_LAND_LABEL_OPTIONS.has(flag)) {
       const value = inline ?? rest[index + 1];
       if (value === undefined || value.length === 0) {
@@ -1284,8 +1317,18 @@ function napkinLandReason(
       }
       continue;
     }
-    if (NAPKIN_LAND_SWITCHES.has(arg)) continue;
+    if (NAPKIN_LAND_SWITCHES.has(arg)) {
+      // --continue replays under the label the blocked land recorded.
+      if (arg === "--status" || arg === "--continue") labelNotRequired = true;
+      continue;
+    }
     return "`napkin land " + arg + "` is not an allowed land option";
+  }
+  if (context.label !== undefined && !sawLabel && !labelNotRequired) {
+    return (
+      "`napkin land` without --label would commit under napkin's default label; pass --label " +
+      context.label
+    );
   }
   return undefined;
 }

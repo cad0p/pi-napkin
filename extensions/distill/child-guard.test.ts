@@ -39,6 +39,7 @@ import {
   DISTILL_CHILD_WORKTREE_BLOCK_REASON,
   DISTILL_CHILD_WORKTREE_ENV,
   DISTILL_DEFAULT_BRANCH_ENV,
+  DISTILL_LABEL_ENV,
   DISTILL_NO_RECURSE_ENV,
   DISTILL_RUN_ENV,
   type DistillChildFence,
@@ -1408,6 +1409,47 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     expect(opsBlockReason(ops + " --run other-1", pinned)).toContain(
       "is not this run's id",
     );
+  });
+
+  test("--label is pinned to the wrapper's label and required on a land (#179 round-2 R1)", () => {
+    const pinned: DistillChildFence = {
+      ...OPS_FENCE,
+      runId: "abc123-1700000000",
+      label: "01a25185",
+    };
+    const ops =
+      "napkin land --ops " + SCRATCH + "/ops.json --run abc123-1700000000";
+    expect(opsBlockReason(ops + " --label 01a25185", pinned)).toBeUndefined();
+    expect(opsBlockReason(ops + " --label=01a25185", pinned)).toBeUndefined();
+    // Status, help and --continue do not commit under a new label.
+    for (const command of [
+      "napkin land --status --run abc123-1700000000 --json",
+      "napkin land --explain conflicts",
+      "napkin land --help ops",
+      ops + " --continue",
+    ]) {
+      expect(opsBlockReason(command, pinned), command).toBeUndefined();
+    }
+    expect(opsBlockReason(ops + " --label another-label", pinned)).toContain(
+      "is not this run's label",
+    );
+    expect(opsBlockReason(ops + " --label=x", pinned)).toContain(
+      "is not this run's label",
+    );
+    expect(opsBlockReason(ops, pinned)).toContain("without --label");
+    // No pinned label (an older wrapper): the shape check alone applies.
+    expect(
+      opsBlockReason(ops + " --label anything", {
+        ...OPS_FENCE,
+        runId: "abc123-1700000000",
+      }),
+    ).toBeUndefined();
+    const fence = resolveDistillChildFence({
+      [DISTILL_CHILD_SCRATCH_ENV]: SCRATCH,
+      [DISTILL_CHILD_VAULT_ENV]: VAULT,
+      [DISTILL_LABEL_ENV]: "01a25185",
+    });
+    expect(fence.label).toBe("01a25185");
   });
 
   test("the pinned run id comes from NAPKIN_DISTILL_RUN", () => {

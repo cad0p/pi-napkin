@@ -64,6 +64,7 @@
     "lint": "biome check extensions/",
     "lint:fix": "biome check --write extensions/",
     "typecheck": "tsc --noEmit",
+    "pretest": "node scripts/build-helper.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "verify:e2e": "node --import tsx scripts/verify-e2e.ts"

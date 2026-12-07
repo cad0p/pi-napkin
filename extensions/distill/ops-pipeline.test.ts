@@ -306,7 +306,9 @@ napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" >/dev/null 2>&1 || t
     );
 
     // Fix the op as the hint says, then run the printed command verbatim.
-    const marker = "then run: ";
+    const marker = "Then run: ";
+    // An ops conflict: the hint names the ops file, not a conflicts dir.
+    expect(hint).toContain("Fix the op land named in");
     expect(hint).toContain(marker);
     const command = hint.slice(hint.indexOf(marker) + marker.length);
     expect(command).toContain("--continue");
@@ -354,6 +356,48 @@ napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" --label ${label} >/d
     ).toMatch(/^autocommit: 1 file written by session /);
     expect(run.outcome.split("\n")[0]).toBe("merged-content");
     expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+
+  test("an earlier run's autocommit the checkout is behind is not this run's carry (#179 round-2 R1)", () => {
+    const header = JSON.parse(
+      fs.readFileSync(sessionFile, "utf-8").split("\n")[0],
+    ) as { id: string };
+    const label = header.id.slice(0, 8);
+    // Another clone lands the same session's earlier carry; this checkout
+    // has not fetched it yet, so its HEAD (startSha) is behind origin.
+    const other = path.join(root, "other");
+    git(["clone", "-q", origin, other]);
+    git(["-C", other, "config", "commit.gpgsign", "false"]);
+    git(["-C", other, "config", "user.name", "t"]);
+    git(["-C", other, "config", "user.email", "t@example.com"]);
+    fs.writeFileSync(path.join(other, "notes", "earlier.md"), "# earlier\n");
+    git(["-C", other, "add", "-A"]);
+    git([
+      "-C",
+      other,
+      "commit",
+      "-q",
+      "-m",
+      `autocommit: 1 file written by session ${label}`,
+    ]);
+    git(["-C", other, "push", "-q", "origin", "main"]);
+    const before = git(["--git-dir", origin, "rev-parse", "main"]);
+    writeStub(":");
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
+    expect(run.outcome.split("\n")[0]).toBe("no-content");
+  }, 120_000);
+
+  test("the child runs with its label pinned in the environment (#179 round-2 R1)", () => {
+    writeStub(":");
+    runDistill();
+    const header = JSON.parse(
+      fs.readFileSync(sessionFile, "utf-8").split("\n")[0],
+    ) as { id: string };
+    expect(fs.readFileSync(probe, "utf-8")).toContain(
+      `NAPKIN_DISTILL_LABEL=${header.id.slice(0, 8)}`,
+    );
   }, 120_000);
 
   test("a local commit origin lacks is pushed before the run, so the checkout ends at the tip", () => {
@@ -467,6 +511,82 @@ describe("sweep of ops scratch dirs (#179 review A2, F5, F6)", () => {
     });
     expect(fs.existsSync(fresh)).toBe(true);
     expect(fs.existsSync(stale)).toBe(false);
+  });
+
+  /** A non-terminal run-state for `name` with dead pids. */
+  function deadRunState(
+    name: string,
+    dir: string,
+    runningAt: number,
+    maxDurationSecs: number,
+    wrapperPid = 999_999_999,
+  ): void {
+    fs.writeFileSync(
+      path.join(resolveCacheRoot(vault), `${name}.request.json`),
+      JSON.stringify({
+        version: 1,
+        state: "running",
+        branchName: `distill/${name}`,
+        worktreePath: dir,
+        wrapperPid,
+        queuedAt: new Date(runningAt).toISOString(),
+        runningAt: new Date(runningAt).toISOString(),
+        maxDurationSecs,
+      }),
+    );
+  }
+
+  const sweep = () =>
+    sweepStaleWorktrees({
+      contentPath: vault,
+      configPath: path.join(vault, NAPKIN_MARKER),
+    });
+
+  test("a run-state from the future or with a huge budget pins nothing (#179 round-2 R2)", () => {
+    const future = scratch("abcdef-1700000005", 2 * HOUR);
+    deadRunState(
+      "abcdef-1700000005",
+      future,
+      Date.now() + 365 * 24 * HOUR,
+      600,
+    );
+    const huge = scratch("abcdef-1700000006", 2 * HOUR);
+    deadRunState("abcdef-1700000006", huge, Date.now() - 2 * HOUR, 1e12);
+    // Past a day the one-day clamp has run out for the huge budget too.
+    const old = scratch("abcdef-1700000007", 30 * HOUR);
+    deadRunState("abcdef-1700000007", old, Date.now() - 30 * HOUR, 1e12);
+    sweep();
+    expect(fs.existsSync(future)).toBe(false);
+    expect(fs.existsSync(old)).toBe(false);
+    // Two hours into a (clamped) one-day budget is still in budget.
+    expect(fs.existsSync(huge)).toBe(true);
+  });
+
+  test("an expired conflict marker still yields to a live pid; a symlinked marker pins nothing (#179 round-2 R3)", () => {
+    const live = scratch(
+      "abcdef-1700000008",
+      KEPT_CONFLICT_SCRATCH_MS + HOUR,
+      KEPT_CONFLICT_SCRATCH_MS + HOUR,
+    );
+    deadRunState(
+      "abcdef-1700000008",
+      live,
+      Date.now() - 30 * HOUR,
+      600,
+      process.pid,
+    );
+    const linked = scratch("abcdef-1700000009", 2 * HOUR);
+    const target = path.join(root, "elsewhere");
+    fs.writeFileSync(target, "x");
+    fs.symlinkSync(
+      target,
+      path.join(linked, NAPKIN_MARKER, "distill", KEPT_FOR_CONFLICT_MARKER),
+    );
+    const t = new Date(Date.now() - 2 * HOUR);
+    fs.utimesSync(linked, t, t);
+    sweep();
+    expect(fs.existsSync(live)).toBe(true);
+    expect(fs.existsSync(linked)).toBe(false);
   });
 
   test("a non-terminal run still inside its budget keeps its scratch though every pid is dead", () => {

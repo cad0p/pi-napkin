@@ -1163,7 +1163,10 @@ cleanup() {
   # populated VAULT (N2).
   cd "${VAULT:-/}" 2>/dev/null || cd /
   # An ops run has no worktree and no branch (#179 review F10): its scratch
-  # is a plain directory, removed below; no git runs here for it.
+  # is a plain directory, removed below; no git runs here for it. PIPELINE
+  # arrives with --emit-env, so a mode-B run that fails before the build
+  # finished still runs the worktree teardown below; on a scratch path it
+  # is a no-op (no registration, no branch) — #179 round-2 R5.
   local is_ops=0
   if [ "${PIPELINE:-worktree}" = "ops" ]; then
     is_ops=1
@@ -1517,7 +1520,20 @@ if [ "$PIPELINE" = "ops" ]; then
     cmd="$(printf 'NAPKIN_DISTILL_SCRATCH=%q NAPKIN_DISTILL_THROUGH=%q NAPKIN_DISTILL_DEFAULT_BRANCH=%q NAPKIN_DISTILL_ORIGIN=origin' "$SCRATCH" "$THROUGH_ENTRY_ID" "$DEFAULT_BRANCH")"
     cmd="$cmd$(printf ' %q' "${LAND_CMD[@]}")"
     cmd="$cmd$(printf ' --vault %q land --ops %q --run %q --through %q --continue' "$VAULT" "$OPS_FILE" "$RUN_ID" "$THROUGH_ENTRY_ID")"
-    OPS_CONFLICT_HINT="The scratch is kept at $SCRATCH for 7 days: read $SCRATCH/land/conflicts/ (napkin land --explain conflicts), fix ops.json or write <path>.resolved, then run: $cmd"
+    # #179 round-2 R4: promise the kept window only when the marker exists,
+    # and name what to fix by the conflict kind land reported.
+    local keep_note fix_note
+    if [ -f "$OPS_INTERNAL_DIR/kept-for-conflict" ]; then
+      keep_note="The scratch is kept at $SCRATCH for 7 days."
+    else
+      keep_note="The scratch at $SCRATCH could not be marked as kept, so the next sweep may reclaim it after an hour."
+    fi
+    if [ -d "$SCRATCH/land/conflicts" ] && [ -n "$(ls -A "$SCRATCH/land/conflicts" 2>/dev/null)" ]; then
+      fix_note="Read the sides in $SCRATCH/land/conflicts/ and write <path>.resolved there (napkin land --explain conflicts), or fix $OPS_FILE for an ops conflict."
+    else
+      fix_note="Fix the op land named in $OPS_FILE (napkin land --explain conflicts)."
+    fi
+    OPS_CONFLICT_HINT="$keep_note $fix_note Then run: $cmd"
   }
 
   ops_land() {
@@ -1583,6 +1599,16 @@ if [ "$PIPELINE" = "ops" ]; then
     fi
   fi
 
+  # The tip the run starts from (#179 round-2 R1): a carry-only land is
+  # recognised only on commits past it, so an earlier run's autocommit on a
+  # checkout that was behind origin can never be read as this run's.
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1; then
+    OPS_PRE_TIP="$(git -C "$VAULT" rev-parse -q --verify "refs/remotes/origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
+  else
+    OPS_PRE_TIP="$(git -C "$VAULT" rev-parse -q --verify "refs/heads/$DEFAULT_BRANCH" 2>/dev/null || true)"
+  fi
+  OPS_PRE_TIP="${OPS_PRE_TIP:-$START_SHA}"
+
   cd "$PARENT_CWD" || ops_fail "parent-cwd-missing" "The parent session's cwd is gone: $PARENT_CWD"
 
   AGENT_RC=0
@@ -1600,6 +1626,7 @@ if [ "$PIPELINE" = "ops" ]; then
     NAPKIN_DISTILL_NO_RECURSE=1 \
       NAPKIN_DISTILL_VAULT="$VAULT" \
       NAPKIN_DISTILL_RUN="$RUN_ID" \
+      NAPKIN_DISTILL_LABEL="$RUN_LABEL" \
       NAPKIN_DISTILL_ERROR_DIR="$ERROR_DIR" \
       "$TIMEOUT_BIN" --foreground -k "$TIMEOUT_KILL_GRACE_SECS" "$MAX_DURATION_SECS" \
         "$PI_BIN" "${pi_args[@]}" > /dev/null 2> "$pi_stderr" || AGENT_RC=$?
@@ -1633,15 +1660,17 @@ if [ "$PIPELINE" = "ops" ]; then
   # A carry-only land (ops that change nothing) ends at commit (a), which
   # carries no Distill-Run trailer (#179 review F1). It is still this run's
   # content: recognise it by its subject, which names this session's label,
-  # on the range the run could have landed (startSha..tip).
+  # on the range the run could have landed: past the tip it started from
+  # (#179 round-2 R1). The fence pins --label to RUN_LABEL, so the subject
+  # names this session whichever land made it.
   ops_carried_since_start() {
-    [ -n "$START_SHA" ] || return 1
+    [ -n "$OPS_PRE_TIP" ] || return 1
     if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
       git -C "$VAULT" fetch -q origin "$DEFAULT_BRANCH" 2>/dev/null || true
     fi
     local label_re
     label_re="$(printf '%s' "$RUN_LABEL" | sed 's/[^A-Za-z0-9_-]/./g')"
-    git -C "$VAULT" log --format=%s "$START_SHA..$(ops_tip_ref)" 2>/dev/null \
+    git -C "$VAULT" log --format=%s "$OPS_PRE_TIP..$(ops_tip_ref)" 2>/dev/null \
       | grep -Exq "autocommit: [0-9]+ files? written by session $label_re"
   }
   # The landing stands either way, but a checkout that did not reach the

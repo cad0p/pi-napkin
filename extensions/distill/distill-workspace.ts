@@ -1692,14 +1692,13 @@ export function sweepStaleWorktrees(
             stateForOrphan?.runningAt ??
             stateForOrphan?.buildingAt ??
             stateForOrphan?.queuedAt;
-          const orphanBudgetMs =
-            (stateForOrphan?.maxDurationSecs ?? 600) * 1000 + 90 * 1000;
+          const orphanBudgetMs = runBudgetMs(stateForOrphan?.maxDurationSecs);
           const orphanInBudget =
             stateForOrphan &&
             stateForOrphan.state !== "finished" &&
             stateForOrphan.state !== "failed" &&
             typeof orphanBasis === "string" &&
-            now - Date.parse(orphanBasis) < orphanBudgetMs;
+            elapsedSince(Date.parse(orphanBasis), now) < orphanBudgetMs;
           finished = orphanInBudget
             ? {
                 ok: false,
@@ -1892,12 +1891,19 @@ function isReclaimableScratchDir(
   }
   // A run blocked on a conflict keeps its scratch for `napkin land
   // --continue` (#179 review A2), for the kept window from the marker.
+  // lstat: a symlinked marker is not a marker (#179 round-2 R3), and an
+  // expired one falls through to the liveness checks instead of reclaiming
+  // outright.
   try {
-    const kept = fs.statSync(
+    const kept = fs.lstatSync(
       path.join(dirPath, DISTILL_SUBDIR, KEPT_FOR_CONFLICT_MARKER),
     );
-    if (now - kept.mtimeMs < KEPT_CONFLICT_SCRATCH_MS) return false;
-    return true;
+    if (
+      kept.isFile() &&
+      elapsedSince(kept.mtimeMs, now) < KEPT_CONFLICT_SCRATCH_MS
+    ) {
+      return false;
+    }
   } catch {
     // no marker: an ordinary run
   }
@@ -1913,14 +1919,50 @@ function isReclaimableScratchDir(
     typeof (state.runningAt ?? state.queuedAt) === "string"
   ) {
     const basis = Date.parse(state.runningAt ?? state.queuedAt);
-    const budgetMs = (state.maxDurationSecs ?? 600) * 1000 + 90 * 1000;
-    if (!Number.isNaN(basis) && now - basis < budgetMs) return false;
+    if (
+      !Number.isNaN(basis) &&
+      elapsedSince(basis, now) < runBudgetMs(state.maxDurationSecs)
+    ) {
+      return false;
+    }
   }
   const meta = readDistillMeta(dirPath);
   if (meta && !meta.finishedAt && meta.pid > 0 && isPidAlive(meta.pid)) {
     return false;
   }
   return true;
+}
+
+/** The SIGKILL grace a run's agent may outlive its budget by. */
+const RUN_KILL_GRACE_MS = 90 * 1000;
+
+/**
+ * A run's agent budget plus the kill grace, from an unvalidated run-state
+ * (#179 round-2 R2): clamped to the one-day bound validateRunState
+ * enforces, so a corrupt `maxDurationSecs` cannot pin a directory forever.
+ */
+function runBudgetMs(maxDurationSecs: number | undefined): number {
+  const secs =
+    typeof maxDurationSecs === "number" &&
+    Number.isFinite(maxDurationSecs) &&
+    maxDurationSecs > 0
+      ? Math.min(maxDurationSecs, 24 * 3600)
+      : 600;
+  return secs * 1000 + RUN_KILL_GRACE_MS;
+}
+
+/** Clock skew tolerated before a timestamp counts as from the future. */
+const FUTURE_SKEW_MS = 60 * 1000;
+
+/**
+ * Milliseconds since `ms` (#179 round-2 R2). A timestamp from the future (a
+ * clock rollback, a corrupt record) would keep a run "in budget" until the
+ * clock caught up with it, so it is not evidence of anything: it reads as
+ * infinitely old and pins nothing, leaving the pid checks to decide.
+ */
+function elapsedSince(ms: number, now: number): number {
+  if (ms > now + FUTURE_SKEW_MS) return Number.POSITIVE_INFINITY;
+  return Math.max(0, now - ms);
 }
 
 /** The cache-root name of a run directory: the branch suffix. */
