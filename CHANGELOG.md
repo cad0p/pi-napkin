@@ -28,6 +28,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Non-blocking distill spawn (closes #173)
 - *(distill)* A distill child cannot act as the session it distills (closes #111)
 - *(distill)* Fence allows a pipeline inside && / || and napkin <cmd> --help; ops prompt names napkin as the only executable (closes #180)
+- *(distill)* Fence allows napkin read-only file and daily path/read subcommands (closes #183)
 
 ### 💼 Other
 
