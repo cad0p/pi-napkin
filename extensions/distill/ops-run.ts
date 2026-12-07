@@ -37,9 +37,11 @@ const ENTRY_ID_SHAPE = /^[A-Za-z0-9_-]{1,64}$/;
 /** What the session prefix says about the run's boundary. */
 export interface SessionBoundary {
   /**
-   * The entry the run distills up to and including. The parent supplies it
-   * (the session leaf it read in memory, Q6 (e)); when the record predates
-   * the claim schema the snapshotted prefix's last entry is used instead.
+   * The entry the run distills up to and including: the parent's in-memory
+   * session leaf, supplied in the run-state (Q6 (e)). There is deliberately
+   * no fallback to the prefix's last line — an external appender or a
+   * rewound branch could put anything there, and an ops run without the
+   * parent's boundary must fail loudly instead of guessing (adversarial F5).
    */
   throughEntryId?: string;
   /** Ids on the branch from that entry back to the root (the current branch). */
@@ -63,7 +65,7 @@ export interface SessionBoundary {
  */
 export function readSessionBoundary(
   prefixFile: string,
-  expectedThrough?: string,
+  expectedThrough: string,
 ): SessionBoundary {
   const entries: ClaimSourceEntry[] = [];
   forEachSessionLine(prefixFile, (line) => {
@@ -96,17 +98,12 @@ export function readSessionBoundary(
         : {}),
     });
   });
-  const leafId =
-    expectedThrough ??
-    (entries.length > 0 ? entries[entries.length - 1].id : undefined);
-  const scan = scanBranchClaims(entries, leafId);
+  const scan = scanBranchClaims(entries, expectedThrough);
   return {
     ...(scan.leafId !== undefined ? { throughEntryId: scan.leafId } : {}),
     branchIds: new Set(scan.branch.map((entry) => entry.id)),
     claims: scan.claims,
-    ...(expectedThrough !== undefined && scan.leafId === undefined
-      ? { requestedMissing: expectedThrough }
-      : {}),
+    ...(scan.leafId === undefined ? { requestedMissing: expectedThrough } : {}),
   };
 }
 
@@ -201,15 +198,6 @@ export function scanDistillTrailers(args: {
   return index;
 }
 
-/** The newest landed distill of this whole branch, claim or no claim. */
-export function findPreviousDistill(args: {
-  vault: string;
-  defaultBranch: string;
-  branchIds: ReadonlySet<string>;
-}): PreviousDistill | undefined {
-  return scanDistillTrailers(args).byThrough;
-}
-
 /**
  * The range a run starts after (Q6 item 2): the newest claim on the branch
  * the vault confirms, else the newest `Distill-Through` on the branch (a
@@ -226,12 +214,17 @@ export function resolvePreviousDistill(args: {
     args.trailers.byRunId.get(runId),
   );
   if (confirmed) {
-    // The landed commit's trailer is the vault's truth; the claim's copy is
-    // the fallback when the commit names an entry that is not on this
-    // branch (a hand-edited session, or a claim copied out of a fork).
-    const through = args.branchIds.has(confirmed.through)
-      ? confirmed.through
-      : confirmed.claim.throughEntryId;
+    // The CLAIM's boundary wins when it is on this branch: the trailer scan
+    // pairs a run id with the first `Distill-Through` of the same commit,
+    // which is the claim's entry in every real landing but could be a
+    // different (8-hex) entry in a malformed one — starting the next run
+    // past the wrong entry would skip real content (adversarial F6). The
+    // commit's trailer is the fallback for a claim copied out of a fork.
+    const through = args.branchIds.has(confirmed.claim.throughEntryId)
+      ? confirmed.claim.throughEntryId
+      : args.branchIds.has(confirmed.through)
+        ? confirmed.through
+        : confirmed.claim.throughEntryId;
     return {
       previous: { commit: confirmed.commit, through },
       confirmedClaim: confirmed.claim,

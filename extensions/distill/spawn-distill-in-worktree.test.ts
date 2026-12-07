@@ -396,6 +396,25 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     expect(state?.snapshotBytes).toBe(fs.statSync(sessionFile).size);
   });
 
+  test("clamps a caller's cap at the write site (functional F6)", () => {
+    const { spawnFn } = makeMockSpawn();
+    const result = spawnDistillInWorktree({
+      vault,
+      sessionFile,
+      parentCwd: sessionDir,
+      maxDurationSecs: 600,
+      maxParallel: 1000,
+      spawnFn,
+    });
+    workspaces.push(result.workspace);
+    const state = readRunState(
+      runStatePath(resolveCacheRoot(vault), result.workspace.branchName),
+    );
+    // The validator accepts only [1, 64]; the record must be written inside
+    // it, never in a shape every run then dies on as failed:state-validation.
+    expect(state?.maxParallel).toBe(64);
+  });
+
   test("refuses a boundary that is not a session entry id", () => {
     const { spawnFn } = makeMockSpawn();
     expect(() =>

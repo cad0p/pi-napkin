@@ -18,6 +18,7 @@ import {
   hasCustomMessage,
   sendCustomMessageOnce,
 } from "../shared/custom-message";
+import { NAPKIN_CONTEXT_CUSTOM_TYPE } from "../shared/custom-types";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
 
 function loadShowStatus(vaultPath: string): boolean {
@@ -561,7 +562,7 @@ export default function (pi: ExtensionAPI) {
         sendCustomMessageOnce({
           poster: pi,
           sm: ctx.sessionManager as Partial<SessionManager>,
-          customType: "napkin-context",
+          customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
           content: e.message,
           onFallbackFailure: (err) => {
             if (ctx.hasUI) {
@@ -655,7 +656,7 @@ export default function (pi: ExtensionAPI) {
           sendCustomMessageOnce({
             poster: pi,
             sm: ctx.sessionManager as Partial<SessionManager>,
-            customType: "napkin-context",
+            customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
             content: overview.text,
             sendOptions: { triggerTurn: false },
             onFallbackFailure: (err) => {

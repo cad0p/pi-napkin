@@ -4,12 +4,13 @@ import * as path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { evaluateSessionClaimSkip } from "./index";
+import { evaluateSessionClaimSkip, readClaimRunOutcome } from "./index";
 import {
   type ClaimSourceEntry,
   DISTILL_CLAIM_CUSTOM_TYPE,
   DISTILL_SESSION_STATE_CUSTOM_TYPE,
   distillClaimData,
+  evaluateBranchClaimSkip,
   evaluateClaimSkip,
   isNapkinOwnEntry,
   parseDistillClaim,
@@ -203,6 +204,45 @@ describe("the parent's skip rule", () => {
     expect(decision.reason).toBe("no-claim");
   });
 
+  test("a boundary placed after the claim does not skip (functional F3)", () => {
+    // Hand-edited data: the boundary names a later entry, which would hide
+    // the real user message in between.
+    const entries = [
+      message("e1", null),
+      claim("c1", "e1", "run-1", "e3"),
+      message("e2", "c1"),
+      message("e3", "e2"),
+    ];
+    const decision = evaluateClaimSkip(scanBranchClaims(entries, "e3"));
+    expect(decision.skip).toBe(false);
+    expect(decision.reason).toBe("claim-boundary-missing");
+  });
+
+  test("the single-pass branch form agrees with the scanned form", () => {
+    const entries = [
+      message("m1", null),
+      claim("c1", "m1", "run-1", "m1"),
+      message("m2", "c1"),
+    ];
+    expect(evaluateBranchClaimSkip(entries)).toEqual(
+      evaluateClaimSkip(scanBranchClaims(entries, "m2")),
+    );
+  });
+
+  test("napkin-context's overview is an own entry, not content (functional F4)", () => {
+    const entries = [
+      message("m1", null),
+      claim("c1", "m1", "run-1", "m1"),
+      {
+        type: "custom_message",
+        id: "o1",
+        parentId: "c1",
+        customType: "napkin-context",
+      },
+    ];
+    expect(evaluateClaimSkip(scanBranchClaims(entries, "o1")).skip).toBe(true);
+  });
+
   test("a claim naming a boundary that is not on the branch does not skip", () => {
     // Hand-edited or foreign claim: throughEntryId is nowhere in the walk.
     const entries = [
@@ -299,6 +339,80 @@ describe("against pi's real session manager", () => {
       },
     };
     expect(evaluateSessionClaimSkip(handled).skip).toBe(true);
+  });
+});
+
+describe("the claim's run outcome gates the skip (adversarial F1)", () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "claims-outcome-"));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function writeRun(
+    runId: string,
+    state: string,
+    terminalClass?: string,
+  ): void {
+    fs.writeFileSync(
+      path.join(root, `${runId}.request.json`),
+      JSON.stringify({
+        version: 1,
+        state,
+        branchName: `distill/${runId}`,
+        worktreePath: path.join(root, runId),
+        queuedAt: new Date().toISOString(),
+        ...(terminalClass ? { terminalClass } : {}),
+      }),
+    );
+  }
+
+  const runId = "abcdef-1700000001";
+  const sm = {
+    getBranch: () => [message("m1", null), claim("c1", "m1", runId, "m1")],
+  };
+  const read = (id: string) => readClaimRunOutcome(root, id);
+
+  test("a failed run does not suppress the retry", () => {
+    writeRun(runId, "failed", "failed:queue-timeout");
+    expect(read(runId)).toBe("failed");
+    expect(evaluateSessionClaimSkip(sm, read)).toEqual({
+      skip: false,
+      reason: "claim-run-failed",
+    });
+  });
+
+  test("a finished run with a failure class also retries", () => {
+    writeRun(runId, "finished", "failed:land-error");
+    expect(read(runId)).toBe("failed");
+    expect(evaluateSessionClaimSkip(sm, read).skip).toBe(false);
+  });
+
+  test("no-content skips: the range was read and there was nothing", () => {
+    writeRun(runId, "finished", "no-content");
+    expect(read(runId)).toBe("succeeded");
+    expect(evaluateSessionClaimSkip(sm, read).skip).toBe(true);
+  });
+
+  test("a merged run skips", () => {
+    writeRun(runId, "finished", "merged-content");
+    expect(evaluateSessionClaimSkip(sm, read).skip).toBe(true);
+  });
+
+  test("an in-flight run skips; the single-flight queue serializes it", () => {
+    writeRun(runId, "running");
+    expect(read(runId)).toBe("in-flight");
+    expect(evaluateSessionClaimSkip(sm, read).skip).toBe(true);
+  });
+
+  test("a missing record (crashed, refused, GC'd) never suppresses", () => {
+    expect(read(runId)).toBe("unknown");
+    expect(evaluateSessionClaimSkip(sm, read)).toEqual({
+      skip: false,
+      reason: "claim-run-unknown",
+    });
   });
 });
 

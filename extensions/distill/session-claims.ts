@@ -20,23 +20,20 @@
  * it to resolve the range, so neither side pulls pi into the other.
  */
 
-/** Hidden CustomEntry type of a distill claim. */
-export const DISTILL_CLAIM_CUSTOM_TYPE = "napkin-distill-claim";
-
-/** Hidden CustomEntry type of the `/distill-auto-this-session` pause state. */
-export const DISTILL_SESSION_STATE_CUSTOM_TYPE = "napkin-distill-session-state";
-
-/**
- * Custom entry / message types this package writes into a session. None of
- * them is content to distill: a session whose only new entries are these
- * has nothing new for a run (Q6 item 4).
- */
-export const NAPKIN_OWN_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+import {
   DISTILL_CLAIM_CUSTOM_TYPE,
   DISTILL_SESSION_STATE_CUSTOM_TYPE,
-  "napkin-distill-overlap",
-  "napkin-distill-setup",
-]);
+  NAPKIN_OWN_CUSTOM_TYPES,
+} from "../shared/custom-types";
+
+// Re-exported: the distill helper bundle and the extension both import these
+// from here, and the canonical strings live in the shared module so
+// napkin-context's overview counts as one of ours (functional F4).
+export {
+  DISTILL_CLAIM_CUSTOM_TYPE,
+  DISTILL_SESSION_STATE_CUSTOM_TYPE,
+  NAPKIN_OWN_CUSTOM_TYPES,
+};
 
 /** Entry ids and run ids travel into git trailers and the prompt. */
 const ID_SHAPE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -176,26 +173,50 @@ export function scanBranchClaims(
 /**
  * The parent's cheap skip rule (Q6 item 2): with a claim on the current
  * branch, skip the spawn when every entry after its `throughEntryId` is
- * pi-napkin's own. `throughEntryId` is normally the claim's own parent,
- * but a hand-edited or copied session may name anything; when it is not on
- * the branch the answer is "do not skip" — a wasted run beats a silent
- * gap.
+ * pi-napkin's own.
+ *
+ * One reverse pass, no Map and no re-walk: the parent already holds the
+ * branch array from `getBranch()`, and the shutdown path may not spend more
+ * than a few milliseconds here (functional F5). `scanBranchClaims` stays for
+ * the prefix side, where the branch has to be reconstructed from `parentId`.
+ *
+ * The boundary must sit STRICTLY before the claim. The writer always names
+ * the claim's parent, so data that places it at or after the claim is
+ * malformed; accepting it would hide the real entries in between, and a user
+ * message must never be skipped (functional F3).
  */
-export function evaluateClaimSkip(scan: BranchClaimScan): ClaimSkipDecision {
-  const lastClaim = scan.lastClaim;
+export function evaluateBranchClaimSkip(
+  branch: readonly ClaimSourceEntry[],
+): ClaimSkipDecision {
+  let claimIndex = -1;
+  let lastClaim: DistillClaim | undefined;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const claim = parseDistillClaim(branch[i]);
+    if (claim) {
+      claimIndex = i;
+      lastClaim = claim;
+      break;
+    }
+  }
   if (!lastClaim) return { skip: false, reason: "no-claim" };
-  const index = scan.branch.findIndex(
-    (entry) => entry.id === lastClaim.throughEntryId,
+  const boundaryIndex = branch.findIndex(
+    (entry, index) =>
+      index < claimIndex && entry.id === lastClaim.throughEntryId,
   );
-  if (index < 0) {
+  if (boundaryIndex < 0) {
     return { skip: false, reason: "claim-boundary-missing", lastClaim };
   }
-  for (let i = index + 1; i < scan.branch.length; i++) {
-    if (!isNapkinOwnEntry(scan.branch[i])) {
+  for (let i = boundaryIndex + 1; i < branch.length; i++) {
+    if (!isNapkinOwnEntry(branch[i])) {
       return { skip: false, reason: "new-content", lastClaim };
     }
   }
   return { skip: true, reason: "no-new-content", lastClaim };
+}
+
+/** Convenience over an already-scanned branch (the helper's shape). */
+export function evaluateClaimSkip(scan: BranchClaimScan): ClaimSkipDecision {
+  return evaluateBranchClaimSkip(scan.branch);
 }
 
 /**

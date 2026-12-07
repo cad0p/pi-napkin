@@ -41,17 +41,25 @@ and a fork's copied claims count only if the fork's branch reaches them):
 
 The auto paths skip the spawn when every entry after the last claim's
 boundary is pi-napkin's own (claims, the pause state, the completion
-messages), so a resumed session with nothing new stops re-distilling. The git
-confirmation runs in the helper; pi's side is an in-memory
-`getLeafId`/`getBranch` read with no git and no session parse.
+messages, napkin-context's overview), so a resumed session with nothing new
+stops re-distilling — but only while that claim's run can still land. The
+parent reads the run's own record: skip while it is in flight or finished
+with a success class (`merged-content`, `merged-local`, `no-content`), retry
+on the next tick after any `failed:` class, and retry when the record is gone
+(crashed, refused, garbage-collected) — one re-read, never a silent gap. The
+git confirmation still runs in the helper; pi's side is an in-memory
+`getBranch` read plus that one small run-state read.
 
 `distill.maxParallel` (default 4, clamped 1–64) caps concurrent runs per
 vault. Every run-state request in the cache root is a queue entry ordered by
 `queuedAt`; a run starts when fewer than `maxParallel` live runs are ahead
 of it and no live run of the same session is ahead of it. The wait is in the
 detached helper (`distill-queue.ts`), recorded as run-state `waiting`, with
-crashed holders reclaimed by pid liveness and a bound of the agent budget plus
-three minutes (`failed:queue-timeout` past it). Both pipelines queue.
+a bound of the agent budget plus three minutes (`failed:queue-timeout` past
+it). A holder counts only inside its own lifetime (queue wait + agent budget
++ grace) and the sweep's 24-hour pid-evidence decay, so a crashed run with a
+recycled pid frees its slot; a record that fails the structural check contends
+for nothing. Both pipelines queue.
 
 ## Integration (worktree fallback): origin-first, two commits
 

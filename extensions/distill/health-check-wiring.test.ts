@@ -170,6 +170,18 @@ function makeNoopSpawnFn(): typeof spawn {
  * tests never hand-duplicate it. Returns the deterministic paths the
  * detached build will materialise.
  */
+/** The last entry id of a session file (what the parent passes as the boundary). */
+function lastSessionEntryId(sessionFile: string): string {
+  const ids = fs
+    .readFileSync(sessionFile, "utf-8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as { type?: string; id?: string })
+    .filter((entry) => entry.type !== "session" && typeof entry.id === "string")
+    .map((entry) => entry.id as string);
+  return ids[ids.length - 1];
+}
+
 function queueDistillRequest(
   vault: string,
   sessionFile: string,
@@ -185,6 +197,9 @@ function queueDistillRequest(
     parentCwd,
     maxDurationSecs: 600,
     spawnFn: makeNoopSpawnFn(),
+    // Production always names the boundary; an ops run without one is
+    // refused (adversarial F5).
+    throughEntryId: lastSessionEntryId(sessionFile),
   });
   return {
     stateFile: runStatePath(

@@ -639,10 +639,17 @@ function build(stateFile: string): void {
       const touched = ops ? [] : extractTouchedFilesFromPrefix(prefixPath);
 
       step = "boundary";
-      // The parent's leaf is the boundary when it named one (Q6 (e)); the
-      // helper verifies it is inside the snapshot rather than trusting it.
+      // The parent's leaf is the run's boundary (Q6 (e)); the helper verifies
+      // it against the snapshot rather than trusting it, and there is no
+      // fallback to the prefix's last line — that could be an abandoned
+      // branch or an external append (adversarial F5).
+      if (ops && !req.throughEntryId) {
+        throw new Error(
+          "the request carries no throughEntryId, so the run has no boundary (an ops run without the parent's leaf is refused rather than guessed)",
+        );
+      }
       const boundary = ops
-        ? readSessionBoundary(prefixPath, req.throughEntryId)
+        ? readSessionBoundary(prefixPath, req.throughEntryId as string)
         : undefined;
       if (ops && boundary?.requestedMissing !== undefined) {
         throw new Error(

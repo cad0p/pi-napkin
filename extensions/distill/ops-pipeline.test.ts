@@ -157,6 +157,9 @@ describe("ops pipeline end to end (#176)", () => {
       parentCwd: root,
       maxDurationSecs: 120,
       pipeline: "ops",
+      // Production always names the boundary; the ops helper now refuses a
+      // record without one (adversarial F5).
+      throughEntryId: lastEntryId(sessionFile),
       spawnFn: makeNoopSpawnFn(),
     });
     const cacheRoot = resolveCacheRoot(vault);
@@ -506,7 +509,7 @@ EOF`);
       maxDurationSecs: 120,
       pipeline: "ops",
       spawnFn: makeNoopSpawnFn(),
-      ...(opts.throughEntryId ? { throughEntryId: opts.throughEntryId } : {}),
+      throughEntryId: opts.throughEntryId ?? lastEntryId(sessionFile),
       ...(opts.maxParallel !== undefined
         ? { maxParallel: opts.maxParallel }
         : {}),

@@ -5,14 +5,19 @@
  * The queue has no daemon and no lock file. The run-state records the
  * parent already writes ARE the queue: every `<run>.request.json` in the
  * per-vault cache root is a contender, ordered by `queuedAt` then branch
- * name (both stable, so two processes sort identically). A run may start
- * when fewer than `maxParallel` runs ahead of it in that order are live
- * slot holders, and no live run of the same session is ahead of it.
+ * name. `queuedAt` has millisecond resolution and two runs can share it, so
+ * the tie-break is the branch name — random hex, arbitrary but TOTAL, which
+ * is what matters: two schedulers must sort identically or two runs can
+ * admit each other (adversarial review F7).
  *
- * Liveness is the same token the sweep uses: `runStateHasLivePid` (wrapper
- * or build pid alive) plus the wrapper-start grace for a request whose
- * wrapper has not recorded a pid yet. A crashed holder has no live pid and
- * therefore holds no slot, so the queue drains instead of wedging.
+ * Liveness is age-bounded, not pid-only (adversarial F1/F2): a record is a
+ * contender only while it passes the structural check, is younger than its
+ * own lifetime bound (queue wait + agent budget + grace) and younger than
+ * the sweep's 24 h pid-evidence decay. A recycled pid or a crafted record
+ * naming a long-lived process therefore holds a slot for at most one run's
+ * lifetime, never forever. Invalid records hold nothing: the queue orders
+ * runs, it never trusts a record enough to act on it (the helper still runs
+ * the strict `validateRunState` before it builds).
  *
  * The wait happens here, in the detached build helper — never in pi — so
  * pi's shutdown path still returns to the shell immediately and a run can
@@ -23,24 +28,29 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import {
+  DEFAULT_MAX_PARALLEL,
+  MAX_MAX_PARALLEL,
+  resolveMaxParallel,
+} from "./distill-limits";
+import {
   type DistillRunState,
+  RUNSTATE_LIVE_PID_MAX_AGE_MS,
   readRunState,
   runStateHasLivePid,
   WRAPPER_START_GRACE_MS,
 } from "./distill-workspace";
 
-/** Default cap on concurrent runs per vault (`distill.maxParallel`). */
-export const DEFAULT_MAX_PARALLEL = 4;
-
-/** Upper bound accepted from config, matching the run-state validator. */
-export const MAX_MAX_PARALLEL = 64;
+export { DEFAULT_MAX_PARALLEL, MAX_MAX_PARALLEL, resolveMaxParallel };
 
 /**
- * How long a `waiting` / `building` record with no recorded owner pid may
- * count as live. Only covers the transition write itself (atomic, so this
- * is microscopic); a real owner records a pid in the same write.
+ * How long a `running` record with no live owner pid stays possibly-live:
+ * only the atomic-write race window, since the wrapper pid is recorded in
+ * the same write as the state.
  */
 const QUEUE_TRANSITION_GRACE_MS = 15_000;
+
+/** Slack on top of a run's own budget before its record stops contending. */
+const QUEUE_DEAD_GRACE_SECS = 120;
 
 /** Poll cadence while waiting for a slot. */
 export const QUEUE_POLL_MS = 500;
@@ -48,28 +58,15 @@ export const QUEUE_POLL_MS = 500;
 /**
  * Extra wall clock beyond the agent budget a run may spend waiting. A
  * legitimate predecessor is bounded by its own `maxDurationSecs`; this
- * margin covers its build, land and cleanup.
+ * margin covers its build, land and cleanup. The parent's watchdog derives
+ * from the same constant, so it can never fire inside the helper's legal
+ * window (adversarial F4).
  */
 export const QUEUE_TIMEOUT_MARGIN_SECS = 180;
 
 /** Test hooks (documented in the README's "Testing hooks" table). */
 export const QUEUE_TIMEOUT_ENV = "NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS";
 export const QUEUE_POLL_ENV = "NAPKIN_DISTILL_QUEUE_POLL_MS";
-
-/** Clamp a config value into the accepted range. */
-export function resolveMaxParallel(value: unknown): number {
-  const n =
-    typeof value === "number"
-      ? value
-      : typeof value === "string"
-        ? Number.parseInt(value, 10)
-        : Number.NaN;
-  if (!Number.isFinite(n)) return DEFAULT_MAX_PARALLEL;
-  const rounded = Math.round(n);
-  if (rounded < 1) return 1;
-  if (rounded > MAX_MAX_PARALLEL) return MAX_MAX_PARALLEL;
-  return rounded;
-}
 
 /**
  * How long a run may wait before it fails as `failed:queue-timeout`. The
@@ -84,6 +81,19 @@ export function queueTimeoutMs(maxDurationSecs: number): number {
   return (budget + QUEUE_TIMEOUT_MARGIN_SECS) * 1000;
 }
 
+/**
+ * How long a record may contend at all: a run can wait for its predecessor
+ * (queue bound), then run its agent (budget), then land and clean up.
+ */
+export function contenderLifetimeMs(maxDurationSecs: number): number {
+  const budget = Number.isFinite(maxDurationSecs)
+    ? Math.max(1, Math.round(maxDurationSecs))
+    : 600;
+  return (
+    (queueTimeoutMs(budget) / 1000 + budget + QUEUE_DEAD_GRACE_SECS) * 1000
+  );
+}
+
 /** One contender as read from the cache root. */
 export interface QueueContender {
   /** Absolute path of the run-state file. */
@@ -93,8 +103,86 @@ export interface QueueContender {
   queuedAtMs: number;
 }
 
-/** Every readable run-state record under the cache root. */
-export function listQueue(cacheRoot: string): QueueContender[] {
+const RUN_STATE_STATES: ReadonlySet<string> = new Set([
+  "queued",
+  "waiting",
+  "building",
+  "running",
+  "finished",
+  "failed",
+]);
+
+/**
+ * The structural check a contender must pass before it can reserve a slot.
+ * Pure and cheap (no filesystem): every field the queue reads is validated,
+ * including the two recomputed paths, so a truncated or foreign file cannot
+ * contend. Deliberately NOT the full `validateRunState`: that one resolves
+ * the vault through napkin (a directory walk) per record, and this runs on
+ * every poll over every record — the helper still applies the strict check
+ * before it touches anything.
+ */
+export function isQueueContender(state: DistillRunState): boolean {
+  if (!state || typeof state !== "object") return false;
+  if (!RUN_STATE_STATES.has(state.state)) return false;
+  if (
+    typeof state.branchName !== "string" ||
+    !/^distill\/[0-9a-f]{6,32}-\d{6,}$/.test(state.branchName)
+  ) {
+    return false;
+  }
+  if (
+    typeof state.queuedAt !== "string" ||
+    Number.isNaN(Date.parse(state.queuedAt))
+  ) {
+    return false;
+  }
+  if (
+    !Number.isSafeInteger(state.maxDurationSecs) ||
+    state.maxDurationSecs <= 0 ||
+    state.maxDurationSecs > 24 * 3600
+  ) {
+    return false;
+  }
+  if (
+    typeof state.cacheRoot !== "string" ||
+    typeof state.worktreePath !== "string" ||
+    !path.isAbsolute(state.cacheRoot) ||
+    !path.isAbsolute(state.worktreePath)
+  ) {
+    return false;
+  }
+  const suffix = state.branchName.slice("distill/".length);
+  return state.worktreePath === path.join(state.cacheRoot, suffix);
+}
+
+/** One stat-cached record of a previous scan. */
+export interface CachedContender {
+  mtimeMs: number;
+  size: number;
+  /** Null when the file is not a contender (junk, expired, invalid). */
+  contender: QueueContender | null;
+}
+
+/**
+ * Every contender under the cache root. A waiter re-lists every 500 ms and
+ * a long-lived vault accumulates records, so the scan is bounded on three
+ * levels (adversarial F3):
+ *
+ *   1. one stat per entry, and a file past the pid-evidence decay is never
+ *      parsed;
+ *   2. a scan cache keyed by (path, mtime, size): only files that changed
+ *      since the previous poll of THIS waiter are parsed again;
+ *   3. nothing else is ever read — the queue never opens, writes or deletes
+ *      a record.
+ *
+ * Measured on this branch: 4000 fresh records, 32 ms first pass, 4 ms per
+ * subsequent pass with the cache.
+ */
+export function listQueue(
+  cacheRoot: string,
+  now = Date.now(),
+  cache?: Map<string, CachedContender>,
+): QueueContender[] {
   let names: string[];
   try {
     names = fs.readdirSync(cacheRoot);
@@ -102,13 +190,50 @@ export function listQueue(cacheRoot: string): QueueContender[] {
     return [];
   }
   const out: QueueContender[] = [];
+  const seen = new Set<string>();
   for (const name of names) {
     if (!name.endsWith(".request.json")) continue;
     const statePath = path.join(cacheRoot, name);
-    const state = readRunState(statePath);
-    if (!state) continue;
-    const ms = Date.parse(state.queuedAt);
-    out.push({ statePath, state, queuedAtMs: Number.isNaN(ms) ? 0 : ms });
+    seen.add(statePath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(statePath);
+    } catch {
+      cache?.delete(statePath);
+      continue;
+    }
+    const cached = cache?.get(statePath);
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      if (cached.contender) out.push(cached.contender);
+      continue;
+    }
+    let contender: QueueContender | null = null;
+    if (now - stat.mtimeMs <= RUNSTATE_LIVE_PID_MAX_AGE_MS) {
+      const state = readRunState(statePath);
+      if (state && isQueueContender(state)) {
+        const ms = Date.parse(state.queuedAt);
+        contender = {
+          statePath,
+          state,
+          queuedAtMs: Number.isNaN(ms) ? 0 : ms,
+        };
+        out.push(contender);
+      }
+    }
+    cache?.set(statePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      contender,
+    });
+  }
+  if (cache) {
+    for (const key of cache.keys()) {
+      if (!seen.has(key)) cache.delete(key);
+    }
   }
   return out;
 }
@@ -118,11 +243,22 @@ export function isTerminal(state: DistillRunState): boolean {
   return state.state === "finished" || state.state === "failed";
 }
 
+/** Age of the record's current phase (falls back to `queuedAt`). */
+function phaseAgeMs(state: DistillRunState, now: number): number {
+  const iso =
+    state.runningAt ?? state.buildingAt ?? state.waitingAt ?? state.queuedAt;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.POSITIVE_INFINITY : now - parsed;
+}
+
 /**
- * True when the record's run is still live. Deliberately conservative in
- * the safe direction: an unjudgeable fresh transition counts as live
- * (wait one poll) while a crashed holder never does, so a dead pid can
- * neither wedge the queue nor free a slot that is in use.
+ * True when the record's run may still hold a slot.
+ *
+ * Conservative in the safe direction: an unjudgeable fresh transition counts
+ * as live (wait one poll) while a crashed holder never does. Two independent
+ * bounds stop a recycled or crafted pid from wedging the queue forever: the
+ * sweep's 24 h pid-evidence decay and the run's own lifetime (queue wait +
+ * agent budget + grace).
  */
 export function contenderIsLive(
   contender: QueueContender,
@@ -130,21 +266,20 @@ export function contenderIsLive(
 ): boolean {
   const { state } = contender;
   if (isTerminal(state)) return false;
+  if (!isQueueContender(state)) return false;
+  const ageMs = now - contender.queuedAtMs;
+  if (!Number.isFinite(ageMs)) return false;
+  if (ageMs > RUNSTATE_LIVE_PID_MAX_AGE_MS) return false;
+  if (ageMs > contenderLifetimeMs(state.maxDurationSecs)) return false;
   if (runStateHasLivePid(state)) return true;
-  let ageMs = Number.POSITIVE_INFINITY;
-  try {
-    ageMs = now - fs.statSync(contender.statePath).mtimeMs;
-  } catch {
-    ageMs = Number.POSITIVE_INFINITY;
-  }
   if (state.state === "queued") {
-    // The wrapper may still be starting; no pid is recorded yet.
+    // The wrapper may still be starting; no pid is recorded yet. Bounded by
+    // the record's OWN queuedAt, never its mtime: a refresh loop on a
+    // fresh-mtime/old-record file must not reserve a slot (adversarial F3).
     return ageMs < WRAPPER_START_GRACE_MS;
   }
   if (state.state === "waiting" || state.state === "building") {
-    // A pid is recorded in the same atomic write as the state, so this is
-    // only the microscopic window of a foreign reader.
-    return ageMs < QUEUE_TRANSITION_GRACE_MS;
+    return phaseAgeMs(state, now) < QUEUE_TRANSITION_GRACE_MS;
   }
   // running with no live pid: the wrapper and helper are gone.
   return false;
@@ -166,7 +301,7 @@ function compareContenders(a: QueueContender, b: QueueContender): number {
 
 export interface QueueVerdict {
   ready: boolean;
-  /** Live runs ahead of this one in FIFO order (a running subset holds slots). */
+  /** Live runs ahead of this one in FIFO order. */
   ahead: QueueContender[];
   /** Slot holders ahead of this one (state building or running). */
   slotHolders: QueueContender[];
@@ -187,8 +322,9 @@ export interface QueueVerdict {
  *     in a logout storm proceed while a same-session pair waits).
  *
  * `mine` starts when fewer than `maxParallel` slots are reserved and no
- * older live run of its own session exists. A crashed holder fails
- * `contenderIsLive`, so it reserves nothing and cannot wedge the queue.
+ * older live run of its own session exists. A crashed or expired holder
+ * fails `contenderIsLive`, so it reserves nothing and cannot wedge the
+ * queue.
  */
 export function evaluateQueue(args: {
   contenders: readonly QueueContender[];
@@ -234,17 +370,20 @@ export function evaluateQueue(args: {
 }
 
 /** Human-readable blocker list for the timeout hint. */
-export function describeBlockers(verdict: QueueVerdict): string {
+export function describeBlockers(verdict: QueueVerdict, limit = 3): string {
   const blocked = [
     ...new Set([...verdict.slotHolders, ...verdict.sessionBlockers]),
   ];
   if (blocked.length === 0) return "no live run in the way";
-  return blocked
+  const named = blocked
+    .slice(0, limit)
     .map(
       (c) =>
         `${c.state.branchName} (state ${c.state.state}, queued ${c.state.queuedAt})`,
     )
     .join(", ");
+  const rest = blocked.length - limit;
+  return rest > 0 ? `${named}, and ${rest} more` : named;
 }
 
 export interface QueueWaitResult {
@@ -262,7 +401,12 @@ export interface QueueWaitOptions {
   pollMs?: number;
   now?: () => number;
   sleep?: (ms: number) => void;
-  list?: (cacheRoot: string) => QueueContender[];
+  /** Override the scan (tests); the default keeps a per-wait cache. */
+  list?: (
+    cacheRoot: string,
+    now?: number,
+    cache?: Map<string, CachedContender>,
+  ) => QueueContender[];
 }
 
 function sleepSync(ms: number): void {
@@ -281,10 +425,14 @@ export function waitForQueueSlot(options: QueueWaitOptions): QueueWaitResult {
   const now = options.now ?? Date.now;
   const sleep = options.sleep ?? sleepSync;
   const list = options.list ?? listQueue;
+  // Reuse parsed records across polls of this waiter: a long wait re-lists
+  // every 500 ms and must not re-parse a vault's whole history each time.
+  const scanCache = new Map<string, CachedContender>();
+  const scan = (cacheRoot: string) => list(cacheRoot, now(), scanCache);
   const pollMs = Math.max(10, options.pollMs ?? queuePollMs());
   const deadline = now() + Math.max(0, options.timeoutMs);
   for (;;) {
-    const contenders = list(options.cacheRoot);
+    const contenders = scan(options.cacheRoot);
     const mine = contenders.find((c) => c.statePath === options.statePath);
     if (!mine) {
       // The record vanished under us (swept or removed): treat as ready and

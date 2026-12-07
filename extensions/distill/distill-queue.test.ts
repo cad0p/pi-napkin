@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -5,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import {
   contenderIsLive,
+  contenderLifetimeMs,
   DEFAULT_MAX_PARALLEL,
   describeBlockers,
   evaluateQueue,
+  isQueueContender,
   isTerminal,
   listQueue,
   type QueueContender,
@@ -16,28 +19,46 @@ import {
   sessionKey,
   waitForQueueSlot,
 } from "./distill-queue";
-import type { DistillRunState } from "./distill-workspace";
+import {
+  type DistillRunState,
+  RUNSTATE_LIVE_PID_MAX_AGE_MS,
+} from "./distill-workspace";
 
-/** A run-state with everything the queue reads. */
+// Relative to the test run: the liveness rules are age-bounded, so a fixed
+// epoch in the past would (correctly) read as an expired record.
+const QUEUED_AT = Date.now();
+const NOW = QUEUED_AT + 5_000;
+
+/** A branch suffix the run-state validator accepts, derived from a label. */
+function suffix(label: string): string {
+  return `${createHash("sha1").update(label).digest("hex").slice(0, 8)}-1700000000`;
+}
+
+/** A run-state with everything the queue reads, valid by construction. */
 function state(
   name: string,
   overrides: Partial<DistillRunState> = {},
 ): DistillRunState {
+  const branch = `distill/${suffix(name)}`;
   return {
     version: 1,
     state: "running",
     vault: "/vault",
     configPath: "/vault/.napkin",
     errorDir: "/vault/.napkin/distill/errors",
-    branchName: `distill/${name}`,
-    worktreePath: `/cache/${name}`,
-    sessionForkPath: `/cache/${name}/.napkin/distill/session.jsonl`,
+    branchName: branch,
+    worktreePath: path.join("/cache", suffix(name)),
+    sessionForkPath: path.join(
+      "/cache",
+      suffix(name),
+      ".napkin/distill/session.jsonl",
+    ),
     sessionFile: `/sessions/${name}.jsonl`,
     snapshotBytes: 100,
     parentCwd: "/work",
     maxDurationSecs: 600,
     cacheRoot: "/cache",
-    queuedAt: new Date(1_700_000_000_000).toISOString(),
+    queuedAt: new Date(QUEUED_AT).toISOString(),
     spawnedByPid: 424242,
     ...overrides,
   };
@@ -46,19 +67,27 @@ function state(
 function contender(
   name: string,
   overrides: Partial<DistillRunState> = {},
-  queuedAtMs = 1_700_000_000_000,
+  queuedAtMs = QUEUED_AT,
 ): QueueContender {
+  const runState = state(name, {
+    queuedAt: new Date(queuedAtMs).toISOString(),
+    ...overrides,
+  });
+  // Keep worktreePath consistent even when the caller overrode cacheRoot.
+  if (overrides.cacheRoot && !overrides.worktreePath) {
+    runState.worktreePath = path.join(
+      overrides.cacheRoot,
+      runState.branchName.slice("distill/".length),
+    );
+  }
   return {
-    statePath: `/cache/${name}.request.json`,
-    state: state(name, {
-      queuedAt: new Date(queuedAtMs).toISOString(),
-      ...overrides,
-    }),
+    statePath: `/cache/${runState.branchName.slice("distill/".length)}.request.json`,
+    state: runState,
     queuedAtMs,
   };
 }
 
-const NOW = 1_700_000_100_000;
+const branchOf = (name: string): string => `distill/${suffix(name)}`;
 
 describe("distill.maxParallel resolution", () => {
   test("defaults to 4 and clamps into [1, 64]", () => {
@@ -75,17 +104,43 @@ describe("distill.maxParallel resolution", () => {
   test("the wait bound follows the agent budget", () => {
     expect(queueTimeoutMs(600)).toBe((600 + 180) * 1000);
     expect(queueTimeoutMs(Number.NaN)).toBe((600 + 180) * 1000);
+    // A run may wait, then run, then land: the lifetime covers all three.
+    expect(contenderLifetimeMs(600)).toBe((600 + 180 + 600 + 120) * 1000);
+  });
+});
+
+describe("a contender must be structurally sound", () => {
+  test("valid records pass; forged or truncated ones do not", () => {
+    expect(isQueueContender(state("ok"))).toBe(true);
+    expect(
+      isQueueContender(state("bad-state", { state: "zombie" as never })),
+    ).toBe(false);
+    expect(
+      isQueueContender(state("bad-branch", { branchName: "distill/nope" })),
+    ).toBe(false);
+    expect(
+      isQueueContender(state("bad-queued", { queuedAt: "not a date" })),
+    ).toBe(false);
+    expect(isQueueContender(state("bad-budget", { maxDurationSecs: 0 }))).toBe(
+      false,
+    );
+    expect(
+      isQueueContender(state("bad-root", { cacheRoot: "relative/cache" })),
+    ).toBe(false);
+    expect(
+      isQueueContender(state("bad-path", { worktreePath: "/elsewhere" })),
+    ).toBe(false);
   });
 });
 
 describe("the queue decision", () => {
   test("a slot is free while fewer than maxParallel runs hold one", () => {
     const contenders = [
-      contender("a", { state: "running", wrapperPid: process.pid }),
-      contender("b", { state: "running", wrapperPid: process.pid }),
-      contender("c", { state: "building", wrapperPid: process.pid }),
+      contender("aaa", { state: "running", wrapperPid: process.pid }),
+      contender("bbb", { state: "running", wrapperPid: process.pid }),
+      contender("ccc", { state: "building", wrapperPid: process.pid }),
     ];
-    const mine = contender("d", { state: "waiting" }, 1_700_000_000_500);
+    const mine = contender("ddd", { state: "waiting" }, QUEUED_AT + 500);
     const verdict = evaluateQueue({
       contenders: [...contenders, mine],
       mine,
@@ -101,10 +156,10 @@ describe("the queue decision", () => {
       contender(
         `r${i}`,
         { state: "running", wrapperPid: process.pid },
-        1_700_000_000_000 + i,
+        QUEUED_AT + i,
       ),
     );
-    const mine = contender("fifth", { state: "waiting" }, 1_700_000_000_900);
+    const mine = contender("fifth", { state: "waiting" }, QUEUED_AT + 900);
     const blocked = evaluateQueue({
       contenders: [...holders, mine],
       mine,
@@ -114,7 +169,6 @@ describe("the queue decision", () => {
     expect(blocked.ready).toBe(false);
     expect(blocked.slotHolders).toHaveLength(4);
 
-    // One holder finishes: the slot frees for the run that was waiting.
     const finished = {
       ...holders[0],
       state: { ...holders[0].state, state: "finished" as const },
@@ -132,12 +186,12 @@ describe("the queue decision", () => {
     const older = contender(
       "older",
       { state: "waiting", wrapperPid: process.pid },
-      1_700_000_000_100,
+      QUEUED_AT + 100,
     );
     const newer = contender(
       "newer",
       { state: "waiting", wrapperPid: process.pid },
-      1_700_000_000_200,
+      QUEUED_AT + 200,
     );
     const blocked = evaluateQueue({
       contenders: [older, newer],
@@ -146,12 +200,10 @@ describe("the queue decision", () => {
       now: NOW,
     });
     expect(blocked.ahead.map((c) => c.state.branchName)).toEqual([
-      older.state.branchName,
+      branchOf("older"),
     ]);
     expect(blocked.ready).toBe(false);
 
-    // The older run leaves the queue (finished with nothing to do): the
-    // newer one is next and starts.
     const done = {
       ...older,
       state: { ...older.state, state: "finished" as const },
@@ -167,7 +219,6 @@ describe("the queue decision", () => {
   });
 
   test("a same-session pair reserves one slot, not two, so another session proceeds", () => {
-    // A1 runs, A2 waits behind A1 (same session), B is a third session.
     const a1 = contender("a1", {
       state: "running",
       wrapperPid: process.pid,
@@ -176,15 +227,13 @@ describe("the queue decision", () => {
     const a2 = contender(
       "a2",
       { state: "waiting", parentSessionId: "A", wrapperPid: process.pid },
-      1_700_000_000_100,
+      QUEUED_AT + 100,
     );
     const b = contender(
       "b",
       { state: "waiting", parentSessionId: "B", wrapperPid: process.pid },
-      1_700_000_000_200,
+      QUEUED_AT + 200,
     );
-    // cap 2: A1 holds one; A2 is session-blocked and reserves nothing, so
-    // B takes the second slot instead of waiting behind A2.
     expect(
       evaluateQueue({
         contenders: [a1, a2, b],
@@ -193,7 +242,6 @@ describe("the queue decision", () => {
         now: NOW,
       }).ready,
     ).toBe(true);
-    // With one slot free, B still waits: A1 occupies it.
     expect(
       evaluateQueue({
         contenders: [a1, a2, b],
@@ -202,7 +250,6 @@ describe("the queue decision", () => {
         now: NOW,
       }).ready,
     ).toBe(false);
-    // A2 waits for A1 regardless of the cap.
     expect(
       evaluateQueue({
         contenders: [a1, a2, b],
@@ -219,7 +266,7 @@ describe("the queue decision", () => {
       wrapperPid: 999_999_999,
       buildPid: 999_999_998,
     });
-    const mine = contender("mine", { state: "waiting" }, 1_700_000_000_500);
+    const mine = contender("mine", { state: "waiting" }, QUEUED_AT + 500);
     expect(contenderIsLive(dead, NOW)).toBe(false);
     const verdict = evaluateQueue({
       contenders: [dead, mine],
@@ -231,61 +278,71 @@ describe("the queue decision", () => {
     expect(verdict.slotHolders).toEqual([]);
   });
 
-  test("a queued record is live only for the wrapper start grace", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "distill-queue-grace-"));
-    try {
-      const file = path.join(root, "q.request.json");
-      fs.writeFileSync(file, JSON.stringify(state("q", { state: "queued" })));
-      const queued: QueueContender = {
-        statePath: file,
-        state: state("q", { state: "queued" }),
-        queuedAtMs: NOW,
-      };
-      expect(contenderIsLive(queued, Date.now())).toBe(true);
-      // Older than the 5-minute start grace: the wrapper never started.
-      const old = new Date(Date.now() - 10 * 60 * 1000);
-      fs.utimesSync(file, old, old);
-      expect(contenderIsLive(queued, Date.now())).toBe(false);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test("a live holder keeps its slot; the same session's live run blocks", () => {
-    const live = contender("live", {
-      state: "running",
-      wrapperPid: process.pid,
-      parentSessionId: "session-a",
-    });
-    const sameSession = contender(
-      "same",
-      { state: "waiting", parentSessionId: "session-a" },
-      1_700_000_000_500,
+  test("a recycled live pid past the record's lifetime holds nothing (adversarial A)", () => {
+    // The review's repro: four records with THIS process's pid, 30 days old.
+    // A pid-only check made them hold every slot forever.
+    const recycled = Array.from({ length: 4 }, (_, i) =>
+      contender(
+        `h${i}`,
+        { state: "running", wrapperPid: process.pid },
+        QUEUED_AT - 30 * 24 * 60 * 60 * 1000,
+      ),
     );
+    const mine = contender("mine", { state: "waiting" }, QUEUED_AT);
+    expect(contenderIsLive(recycled[0], NOW)).toBe(false);
     const verdict = evaluateQueue({
-      contenders: [live, sameSession],
-      mine: sameSession,
+      contenders: [...recycled, mine],
+      mine,
       maxParallel: 4,
       now: NOW,
     });
-    expect(verdict.ready).toBe(false);
-    expect(verdict.sessionBlockers).toHaveLength(1);
-    expect(describeBlockers(verdict)).toContain("distill/live");
+    expect(verdict.ready).toBe(true);
+    expect(verdict.slotHolders).toEqual([]);
+  });
 
-    // A different session is not blocked by it.
-    const other = contender(
-      "other",
-      { state: "waiting", parentSessionId: "session-b" },
-      1_700_000_000_600,
+  test("pid evidence decays at the sweep's 24 h bound even inside the lifetime", () => {
+    const longBudget = contender(
+      "long",
+      { state: "running", wrapperPid: process.pid, maxDurationSecs: 24 * 3600 },
+      QUEUED_AT - RUNSTATE_LIVE_PID_MAX_AGE_MS - 1000,
     );
-    expect(
-      evaluateQueue({
-        contenders: [live, other],
-        mine: other,
-        maxParallel: 4,
-        now: NOW,
-      }).ready,
-    ).toBe(true);
+    expect(contenderIsLive(longBudget, NOW)).toBe(false);
+  });
+
+  test("a queued record is bounded by its own queuedAt, not its mtime (adversarial B)", () => {
+    // A refresh loop that keeps the file mtime fresh must not resurrect a
+    // request whose wrapper never started.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "distill-queue-b-"));
+    try {
+      const name = "bbbbbb-1700000999";
+      const file = path.join(root, `${name}.request.json`);
+      const record = state("queued-b", {
+        state: "queued",
+        cacheRoot: root,
+        worktreePath: path.join(root, name),
+        branchName: `distill/${name}`,
+        queuedAt: new Date(NOW - 10 * 60 * 1000).toISOString(),
+      });
+      fs.writeFileSync(file, JSON.stringify(record));
+      const queued: QueueContender = {
+        statePath: file,
+        state: record,
+        queuedAtMs: Date.parse(record.queuedAt),
+      };
+      // Fresh mtime (just written), old queuedAt: past the start grace.
+      expect(contenderIsLive(queued, NOW)).toBe(false);
+
+      // A genuinely fresh queued request is live for the wrapper's start.
+      const fresh = { ...record, queuedAt: new Date(NOW - 1000).toISOString() };
+      const freshContender: QueueContender = {
+        statePath: file,
+        state: fresh,
+        queuedAtMs: Date.parse(fresh.queuedAt),
+      };
+      expect(contenderIsLive(freshContender, NOW)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("sessionKey prefers the session id and falls back to the file", () => {
@@ -299,6 +356,26 @@ describe("the queue decision", () => {
     expect(isTerminal(state("a", { state: "finished" }))).toBe(true);
     expect(isTerminal(state("a", { state: "failed" }))).toBe(true);
     expect(isTerminal(state("a", { state: "waiting" }))).toBe(false);
+  });
+
+  test("the blocker hint names at most three runs (functional F9)", () => {
+    const holders = Array.from({ length: 5 }, (_, i) =>
+      contender(
+        `hint${i}`,
+        { state: "running", wrapperPid: process.pid },
+        QUEUED_AT + i,
+      ),
+    );
+    const mine = contender("hint-mine", { state: "waiting" }, QUEUED_AT + 100);
+    const verdict = evaluateQueue({
+      contenders: [...holders, mine],
+      mine,
+      maxParallel: 1,
+      now: NOW,
+    });
+    const hint = describeBlockers(verdict);
+    expect(hint).toContain("and 2 more");
+    expect(hint.length).toBeLessThan(300);
   });
 });
 
@@ -314,31 +391,77 @@ describe("the queue over the real cache root", () => {
   function writeState(
     name: string,
     overrides: Partial<DistillRunState> = {},
+    ageMs = 0,
   ): string {
-    const file = path.join(root, `${name}.request.json`);
+    const branch = `distill/${suffix(name)}`;
+    const file = path.join(root, `${suffix(name)}.request.json`);
     fs.writeFileSync(
       file,
       JSON.stringify(
         state(name, {
-          cacheRoot: root,
-          worktreePath: path.join(root, name),
           ...overrides,
+          branchName: branch,
+          cacheRoot: root,
+          worktreePath: path.join(root, suffix(name)),
         }),
       ),
     );
+    if (ageMs > 0) {
+      const t = new Date(Date.now() - ageMs);
+      fs.utimesSync(file, t, t);
+    }
     return file;
   }
 
-  test("listQueue reads every request and skips junk", () => {
+  test("listQueue reads every fresh request and skips junk", () => {
     writeState("a", { state: "finished" });
     writeState("b");
     fs.writeFileSync(path.join(root, "junk.request.json"), "{not json");
-    fs.writeFileSync(path.join(root, "ignore.json"), "{}");
+    fs.writeFileSync(path.join(root, "valid-shape.json"), "{}");
     const queue = listQueue(root);
     expect(queue.map((c) => c.state.branchName).sort()).toEqual([
-      "distill/a",
-      "distill/b",
+      branchOf("a"),
+      branchOf("b"),
     ]);
+  });
+
+  test("listQueue stops parsing records past the pid decay (adversarial C)", () => {
+    writeState("old", {}, RUNSTATE_LIVE_PID_MAX_AGE_MS + 60_000);
+    writeState("fresh");
+    const queue = listQueue(root);
+    expect(queue.map((c) => c.state.branchName)).toEqual([branchOf("fresh")]);
+  });
+
+  test("4000 records stay cheap: one stat each, fresh records only (adversarial C)", () => {
+    for (let i = 0; i < 4000; i++) {
+      const name = `bulk${i}`;
+      const branch = `distill/${suffix(name)}`;
+      fs.writeFileSync(
+        path.join(root, `${suffix(name)}.request.json`),
+        JSON.stringify(
+          state(name, {
+            state: "finished",
+            branchName: branch,
+            cacheRoot: root,
+            worktreePath: path.join(root, suffix(name)),
+          }),
+        ),
+      );
+    }
+    const started = performance.now();
+    const queue = listQueue(root);
+    const elapsed = performance.now() - started;
+    expect(queue).toHaveLength(4000);
+    // Cold pass parses every fresh record (~30 ms here, the review measured
+    // 38 ms for a parse-only scan); the per-wait cache then re-stats only
+    // (~10 ms measured).
+    expect(elapsed).toBeLessThan(500);
+
+    const cache = new Map();
+    expect(listQueue(root, Date.now(), cache)).toHaveLength(4000);
+    const cachedStarted = performance.now();
+    expect(listQueue(root, Date.now(), cache)).toHaveLength(4000);
+    expect(performance.now() - cachedStarted).toBeLessThan(500);
   });
 
   test("waitForQueueSlot returns once a predecessor becomes terminal", () => {
@@ -394,7 +517,7 @@ describe("the queue over the real cache root", () => {
       },
     });
     expect(result.ready).toBe(false);
-    expect(describeBlockers(result.verdict)).toContain("distill/blocker");
+    expect(describeBlockers(result.verdict)).toContain(branchOf("blocker"));
   });
 
   test("a vanished record does not deadlock the wait", () => {

@@ -13,11 +13,14 @@ import {
   DISTILL_SUBDIR,
   DistillError,
   type DistillMeta,
+  gcRunStateFiles,
   generateDistillBranchName,
   getActiveDistills,
   getDistillState,
   getUnmergedDistillBranches,
   parseWorktreeList,
+  RUN_STATE_RETENTION_MS,
+  RUNSTATE_LIVE_PID_MAX_AGE_MS,
   readDistillMeta,
   readSessionId,
   removeDistillWorktree,
@@ -1821,5 +1824,79 @@ describe("run-state liveness and validation (#173)", () => {
     expect(
       validateRunState(state({ maxDurationSecs: 48 * 3600 })).join(" "),
     ).toMatch(/maxDurationSecs/);
+  });
+});
+
+describe("run-state GC (PR #185 review, F8)", () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "distill-gc-"));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function write(
+    name: string,
+    record: Record<string, unknown>,
+    ageMs: number,
+  ): string {
+    const file = path.join(root, `${name}.request.json`);
+    fs.writeFileSync(file, JSON.stringify(record));
+    const t = new Date(Date.now() - ageMs);
+    fs.utimesSync(file, t, t);
+    return file;
+  }
+
+  const base = () => ({
+    version: 1,
+    vault: "/vault",
+    configPath: "/vault/.napkin",
+    errorDir: "/vault/.napkin/distill/errors",
+    branchName: "distill/abcdef-1700000000",
+    worktreePath: path.join(root, "abcdef-1700000000"),
+    sessionForkPath: path.join(root, "abcdef-1700000000", "session.jsonl"),
+    sessionFile: "/sessions/s.jsonl",
+    snapshotBytes: 1,
+    parentCwd: "/work",
+    maxDurationSecs: 600,
+    cacheRoot: root,
+    queuedAt: new Date().toISOString(),
+    spawnedByPid: 1,
+  });
+
+  test("keeps fresh records and live owners, reclaims old dead and expired ones", () => {
+    const fresh = write(
+      "aaaaaa-1700000001",
+      { ...base(), state: "running" },
+      5_000,
+    );
+    const terminalFresh = write(
+      "bbbbbb-1700000002",
+      { ...base(), state: "finished", terminalClass: "no-content" },
+      60 * 60 * 1000,
+    );
+    const terminalOld = write(
+      "cccccc-1700000003",
+      { ...base(), state: "finished" },
+      RUN_STATE_RETENTION_MS + 60_000,
+    );
+    const deadOld = write(
+      "dddddd-1700000004",
+      { ...base(), state: "running", wrapperPid: 999_999_999 },
+      RUNSTATE_LIVE_PID_MAX_AGE_MS + 60_000,
+    );
+    const liveOld = write(
+      "eeeeee-1700000005",
+      { ...base(), state: "running", wrapperPid: process.pid },
+      RUNSTATE_LIVE_PID_MAX_AGE_MS + 60_000,
+    );
+    const removed = gcRunStateFiles(root);
+    expect(removed).toBe(2);
+    expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.existsSync(terminalFresh)).toBe(true);
+    expect(fs.existsSync(liveOld)).toBe(true);
+    expect(fs.existsSync(terminalOld)).toBe(false);
+    expect(fs.existsSync(deadOld)).toBe(false);
   });
 });

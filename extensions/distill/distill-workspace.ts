@@ -30,8 +30,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-
 import { findVault, NAPKIN_MARKER } from "@cad0p/napkin/vault";
+import { resolveMaxParallel } from "./distill-limits";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 import { forkSessionPrefix } from "./session-fork";
 
@@ -2008,13 +2008,68 @@ export const KEPT_FOR_CONFLICT_MARKER = "kept-for-conflict";
 /** How long a scratch kept for a conflict survives the sweep. */
 export const KEPT_CONFLICT_SCRATCH_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** How long a terminal run-state record is kept for forensics and status. */
+export const RUN_STATE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Garbage-collect run-state records (PR #185 review, F8). A vault that runs
+ * distills for months accumulates one `*.request.json` per run, and every
+ * waiter re-lists the cache root every 500 ms. Deletes:
+ *
+ *   - terminal records older than {@link RUN_STATE_RETENTION_MS};
+ *   - non-terminal records past the pid-evidence decay
+ *     ({@link RUNSTATE_LIVE_PID_MAX_AGE_MS}, 24 h) whose owner pid is gone —
+ *     no legitimate run holds a record that long, and the queue already
+ *     refuses their pids.
+ *
+ * An unreadable record is reclaimed only after the full retention window.
+ * Best-effort: never throws, never touches a live record.
+ */
+export function gcRunStateFiles(cacheRoot: string, now = Date.now()): number {
+  let names: string[];
+  try {
+    names = fs.readdirSync(cacheRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.endsWith(".request.json")) continue;
+    const statePath = path.join(cacheRoot, name);
+    try {
+      const age = now - fs.statSync(statePath).mtimeMs;
+      const state = readRunState(statePath);
+      if (!state) {
+        if (age < RUN_STATE_RETENTION_MS) continue;
+      } else if (state.state !== "finished" && state.state !== "failed") {
+        if (age < RUNSTATE_LIVE_PID_MAX_AGE_MS) continue;
+        if (runStateHasLivePid(state)) continue;
+      } else if (age < RUN_STATE_RETENTION_MS) {
+        continue;
+      }
+      fs.rmSync(statePath, { force: true });
+      removed += 1;
+    } catch {
+      // best-effort: a concurrent write or a vanished file is not an error
+    }
+  }
+  return removed;
+}
+
 /**
  * Sweep stale distill worktrees and return how many were removed. Thin
  * wrapper over {@link sweepStaleWorktrees} for callers that only need the
- * count.
+ * count. Also garbage-collects old run-state records, so the queue's scan
+ * does not grow without bound.
  */
 export function cleanupStaleWorktrees(vault: StaleCleanupVault): number {
-  return sweepStaleWorktrees(vault).removed;
+  const removed = sweepStaleWorktrees(vault).removed;
+  try {
+    gcRunStateFiles(resolveCacheRoot(vault.contentPath));
+  } catch {
+    // best-effort: never block a distill on the janitor
+  }
+  return removed;
 }
 
 /**
@@ -2443,9 +2498,10 @@ export function spawnDistillInWorktree(
     ...(sessionInode ? { sessionInode } : {}),
     pipeline,
     ...(opts.throughEntryId ? { throughEntryId: opts.throughEntryId } : {}),
-    ...(opts.maxParallel !== undefined
-      ? { maxParallel: opts.maxParallel }
-      : {}),
+    // Clamped HERE, at the write site: the validator accepts only [1, 64], so
+    // a raw caller value must never write a record every run then dies on
+    // (PR #185 review, F6).
+    maxParallel: resolveMaxParallel(opts.maxParallel),
   };
   try {
     // 0700: the cache root holds session-content copies (prefix, fork,

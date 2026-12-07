@@ -26,10 +26,11 @@ import type {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { sendCustomMessageOnce } from "../shared/custom-message";
+import { NAPKIN_SETUP_NOTICE_CUSTOM_TYPE } from "../shared/custom-types";
 import type { NapkinCliProbeResult } from "./auto-setup";
 
 /** customType identifying the session-start setup notice message. */
-export const NAPKIN_SETUP_NOTICE_CUSTOM_TYPE = "napkin-distill-setup";
+export { NAPKIN_SETUP_NOTICE_CUSTOM_TYPE };
 
 /**
  * Render the agent-facing notice. The install command is the documented

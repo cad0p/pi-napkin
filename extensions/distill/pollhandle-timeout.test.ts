@@ -310,6 +310,11 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       /* intervalMinutes */ 1,
       /* maxDurationMinutes */ 100 / 60_000,
     );
+    // The parent's pre-agent watchdog is derived from the helper's own queue
+    // bound plus the whole agent budget (PR #185 review, F4). Pin both to
+    // zero here so the 100 ms budget below is what fires, not a real wait.
+    process.env.NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS = "0";
+    process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = "0";
     const sm = SessionManager.create(vault, vault);
     sm.appendMessage({ role: "user", content: "hello" });
     sm.appendMessage({ role: "assistant", content: "hi" });
@@ -360,7 +365,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // Wait out the 100 ms override so the next poll tick sees
     // Date.now() - startTime > getMaxDistillDurationMs().
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 300));
 
     // Tick #2: timeout branch fires. isRunning flips back to false and the
     // status bar reports the timeout — but the worktree is NOT removed.
@@ -395,6 +400,8 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     // racing the helper's checkout (and so the helper never writes its
     // forensic artifacts into an already-deleted vault).
     await waitForHaltedBuild(vault);
+    delete process.env.NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS;
+    delete process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
   }, 30_000); // two sequential detached workspace builds (~2-4 s each) blow past the 5 s default; 30 s matches the routing-test precedent for wrapper-driving tests
 
   test("no config → production default is 10 minutes", async () => {
