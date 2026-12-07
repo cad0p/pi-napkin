@@ -1445,6 +1445,12 @@ if [ "$PIPELINE" = "ops" ]; then
   SCRATCH="$WORKTREE"
   OPS_FILE="$SCRATCH/ops.json"
   OPS_INTERNAL_DIR="$SCRATCH/.napkin/distill"
+  # napkin land derives the vault's prefix inside the repo by comparing the
+  # path it is given with git's (physical) top level, so a vault reached
+  # through a symlink (macOS /var -> /private/var, a symlinked home) gets a
+  # bogus prefix and every op misses its path. Hand it the physical path.
+  LAND_VAULT="$(cd "$VAULT" 2>/dev/null && pwd -P)" || LAND_VAULT=""
+  LAND_VAULT="${LAND_VAULT:-$VAULT}"
   OPS_TIMEOUT_TERM_RC=124
   OPS_TIMEOUT_KILL_RC=137
 
@@ -1519,7 +1525,7 @@ if [ "$PIPELINE" = "ops" ]; then
     local cmd
     cmd="$(printf 'NAPKIN_DISTILL_SCRATCH=%q NAPKIN_DISTILL_THROUGH=%q NAPKIN_DISTILL_DEFAULT_BRANCH=%q NAPKIN_DISTILL_ORIGIN=origin' "$SCRATCH" "$THROUGH_ENTRY_ID" "$DEFAULT_BRANCH")"
     cmd="$cmd$(printf ' %q' "${LAND_CMD[@]}")"
-    cmd="$cmd$(printf ' --vault %q land --ops %q --run %q --through %q --continue' "$VAULT" "$OPS_FILE" "$RUN_ID" "$THROUGH_ENTRY_ID")"
+    cmd="$cmd$(printf ' --vault %q land --ops %q --run %q --through %q --continue' "$LAND_VAULT" "$OPS_FILE" "$RUN_ID" "$THROUGH_ENTRY_ID")"
     # #179 round-2 R4: promise the kept window only when the marker exists,
     # and name what to fix by the conflict kind land reported.
     local keep_note fix_note
@@ -1537,7 +1543,7 @@ if [ "$PIPELINE" = "ops" ]; then
   }
 
   ops_land() {
-    "${LAND_CMD[@]}" --vault "$VAULT" land "$@"
+    "${LAND_CMD[@]}" --vault "$LAND_VAULT" land "$@"
   }
 
   if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
@@ -1556,7 +1562,7 @@ if [ "$PIPELINE" = "ops" ]; then
       printf '# and napkin land is the only writer. Removed with the scratch dir.\n'
       printf 'exec'
       printf ' %q' "${LAND_CMD[@]}"
-      printf ' --vault %q "$@"\n' "$VAULT"
+      printf ' --vault %q "$@"\n' "$LAND_VAULT"
     } > "$SHIM_DIR/napkin" || ! chmod +x "$SHIM_DIR/napkin"; then
       log_error "failed to write the napkin shim at $SHIM_DIR/napkin"
       ops_fail "ops-setup" "The napkin shim could not be installed."

@@ -253,6 +253,27 @@ napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" --label stub >/dev/n
     expect(env).not.toContain("NAPKIN_DISTILL_BRANCH=");
   }, 120_000);
 
+  test("a vault reached through a symlink lands (macOS /var -> /private/var)", () => {
+    // napkin land compares the vault path with git's physical top level; a
+    // symlinked path gave it a bogus prefix and every op missed its note.
+    const link = `${root}-link`;
+    fs.symlinkSync(root, link);
+    try {
+      vault = path.join(link, "vault");
+      writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"through a symlink","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- via link"}]}
+EOF`);
+      const run = runDistill();
+      expect(run.outcome.split("\n")[0]).toBe("merged-content");
+      expect(run.status).toBe(0);
+      expect(git(["--git-dir", origin, "show", "main:notes/x.md"])).toContain(
+        "- via link",
+      );
+    } finally {
+      fs.rmSync(link, { force: true });
+    }
+  }, 120_000);
+
   test("ops written but not landed: the wrapper's final land lands them", () => {
     writeStub(`cat > "$S/ops.json" <<'EOF'
 {"version":1,"summary":"left for the wrapper","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- wrapper landed this"}]}
