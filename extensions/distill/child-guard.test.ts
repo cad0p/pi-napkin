@@ -1387,12 +1387,12 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
-  // #182: a real ops run lost these two read-only calls (run
+  // #183: a real ops run lost these two read-only calls (run
   // f48a2b-1796682246, child-refusals.log at 22:24:28 and 22:24:32 UTC).
   // `daily path` is how a child locates today's note without creating it,
   // and `file list --folder <path>` is how it lists a folder now that `ls`
   // is not in the ops allow-set.
-  test("the two read-only calls the f48a2b run lost are allowed (#182)", () => {
+  test("the two read-only calls the f48a2b run lost are allowed (#183)", () => {
     for (const command of [
       "napkin daily path",
       "napkin file list --folder personal/github/pc-tenant",
@@ -1401,7 +1401,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
-  test("every read verb of `napkin file` is allowed in ops mode (#182)", () => {
+  test("every read verb of `napkin file` is allowed in ops mode (#183)", () => {
     for (const command of [
       "napkin file info open-source/a.md",
       "napkin file list",
@@ -1422,7 +1422,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
-  test("`file` and `daily` writers keep the writer reason in ops mode (#182)", () => {
+  test("`file` and `daily` writers keep the writer reason in ops mode (#183)", () => {
     for (const command of [
       "napkin daily today",
       "napkin daily append x",
@@ -1436,7 +1436,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
-  test("an unknown `file` verb and a flag-only namespace stay refused (#182)", () => {
+  test("an unknown `file` verb and a flag-only namespace stay refused (#183)", () => {
     for (const command of [
       "napkin file move a b",
       "napkin file attach a b",
@@ -1451,7 +1451,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
-  test("the path belts still judge a namespace's operands (#182)", () => {
+  test("the path belts still judge a namespace's operands (#183)", () => {
     for (const command of [
       "napkin file folder /etc",
       "napkin file list --folder ../elsewhere",
@@ -1462,7 +1462,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
-  test("worktree mode keeps the whole `file` and `daily` namespaces (#182)", () => {
+  test("worktree mode keeps the whole `file` and `daily` namespaces (#183)", () => {
     for (const command of [
       "napkin daily today",
       "napkin daily append --content x",

@@ -113,7 +113,7 @@
  * `search`, `read`, `outline`, `template <list|read>`, `vault`),
  * the read-only `file` namespace (`file <info|list|folder|folders|
  * outline|wordcount> ...`) and `daily`'s two read verbs (`daily
- * path`, `daily read`) — #182, the two calls a real ops run lost — and
+ * path`, `daily read`) — #183, the two calls a real ops run lost — and
  * nothing else but **`land`**. `file` earns the whole namespace because
  * napkin 0.14.0-20261205.0 has no verb under it that writes and none of
  * those six takes a flag that writes; `daily` earns only those two verbs,
@@ -127,14 +127,13 @@
  * is `napkin land` (Q7's precondition), and a child that could `napkin
  * append` would bypass the CAS push that makes landing safe.
  * `land`'s `--ops` must resolve inside W, and so must `--scratch`;
- * `--run` and `--through`
- * must equal the wrapper's values (NAPKIN_DISTILL_RUN,
- * NAPKIN_DISTILL_THROUGH); `--summary` and `--label` must be label-shaped
- * (no path, no newline). `--origin`, `--default-branch` and
- * `--skip-recent-seconds` are refused: the wrapper pins the remote and the
- * branch through the environment, and the recent-write window is what
- * keeps another session's half-written note out of commit (a) (#179 review
- * A1, A3);
+ * `--run` and `--through` must equal the wrapper's values
+ * (NAPKIN_DISTILL_RUN, NAPKIN_DISTILL_THROUGH); `--summary` and `--label`
+ * must be label-shaped (no path, no newline). `--origin`,
+ * `--default-branch` and `--skip-recent-seconds` are refused: the wrapper
+ * pins the remote and the branch through the environment, and the
+ * recent-write window is what keeps another session's half-written note
+ * out of commit (a) (#179 review A1, A3);
  * `--continue`, `--status`, `--json` and `-q` take no value.
  * `--vault` stays refused globally, and no positional may be absolute
  * or climb with `..`. A bare `napkin --help` / `-h`, or a subcommand
@@ -510,7 +509,7 @@ const NAPKIN_READ_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
 
 /**
  * Ops-mode namespaces: subcommands that read only in some forms and write
- * in every other one (#182). `file` is read-only as a whole in napkin
+ * in every other one (#183). `file` is read-only as a whole in napkin
  * 0.14.0-20261205.0 (info, list, folder, folders, outline, wordcount; no
  * flag on those six writes), and `daily` reads only through `path` and
  * `read` — `today` creates today's note, `append` and `prepend` write
@@ -1434,7 +1433,7 @@ function napkinWriterReason(subject: string): string {
 }
 
 /**
- * S3a (#182): a namespaced read subcommand is allowed only with one of its
+ * S3a (#183): a namespaced read subcommand is allowed only with one of its
  * read verbs. Every other form keeps the writer reason, so the model is
  * told what still writes the vault and not only that its call was refused.
  */
@@ -1511,7 +1510,7 @@ function napkinReason(
     }
     const verbs = NAPKIN_OPS_READ_VERBS[subcommand];
     if (verbs !== undefined) {
-      // #182: the verb must be the token right after the subcommand, never
+      // #183: the verb must be the token right after the subcommand, never
       // a flag's value, and an absent verb is refused rather than guessed
       // at (a bare `napkin daily` is not a read).
       const verb = args[args.indexOf(subcommand) + 1];
