@@ -49,8 +49,12 @@ beforeAll(() => {
     globalVaultErrorDirBefore = snapshotDirEntries(globalVaultErrorDirPath);
   }
   savedXdgCacheHome = process.env.XDG_CACHE_HOME;
-  isolatedCacheHome = fs.mkdtempSync(
-    path.join(os.tmpdir(), "napkin-test-xdg-cache-"),
+  // realpath: on macOS `os.tmpdir()` is `/var/folders/…`, a symlink to
+  // `/private/var/folders/…`. A cache root built from the unresolved spelling
+  // disagrees with the paths `git worktree list` reports, which turns
+  // every path comparison in the suite into a symlink mismatch.
+  isolatedCacheHome = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), "napkin-test-xdg-cache-")),
   );
   process.env.XDG_CACHE_HOME = isolatedCacheHome;
 });

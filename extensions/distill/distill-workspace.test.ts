@@ -765,7 +765,13 @@ describe("cleanupStaleWorktrees", () => {
     savedXdgCacheHome = process.env.XDG_CACHE_HOME;
     vault = createGitVault();
     sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "stale-wt-src-"));
-    process.env.XDG_CACHE_HOME = path.join(sessionDir, "cache");
+    // realpath keeps the cache root on the same spelling `git worktree list`
+    // reports: on macOS `os.tmpdir()` is the `/var` symlink, and a raw
+    // `/var/…` cache root would disagree with git's `/private/var/…`.
+    process.env.XDG_CACHE_HOME = path.join(
+      fs.realpathSync(sessionDir),
+      "cache",
+    );
     sourceSession = createSeededSessionFile(sessionDir, sessionDir);
   });
 
