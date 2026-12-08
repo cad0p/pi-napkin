@@ -747,7 +747,10 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const n = getNapkin(ctx.cwd);
       const page = params.page ?? 1;
-      const res = n.searchPaginated(params.query, { page });
+      // Async: on a large vault a sync search holds pi's event loop for
+      // seconds (UI and timers frozen). Same results, same options; the
+      // read and the CPU the reads feed are sliced and yielded.
+      const res = await n.searchPaginatedAsync(params.query, { page });
 
       if (res.results.length === 0) {
         return {

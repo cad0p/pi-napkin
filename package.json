@@ -79,7 +79,7 @@
     "vitest": "^2.1.0"
   },
   "dependencies": {
-    "@cad0p/napkin": "0.14.0-20261205.0",
+    "@cad0p/napkin": "0.14.0-20261208.0",
     "@cad0p/unbash-walker": "0.1.0-20260904.0",
     "unbash": "^4.0.11"
   },

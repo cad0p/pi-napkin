@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@cad0p/napkin':
-        specifier: 0.14.0-20261205.0
-        version: 0.14.0-20261205.0
+        specifier: 0.14.0-20261208.0
+        version: 0.14.0-20261208.0
       '@cad0p/unbash-walker':
         specifier: 0.1.0-20260904.0
         version: 0.1.0-20260904.0
@@ -218,8 +218,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@cad0p/napkin@0.14.0-20261205.0':
-    resolution: {integrity: sha512-zuXRpkTlL9UouAxt7AtL1qVb9OMi3eGHwcOymUrZM1ByQGzaAGM18XGrb6Ed3Ut6mCN3zuegKaGKWVjlkUFpkw==}
+  '@cad0p/napkin@0.14.0-20261208.0':
+    resolution: {integrity: sha512-v1DZQ1Ns8w16N2Ytz704nk4fdlobFsMfheidhqCKgSH4T9HS8KxxJJ1+a2zQzjXRhaXleUASjA3+WrDwUxFu0A==}
     engines: {node: '>=22.13'}
     hasBin: true
 
@@ -1685,7 +1685,7 @@ snapshots:
   '@biomejs/cli-win32-x64@2.5.4':
     optional: true
 
-  '@cad0p/napkin@0.14.0-20261205.0':
+  '@cad0p/napkin@0.14.0-20261208.0':
     dependencies:
       chalk: 5.6.2
       commander: 14.0.3
