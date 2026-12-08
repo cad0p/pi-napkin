@@ -26,7 +26,7 @@ import {
   registerDistillChildGuard,
 } from "./child-guard";
 import { resolveMaxParallel } from "./distill-limits";
-import { queueTimeoutFor } from "./distill-queue";
+import { contenderIsLive, queueTimeoutFor } from "./distill-queue";
 import {
   type ActiveDistill,
   cleanupDistillWorkspace,
@@ -231,6 +231,28 @@ function preRunWatchdogGraceMs(): number {
 }
 
 /**
+ * The pre-agent watchdog budget, in ms: how long the parent waits from the
+ * spawn before it stops polling a run that never reported `runningAt`.
+ *
+ * Built from the helper's own constants — the queue wait bound, THEN the
+ * whole agent budget, then a small grace — because a run may legally spend
+ * the wait bound in the queue and its full budget in the agent afterwards.
+ * A shorter margin fired inside the helper's legal window and reported
+ * "timed out" while the run kept working (adversarial F4).
+ *
+ * Extracted and exported so a test pins the sum instead of trusting the
+ * call site (PR #185 review round 2, R2-F2): restoring the old
+ * "agent budget + 5 minutes" margin fails that test.
+ */
+export function preRunBudgetMs(config?: DistillConfig): number {
+  return (
+    queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+    getMaxDistillDurationMs(config) +
+    preRunWatchdogGraceMs()
+  );
+}
+
+/**
  * Custom entry type used to persist `/distill-auto-this-session` state into the
  * session file. CustomEntry (unlike CustomMessageEntry) does not participate in
  * LLM context, so we can write freely without affecting the agent.
@@ -346,27 +368,47 @@ export type ClaimRunOutcome = "in-flight" | "succeeded" | "failed" | "unknown";
  * adversarial F1). The vault is the only authority and git is not allowed
  * here, so the parent reads the record it wrote at spawn:
  *
- *   - still `queued`/`waiting`/`building`/`running` → in flight; the skip
- *     stands and the single-flight queue makes the next run wait;
+ *   - still `queued`/`waiting`/`building`/`running` AND still live by the
+ *     queue's own liveness rule → in flight; the skip stands and the
+ *     single-flight queue makes the next run wait;
  *   - `finished` with a success class → succeeded;
  *   - `failed`, or `finished` with a failure class → failed, so the retry
  *     happens on the next tick instead of never;
  *   - no record (crashed, refused spawn, garbage-collected) → unknown, which
  *     is also "do not skip": one redundant run beats a silent gap.
+ *
+ * The non-terminal case deliberately reuses {@link contenderIsLive} rather
+ * than restating the bound: a crashed run whose record stays `running`
+ * (dead pid, or a pid recycled after a reboot) is not in flight, and the
+ * 24-hour pid-evidence decay bounds the recycled-pid case even when the
+ * GC keeps the record (review round 2, R2-F1). Without that bound a
+ * 30-day-old record suppressed the session's delta forever.
  */
 export function readClaimRunOutcome(
   cacheRoot: string,
   runId: string,
+  now = Date.now(),
 ): ClaimRunOutcome {
   try {
-    const state = readRunState(runStatePath(cacheRoot, `distill/${runId}`));
+    const statePath = runStatePath(cacheRoot, `distill/${runId}`);
+    const state = readRunState(statePath);
     if (!state) return "unknown";
     if (state.state === "finished") {
       const cls = state.terminalClass ?? "";
       return cls.startsWith("failed:") ? "failed" : "succeeded";
     }
     if (state.state === "failed") return "failed";
-    return "in-flight";
+    const queuedAtMs = Date.parse(state.queuedAt);
+    return contenderIsLive(
+      {
+        statePath,
+        state,
+        queuedAtMs: Number.isNaN(queuedAtMs) ? 0 : queuedAtMs,
+      },
+      now,
+    )
+      ? "in-flight"
+      : "unknown";
   } catch {
     return "unknown";
   }
@@ -1727,9 +1769,7 @@ export default function (pi: ExtensionAPI) {
       // session_start's failure ledger, so nothing is lost if this fires.
       const budgetMs = agentPhaseReported
         ? getMaxDistillDurationMs(config)
-        : queueTimeoutFor(getMaxDistillDurationSecs(config)) +
-          getMaxDistillDurationMs(config) +
-          preRunWatchdogGraceMs();
+        : preRunBudgetMs(config);
       const timedOut = Date.now() - phaseStart > budgetMs;
 
       const targetExists = fs.existsSync(target);

@@ -611,7 +611,10 @@ describe("create-workspace build helper, ops pipeline (#176)", () => {
     expect(fs.existsSync(req.worktreePath)).toBe(false);
     const after = readRunState(req.stateFile);
     expect(after?.state).toBe("failed");
-    expect(after?.failureReason ?? "").toContain("no boundary");
+    // The PARENT-side refusal, named exactly: the later "the session prefix
+    // holds no entry" throw also says "no boundary", so a bare "no boundary"
+    // passed with this guard disabled (review round 2, R2-F4).
+    expect(after?.failureReason ?? "").toContain("carries no throughEntryId");
   }, 60_000);
 
   test("names the previous landed distill of this session's branch", () => {

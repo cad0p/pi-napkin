@@ -26,6 +26,7 @@ import {
   spawnDistillInWorktree,
   sweepStaleWorktrees,
 } from "./distill-workspace";
+import { resolvePreviousDistill } from "./ops-run";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 
 function git(args: string[]): string {
@@ -886,5 +887,47 @@ describe("sweep of ops scratch dirs (#179 review A2, F5, F6)", () => {
       configPath: path.join(vault, NAPKIN_MARKER),
     });
     expect(fs.existsSync(dir)).toBe(true);
+  });
+});
+
+describe("resolvePreviousDistill prefers the claim's boundary (round 2, R2-F4)", () => {
+  const commit = "a".repeat(40);
+  const branchIds = new Set(["m1", "m2", "m9"]);
+  const confirmedRun = new Map([["run-1", { commit, through: "m9" }]]);
+
+  test("the claim's own boundary wins over the commit's trailer pairing", () => {
+    // Both markers are on the branch, so only the claim-vs-trailer choice
+    // decides: deriving the range from the trailer would start past m9 and
+    // skip real content (adversarial F6).
+    const resolved = resolvePreviousDistill({
+      trailers: { byRunId: confirmedRun },
+      claims: [{ entryId: "c1", runId: "run-1", throughEntryId: "m2" }],
+      branchIds,
+    });
+    expect(resolved.previous).toEqual({ commit, through: "m2" });
+    expect(resolved.confirmedClaim?.runId).toBe("run-1");
+  });
+
+  test("a claim copied out of a fork falls back to the confirmed trailer", () => {
+    // The claim's boundary is not on THIS branch (copied from a fork), so
+    // the commit's own Distill-Through is the only usable pairing.
+    const resolved = resolvePreviousDistill({
+      trailers: { byRunId: confirmedRun },
+      claims: [{ entryId: "c1", runId: "run-1", throughEntryId: "gone" }],
+      branchIds,
+    });
+    expect(resolved.previous).toEqual({ commit, through: "m9" });
+  });
+
+  test("with no confirmed claim the newest Distill-Through on the branch wins", () => {
+    const resolved = resolvePreviousDistill({
+      trailers: {
+        byRunId: new Map(),
+        byThrough: { commit, through: "m1" },
+      },
+      claims: [{ entryId: "c1", runId: "run-1", throughEntryId: "m2" }],
+      branchIds,
+    });
+    expect(resolved).toEqual({ previous: { commit, through: "m1" } });
   });
 });

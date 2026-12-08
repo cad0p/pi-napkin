@@ -13,6 +13,7 @@ import {
   isQueueContender,
   isTerminal,
   listQueue,
+  QUEUE_LAND_BUDGET_SECS,
   type QueueContender,
   queueTimeoutMs,
   resolveMaxParallel,
@@ -105,7 +106,23 @@ describe("distill.maxParallel resolution", () => {
     expect(queueTimeoutMs(600)).toBe((600 + 180) * 1000);
     expect(queueTimeoutMs(Number.NaN)).toBe((600 + 180) * 1000);
     // A run may wait, then run, then land: the lifetime covers all three.
-    expect(contenderLifetimeMs(600)).toBe((600 + 180 + 600 + 120) * 1000);
+    expect(contenderLifetimeMs(600)).toBe(
+      (600 + 180 + 600 + QUEUE_LAND_BUDGET_SECS + 120) * 1000,
+    );
+  });
+
+  test("a maximally waiting run still lands inside its lifetime (round 2, R2-F3)", () => {
+    // The worst legal run: it waits the whole queue bound (budget + 180 s),
+    // runs its whole agent budget, then builds and lands. Its record must
+    // still contend through the land, or a 5th run is admitted while four
+    // still run.
+    const budget = 600;
+    const lifetime = contenderLifetimeMs(budget);
+    const worstWaitPlusAgent = queueTimeoutMs(budget) + budget * 1000;
+    expect(lifetime).toBeGreaterThan(
+      worstWaitPlusAgent + QUEUE_LAND_BUDGET_SECS * 1000,
+    );
+    expect(QUEUE_LAND_BUDGET_SECS).toBeGreaterThanOrEqual(600);
   });
 });
 

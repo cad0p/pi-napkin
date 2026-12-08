@@ -470,3 +470,51 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     ).toBeCloseTo(100, 0);
   });
 });
+
+describe("the pre-agent watchdog covers the helper's legal window (round 2, R2-F2)", () => {
+  test("the budget is at least the queue wait bound plus the agent budget", async () => {
+    const {
+      preRunBudgetMs,
+      getMaxDistillDurationMs,
+      getMaxDistillDurationSecs,
+      DEFAULT_DISTILL,
+    } = await import("./index");
+    const { queueTimeoutFor } = await import("./distill-queue");
+    // Both sides read the same env hooks, so a leaked override cancels out.
+    for (const maxDurationMinutes of [10, 1, 0.5, 60]) {
+      const config = { ...DEFAULT_DISTILL, maxDurationMinutes };
+      const legalWindow =
+        queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+        getMaxDistillDurationMs(config);
+      expect(preRunBudgetMs(config)).toBeGreaterThanOrEqual(legalWindow);
+      // ...and the slack is the named build/land grace, not a second
+      // budget: the old "budget + 5 minutes" margin fails the bound above.
+      expect(preRunBudgetMs(config) - legalWindow).toBeLessThanOrEqual(
+        5 * 60 * 1000,
+      );
+    }
+  });
+
+  test("a grace of zero still leaves the whole legal window, never less", async () => {
+    const { preRunBudgetMs, DEFAULT_DISTILL } = await import("./index");
+    const { queueTimeoutFor } = await import("./distill-queue");
+    const { getMaxDistillDurationMs, getMaxDistillDurationSecs } = await import(
+      "./index"
+    );
+    const saved = process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+    process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = "0";
+    try {
+      const config = { ...DEFAULT_DISTILL, maxDurationMinutes: 10 };
+      expect(preRunBudgetMs(config)).toBe(
+        queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+          getMaxDistillDurationMs(config),
+      );
+    } finally {
+      if (saved === undefined) {
+        delete process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+      } else {
+        process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = saved;
+      }
+    }
+  });
+});

@@ -351,10 +351,18 @@ describe("the claim's run outcome gates the skip (adversarial F1)", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  /**
+   * A full, structurally valid record: the outcome's liveness check reuses
+   * `contenderIsLive`, which validates every field the queue reads, so a
+   * minimal fixture would read `unknown` for the wrong reason.
+   */
   function writeRun(
     runId: string,
     state: string,
     terminalClass?: string,
+    extra: Record<string, unknown> = {},
   ): void {
     fs.writeFileSync(
       path.join(root, `${runId}.request.json`),
@@ -363,8 +371,11 @@ describe("the claim's run outcome gates the skip (adversarial F1)", () => {
         state,
         branchName: `distill/${runId}`,
         worktreePath: path.join(root, runId),
+        cacheRoot: root,
+        maxDurationSecs: 600,
         queuedAt: new Date().toISOString(),
         ...(terminalClass ? { terminalClass } : {}),
+        ...extra,
       }),
     );
   }
@@ -402,9 +413,45 @@ describe("the claim's run outcome gates the skip (adversarial F1)", () => {
   });
 
   test("an in-flight run skips; the single-flight queue serializes it", () => {
-    writeRun(runId, "running");
+    writeRun(runId, "running", undefined, { wrapperPid: process.pid });
     expect(read(runId)).toBe("in-flight");
     expect(evaluateSessionClaimSkip(sm, read).skip).toBe(true);
+  });
+
+  test("a just-spawned queued record still skips while its wrapper starts", () => {
+    // No pid is recorded yet at spawn; the queue's start grace covers it,
+    // and the claim's verdict reuses that rule rather than a second one.
+    writeRun(runId, "queued");
+    expect(read(runId)).toBe("in-flight");
+    expect(evaluateSessionClaimSkip(sm, read).skip).toBe(true);
+  });
+
+  test("a 30-day-old running record with a dead pid never suppresses (round 2, R2-F1)", () => {
+    writeRun(runId, "running", undefined, {
+      queuedAt: new Date(Date.now() - 30 * DAY_MS).toISOString(),
+      wrapperPid: 999_999_999,
+    });
+    expect(read(runId)).toBe("unknown");
+    expect(evaluateSessionClaimSkip(sm, read)).toEqual({
+      skip: false,
+      reason: "claim-run-unknown",
+    });
+  });
+
+  test("a 30-day-old running record with a recycled live pid never suppresses (round 2, R2-F1)", () => {
+    // The sweep keeps a record whose pid is alive, and pids restart after a
+    // reboot: only the 24 h decay + lifetime bound can release the skip.
+    writeRun(runId, "running", undefined, {
+      queuedAt: new Date(Date.now() - 30 * DAY_MS).toISOString(),
+      wrapperPid: process.pid,
+    });
+    expect(read(runId)).toBe("unknown");
+    expect(evaluateSessionClaimSkip(sm, read).skip).toBe(false);
+  });
+
+  test("a running record with no live pid is not in flight", () => {
+    writeRun(runId, "running", undefined, { wrapperPid: 999_999_999 });
+    expect(read(runId)).toBe("unknown");
   });
 
   test("a missing record (crashed, refused, GC'd) never suppresses", () => {

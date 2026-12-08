@@ -46,9 +46,12 @@ stops re-distilling — but only while that claim's run can still land. The
 parent reads the run's own record: skip while it is in flight or finished
 with a success class (`merged-content`, `merged-local`, `no-content`), retry
 on the next tick after any `failed:` class, and retry when the record is gone
-(crashed, refused, garbage-collected) — one re-read, never a silent gap. The
-git confirmation still runs in the helper; pi's side is an in-memory
-`getBranch` read plus that one small run-state read.
+(crashed, refused, garbage-collected) — one re-read, never a silent gap.
+Run-state records are kept seven days, so a claim that landed longer ago than
+that reads as unknown and costs one redundant `no-content` run at the next
+session start: a cheap no-op, never a gap. The git confirmation still runs in
+the helper; pi's side is an in-memory `getBranch` read plus that one small
+run-state read.
 
 `distill.maxParallel` (default 4, clamped 1–64) caps concurrent runs per
 vault. Every run-state request in the cache root is a queue entry ordered by

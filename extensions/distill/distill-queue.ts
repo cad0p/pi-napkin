@@ -12,8 +12,8 @@
  *
  * Liveness is age-bounded, not pid-only (adversarial F1/F2): a record is a
  * contender only while it passes the structural check, is younger than its
- * own lifetime bound (queue wait + agent budget + grace) and younger than
- * the sweep's 24 h pid-evidence decay. A recycled pid or a crafted record
+ * own lifetime bound (queue wait + agent budget + land + grace) and younger
+ * than the sweep's 24 h pid-evidence decay. A recycled pid or a crafted record
  * naming a long-lived process therefore holds a slot for at most one run's
  * lifetime, never forever. Invalid records hold nothing: the queue orders
  * runs, it never trusts a record enough to act on it (the helper still runs
@@ -49,7 +49,18 @@ export { DEFAULT_MAX_PARALLEL, MAX_MAX_PARALLEL, resolveMaxParallel };
  */
 const QUEUE_TRANSITION_GRACE_MS = 15_000;
 
-/** Slack on top of a run's own budget before its record stops contending. */
+/**
+ * How long a run may spend after its agent returns before its record stops
+ * contending: the helper's build, the full health check, `napkin land` and
+ * the push. A run that waited to its last legal second still has to land,
+ * so the lifetime bound must cover this — without it the bound was
+ * 2·budget + 300 s at a 600 s budget, i.e. 1500 s against a worst legal
+ * 780 s wait + 600 s agent, and the slot freed while four runs were still
+ * landing, admitting a fifth (review round 2, R2-F3).
+ */
+export const QUEUE_LAND_BUDGET_SECS = 600;
+
+/** Slack on top of the land budget before a record stops contending. */
 const QUEUE_DEAD_GRACE_SECS = 120;
 
 /** Poll cadence while waiting for a slot. */
@@ -83,14 +94,19 @@ export function queueTimeoutMs(maxDurationSecs: number): number {
 
 /**
  * How long a record may contend at all: a run can wait for its predecessor
- * (queue bound), then run its agent (budget), then land and clean up.
+ * (queue bound), then run its agent (budget), then build, land and clean up
+ * (land budget), plus a grace.
  */
 export function contenderLifetimeMs(maxDurationSecs: number): number {
   const budget = Number.isFinite(maxDurationSecs)
     ? Math.max(1, Math.round(maxDurationSecs))
     : 600;
   return (
-    (queueTimeoutMs(budget) / 1000 + budget + QUEUE_DEAD_GRACE_SECS) * 1000
+    (queueTimeoutMs(budget) / 1000 +
+      budget +
+      QUEUE_LAND_BUDGET_SECS +
+      QUEUE_DEAD_GRACE_SECS) *
+    1000
   );
 }
 
@@ -258,7 +274,7 @@ function phaseAgeMs(state: DistillRunState, now: number): number {
  * as live (wait one poll) while a crashed holder never does. Two independent
  * bounds stop a recycled or crafted pid from wedging the queue forever: the
  * sweep's 24 h pid-evidence decay and the run's own lifetime (queue wait +
- * agent budget + grace).
+ * agent budget + land + grace).
  */
 export function contenderIsLive(
   contender: QueueContender,
