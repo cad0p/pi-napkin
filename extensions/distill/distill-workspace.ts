@@ -698,7 +698,15 @@ function realpathOrSelf(p: string): string {
 }
 
 const SESSION_HEADER_READ_BYTES = 64 * 1024;
-const SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
+
+/**
+ * Upper bound on how many bytes of the session file the spawn path may
+ * read while looking for the header line (`readSessionId`). Exported so
+ * the main-thread-cost test can assert the bound structurally instead of
+ * timing the call: a regression that parses the whole session would read
+ * orders of magnitude more than this.
+ */
+export const SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
 
 function parseSessionHeaderId(line: string): string | undefined {
   try {

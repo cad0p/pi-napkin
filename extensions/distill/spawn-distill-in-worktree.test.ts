@@ -429,42 +429,13 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     ).toThrow(/throughEntryId/);
   });
 
-  test("the spawn path runs no git and no full session parse (main-thread cost, #173)", () => {
-    // A git on PATH that records every invocation. The spawn path must not
-    // reach it: the boundary comes from the in-memory leaf, the cap from
-    // config, and everything git-shaped belongs to the detached helper.
-    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "spawn-git-shim-"));
-    const marker = path.join(shimDir, "git-was-called");
-    fs.writeFileSync(
-      path.join(shimDir, "git"),
-      `#!/usr/bin/env bash\ntouch '${marker}'\nexit 127\n`,
-      { mode: 0o755 },
-    );
-    const savedPath = process.env.PATH;
-    process.env.PATH = `${shimDir}:${savedPath ?? ""}`;
-    try {
-      const { spawnFn } = makeMockSpawn();
-      const started = Date.now();
-      const result = spawnDistillInWorktree({
-        vault,
-        sessionFile,
-        parentCwd: sessionDir,
-        maxDurationSecs: 600,
-        throughEntryId: "leaf-entry-2",
-        maxParallel: 4,
-        spawnFn,
-      });
-      workspaces.push(result.workspace);
-      const elapsed = Date.now() - started;
-      expect(fs.existsSync(marker)).toBe(false);
-      // A full session parse or a git call would blow well past this; the
-      // measured production block is 1.7-6.8 ms.
-      expect(elapsed).toBeLessThan(250);
-    } finally {
-      process.env.PATH = savedPath;
-      fs.rmSync(shimDir, { recursive: true, force: true });
-    }
-  });
+  // #173: the git-shim assertion and the "no full session parse" check
+  // moved to spawn-main-thread-cost.test.ts. The old version of this test
+  // bounded the spawn path by wall clock (`elapsed < 250`) and that failed
+  // on a stalled CI runner while being too weak to catch a real full parse
+  // of the small fixture here. The new file counts the bytes the spawn path
+  // reads from the session file instead, so it needs its own `node:fs` mock
+  // — and a module mock must not leak into this file.
 
   test("cleans up the new workspace when spawn throws synchronously", () => {
     const throwingSpawn = (() => {
