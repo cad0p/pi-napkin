@@ -65,10 +65,14 @@ import {
   validateRunState,
 } from "./distill-workspace";
 import {
+  type BoundaryAnchor,
   createDistillScratchDir,
+  type PreviousDistill,
+  readBoundaryAnchor,
   readSessionBoundary,
   resolveBundledNapkinCli,
   resolvePreviousDistill,
+  type SessionBoundary,
   scanDistillTrailers,
 } from "./ops-run";
 import { copySessionPrefixStreaming, forEachSessionLine } from "./session-fork";
@@ -717,6 +721,17 @@ function build(stateFile: string): void {
               branchIds: boundary.branchIds,
             }).previous
           : undefined;
+      // #195: the ops prompt may only name the previous boundary by
+      // something the model can see. The prefix is still on disk here
+      // (removed by the finally below), and the entry is read only when the
+      // vault confirmed a previous distill AND that entry is on the branch
+      // the run can see — an entry copied in from a fork stays unnamed and
+      // the prompt falls back to the whole conversation.
+      const previousAnchor = previousBoundaryAnchor(
+        prefixPath,
+        boundary,
+        previousDistill,
+      );
       const prompt =
         ops && throughEntryId !== undefined
           ? buildDistillOpsPrompt({
@@ -727,7 +742,15 @@ function build(stateFile: string): void {
               runLabel: req.parentSessionId
                 ? req.parentSessionId.slice(0, 8)
                 : "unknown",
-              previous: previousDistill,
+              previous:
+                previousDistill === undefined
+                  ? undefined
+                  : {
+                      ...previousDistill,
+                      ...(previousAnchor === undefined
+                        ? {}
+                        : { anchor: previousAnchor }),
+                    },
             })
           : buildDistillPrompt({
               worktreePath: ws.worktreePath,
@@ -762,6 +785,27 @@ function build(stateFile: string): void {
     failBuild(stateFile, req, step, err);
   }
   releaseBuildLock(stateFile);
+}
+
+/**
+ * Where the previous distill's boundary sits in the conversation the child
+ * can see (issue #195), or undefined when it should stay unnamed.
+ *
+ * Two gates, both required: the vault resolved a previous distill, AND its
+ * boundary entry is on the branch the child will read. A boundary copied in
+ * from a fork is not on that branch, so quoting it would point the child at
+ * a turn it cannot find; the prompt then falls back to the whole
+ * conversation, which is the safe direction (a re-read, never a gap).
+ */
+function previousBoundaryAnchor(
+  prefixPath: string,
+  boundary: SessionBoundary | undefined,
+  previous: PreviousDistill | undefined,
+): BoundaryAnchor | undefined {
+  if (previous === undefined) return undefined;
+  if (boundary === undefined) return undefined;
+  if (!boundary.branchIds.has(previous.through)) return undefined;
+  return readBoundaryAnchor(prefixPath, previous.through);
 }
 
 /** Emit shell-quoted assignments the wrapper evals in --request mode. */

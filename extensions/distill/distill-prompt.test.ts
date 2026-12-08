@@ -524,3 +524,103 @@ describe("distill-prompt-ops.md — bash shape matches the ops fence (#180)", ()
     expect(prompt).toContain("the `grep`, `find` and `read` tools");
   });
 });
+
+describe("ops prompt names the previous boundary by what the model can see (#195)", () => {
+  const base = {
+    scratchPath: "/data/x/scratch",
+    vaultPath: "/data/x/vault",
+    runId: "abc123-1796670993",
+    throughEntryId: "c835ffe6",
+    runLabel: "01a25185",
+    previous: {
+      commit: "0123456789abcdef0123456789abcdef01234567",
+      through: "ed53c5d3",
+      anchor: {
+        at: "2026-12-08T04:27:11.000Z",
+        userMessage: "fix the distill boundary",
+      },
+    },
+  };
+
+  test("renders the timestamp and the quoted user message", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    expect(describePreviousBoundary(base.previous)).toBe(
+      "The previous distill of this session landed as commit `0123456789ab` through entry `ed53c5d3`, at 2026-12-08T04:27:11.000Z, right after the user message that starts \u201cfix the distill boundary\u201d: capture only what happened after that point. What it captured is already in the vault, so search before you add.",
+    );
+  });
+
+  test("sanitises the anchor: no backticks, no newlines, no placeholder syntax, truncated", async () => {
+    const { describePreviousBoundary, BOUNDARY_ANCHOR_MAX_CHARS } =
+      await import("./distill-prompt");
+    const sentence = describePreviousBoundary({
+      commit: "a".repeat(40),
+      through: "ed53c5d3",
+      anchor: {
+        at: "2026-12-08T04:27:11.000Z",
+        // Hostile-looking session text: the quote must not break the
+        // sentence it sits in, nor re-expand as a placeholder.
+        userMessage: `do \`{{worktreePath}}\` now\nsecond line \u201cquote\u201d ${"y".repeat(400)}`,
+      },
+    });
+    // The quote is the only backticked-free part: the sentences around it
+    // use backticks for the commit and the entry id by design.
+    const quote = sentence.split("starts \u201c")[1]?.split("\u201d")[0] ?? "";
+    expect(quote.length).toBeGreaterThan(0);
+    expect(quote).not.toContain("`");
+    expect(quote).not.toContain("{{");
+    expect(quote).not.toContain("\n");
+    expect(quote).not.toContain("\u201d");
+    expect(
+      quote.startsWith("do '{worktreePath}' now second line \"quote\" y"),
+    ).toBe(true);
+    expect(quote.length).toBeLessThanOrEqual(BOUNDARY_ANCHOR_MAX_CHARS);
+    expect(quote.endsWith("\u2026")).toBe(true);
+  });
+
+  test("an entry the run cannot place falls back to the whole conversation", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    const sentence = describePreviousBoundary({
+      commit: base.previous.commit,
+      through: "ed53c5d3",
+    });
+    expect(sentence).toContain(
+      "not part of this conversation's current branch",
+    );
+    expect(sentence).toContain("the whole conversation above is in scope");
+    expect(sentence).toContain("`0123456789ab`");
+    expect(sentence).toContain("`ed53c5d3`");
+  });
+
+  test("no previous distill keeps the whole-conversation sentence", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    expect(describePreviousBoundary(undefined)).toBe(
+      "No earlier distill of this session's branch is recorded in the vault, so the whole conversation is in scope.",
+    );
+  });
+
+  test("the shipped prompt carries it and tells the child not to search session files", async () => {
+    const { buildDistillOpsPrompt } = await import("./distill-prompt");
+    const prompt = buildDistillOpsPrompt(base);
+    expect(prompt).toContain(
+      "at 2026-12-08T04:27:11.000Z, right after the user message that starts \u201cfix the distill boundary\u201d",
+    );
+    expect(prompt).toContain(
+      "Session entry ids never appear in the conversation text above",
+    );
+    expect(prompt).toContain("never by searching session files");
+    expect(prompt).not.toContain("{{");
+  });
+
+  test("a session whose anchor is empty keeps the timestamp clause only", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    const sentence = describePreviousBoundary({
+      commit: "a".repeat(40),
+      through: "ed53c5d3",
+      anchor: { at: "2026-12-08T04:27:11.000Z", userMessage: "   " },
+    });
+    expect(sentence).toContain(
+      "through entry `ed53c5d3`, at 2026-12-08T04:27:11.000Z: capture only what happened after that point.",
+    );
+    expect(sentence).not.toContain("right after the user message");
+  });
+});
