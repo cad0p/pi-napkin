@@ -1548,7 +1548,7 @@ function isInsideDistillCacheRoot(
  * actually removed. `report` names every entry that was kept and why, so a
  * caller can surface what a dry run would free without deleting anything.
  */
-export interface StaleCleanupResult {
+export interface StaleCleanupResult extends DistillRetentionResult {
   removed: number;
   /** Absolute paths of the entries counted in `removed` (also filled by a dry run). */
   removedPaths: string[];
@@ -1587,7 +1587,14 @@ export interface StaleCleanupResult {
  *
  * Removal is best-effort: failures on one worktree don't abort the sweep.
  *
- * @returns number of worktrees removed.
+ * The sweep also runs the retention janitor ({@link sweepDistillRetention},
+ * issue #196): old per-run error-dir sidecars are pruned, `child-refusals.log`
+ * is rotated past one MiB, and empty per-vault cache dirs are rmdir'd. Those
+ * run even when the vault has no git registry, and a dry run reports what
+ * they would reclaim without deleting anything.
+ *
+ * @returns the worktree count and paths removed, what was kept and why, and
+ *   what the retention janitor pruned.
  */
 export function sweepStaleWorktrees(
   vault: StaleCleanupVault,
@@ -1595,9 +1602,18 @@ export function sweepStaleWorktrees(
 ): StaleCleanupResult {
   const dryRun = options.dryRun === true;
   const now = options.now ?? Date.now();
-  const result: StaleCleanupResult = { removed: 0, removedPaths: [], kept: [] };
+  // Retention janitor (issue #196) first, and before the git gate: the
+  // errors dir and the per-vault cache dir are per-user state that must age
+  // out even when the vault's git registry is unreadable (session_start can
+  // call us before auto-init). Worktree removal below stays git-gated.
+  const result: StaleCleanupResult = {
+    removed: 0,
+    removedPaths: [],
+    kept: [],
+    ...sweepDistillRetention(vault, { dryRun, now }),
+  };
   const vaultPath = vault.contentPath;
-  // No git in the vault → nothing to clean up. session_start may call us
+  // No git in the vault → no worktrees to clean up. session_start may call us
   // before auto-init runs on first launch.
   if (!fs.existsSync(path.join(vaultPath, ".git"))) return result;
 
@@ -2054,6 +2070,298 @@ export function gcRunStateFiles(cacheRoot: string, now = Date.now()): number {
     }
   }
   return removed;
+}
+
+// ============================================================================
+// Retention for the distill state that used to grow without bound (issue #196)
+// ============================================================================
+//
+// Three per-user artifacts accumulated forever on the trial-week machine:
+//
+//   1. `<vault>/.napkin/distill/errors/` held 35,434 sidecars (139 MB) back
+//      to 2026-10-02. Every run writes an `.outcome` sidecar (the parent's
+//      completion poller reads it within seconds of the run ending) and
+//      usually a `.log` / `.warning.log`; nothing ever removed them. The
+//      durable failure record lives in `failures.log`, which the next
+//      session surfaces — the sidecars are forensics with a short shelf life.
+//   2. `child-refusals.log` grows by exactly one line per refused child
+//      tool call and has no ceiling at all.
+//   3. `<cacheHome>/napkin-distill/` accumulated one per-vault directory per
+//      temporary vault the test suite (and abandoned manual runs) ever
+//      touched; 205 of the 208 directories on the trial machine were empty.
+//
+// Retention is deliberately conservative, because it deletes files in the
+// user's vault:
+//
+//   - sidecars must match the wrapper's own name pattern exactly
+//     (`<ISO>-<pid>-<branch-suffix>.<ext>`), so `failures.log`,
+//     `failures.log.seen` and `child-refusals.log` can never match;
+//   - only regular files are removed (lstat, so a symlink named like a
+//     sidecar is neither followed nor unlinked);
+//   - the 14-day window is far beyond the 24 h run-budget ceiling, so no
+//     live run's outcome or log can be inside it;
+//   - cache dirs are removed with `rmdir` (never recursively) and only when
+//     empty, only for the 16-hex vault-hash shape, and never the current
+//     vault's own directory.
+
+/** How long per-run error-dir sidecars are kept (issue #196). */
+export const DISTILL_ERROR_SIDECAR_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * The wrapper's per-run forensic file names (issue #196):
+ *
+ *   `<ISO timestamp>-<pid>-<branch suffix>.<ext>`
+ *
+ * `<branch suffix>` is the part after `distill/`, i.e. `<nonce>-<epoch>`
+ * (`generateDistillBranchName`). The wrapper stamps the ISO second
+ * (`date -u +%Y-%m-%dT%H:%M:%SZ`); the build helper's pre-helper failure
+ * path uses `toISOString()`, so a fractional part is accepted too. The
+ * extension is `.outcome`, `.log`, or the wrapper's soft-warning sibling
+ * `.warning.log` — all three are per-run forensics with no reader after the
+ * parent's poller has seen the outcome.
+ *
+ * Everything else in the errors dir is a ledger by name (and must never be
+ * pruned): `failures.log`, `failures.log.seen`, `child-refusals.log`, and
+ * the rotated `child-refusals.log.1`.
+ */
+export const DISTILL_ERROR_SIDECAR_NAME =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z-\d+-[0-9a-f]{6,32}-\d{6,}\.(?:outcome|log|warning\.log)$/;
+
+/**
+ * Prune per-run sidecars from a vault's distill errors dir (issue #196).
+ *
+ * Deletes `.outcome` / `.log` / `.warning.log` files older than
+ * {@link DISTILL_ERROR_SIDECAR_RETENTION_MS} whose name matches
+ * {@link DISTILL_ERROR_SIDECAR_NAME}. Regular files only; the three ledger
+ * files never match the pattern, so they are untouchable by construction.
+ *
+ * Best-effort and never recursive: a file that vanishes or is locked mid-scan
+ * is simply retried on the next sweep.
+ *
+ * @returns absolute paths of the files pruned — or, on a dry run, of the
+ *   files a real run would prune. A dry run deletes nothing.
+ */
+export function pruneDistillErrorSidecars(
+  errorDir: string,
+  options: { dryRun?: boolean; now?: number; retentionMs?: number } = {},
+): string[] {
+  const dryRun = options.dryRun === true;
+  const now = options.now ?? Date.now();
+  const retentionMs = options.retentionMs ?? DISTILL_ERROR_SIDECAR_RETENTION_MS;
+  let names: string[];
+  try {
+    names = fs.readdirSync(errorDir);
+  } catch {
+    // No errors dir yet (a vault that never distilled) is the common case.
+    return [];
+  }
+  const pruned: string[] = [];
+  for (const name of names) {
+    if (!DISTILL_ERROR_SIDECAR_NAME.test(name)) continue;
+    const filePath = path.join(errorDir, name);
+    let entry: fs.Stats;
+    try {
+      entry = fs.lstatSync(filePath);
+    } catch {
+      continue;
+    }
+    // Regular files only: a symlink is not a sidecar, and unlinking one would
+    // let an attacker (or a stray tool) put the pattern on something else.
+    if (!entry.isFile()) continue;
+    if (now - entry.mtimeMs <= retentionMs) continue;
+    if (!dryRun) {
+      try {
+        fs.rmSync(filePath, { force: true });
+      } catch {
+        continue; // best-effort — retried on the next sweep
+      }
+    }
+    pruned.push(filePath);
+  }
+  return pruned;
+}
+
+/** The child-refusal ledger's file name (mirrors `DISTILL_CHILD_REFUSALS_FILE` in `child-guard.ts`). */
+export const CHILD_REFUSALS_LOG_FILE = "child-refusals.log";
+
+/**
+ * Size past which {@link rotateChildRefusalsLog} archives the ledger.
+ * One MiB is ~7k refusal lines — far more than anyone reads, and small
+ * enough that the file never becomes a load-bearing disk consumer.
+ */
+export const CHILD_REFUSALS_ROTATE_BYTES = 1024 * 1024;
+
+/**
+ * Rotate `child-refusals.log` once it passes
+ * {@link CHILD_REFUSALS_ROTATE_BYTES} (issue #196). Keeps exactly one
+ * archive (`child-refusals.log.1`), replacing the previous one — the point
+ * is a bounded ledger, not a history. The live ledger keeps growing in a
+ * fresh file because the child guard appends with `O_APPEND`.
+ *
+ * @returns true when the ledger was rotated on a real run, or would be
+ *   rotated on a dry run. A dry run touches nothing.
+ */
+export function rotateChildRefusalsLog(
+  errorDir: string,
+  options: { dryRun?: boolean; maxBytes?: number } = {},
+): boolean {
+  const dryRun = options.dryRun === true;
+  const maxBytes = options.maxBytes ?? CHILD_REFUSALS_ROTATE_BYTES;
+  const logPath = path.join(errorDir, CHILD_REFUSALS_LOG_FILE);
+  let size: number;
+  try {
+    const entry = fs.lstatSync(logPath);
+    if (!entry.isFile()) return false;
+    size = entry.size;
+  } catch {
+    return false;
+  }
+  if (size <= maxBytes) return false;
+  if (dryRun) return true;
+  try {
+    fs.rmSync(`${logPath}.1`, { force: true });
+    fs.renameSync(logPath, `${logPath}.1`);
+    return true;
+  } catch {
+    return false; // best-effort — retried on the next sweep
+  }
+}
+
+/** The per-vault cache directory name shape: `resolveCacheRoot`'s 16-hex sha256 prefix. */
+const VAULT_CACHE_DIR_NAME = /^[0-9a-f]{16}$/;
+
+/**
+ * Remove empty per-vault cache dirs from the shared
+ * `<cacheHome>/napkin-distill/` parent (issue #196). The test suite and
+ * abandoned manual runs left 205 empty directories next to the real ones on
+ * the trial machine; `removeDistillWorktree` already rmdirs a per-vault dir
+ * when it empties, but a sweep/cleanup split leaves the last one behind.
+ *
+ * Containment: only direct children of the cache-root parent whose name is
+ * the 16-hex vault-hash shape, only real directories (lstat — a symlink is
+ * never followed), only when `readdirSync` says empty, removed with
+ * `rmdir` (never recursive), and never the current vault's own directory
+ * (a concurrent run for this vault mkdir-p's its way back in, but the
+ * current session's dir is not the sweep's to reclaim).
+ *
+ * @returns absolute paths of the dirs removed — or, on a dry run, of the
+ *   dirs a real run would remove. A dry run deletes nothing.
+ */
+export function pruneEmptyVaultCacheDirs(
+  cacheRoot: string,
+  options: { dryRun?: boolean } = {},
+): string[] {
+  const dryRun = options.dryRun === true;
+  const parent = path.dirname(cacheRoot);
+  const ownName = path.basename(cacheRoot);
+  let names: string[];
+  try {
+    names = fs.readdirSync(parent);
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const name of names) {
+    if (name === ownName) continue;
+    if (!VAULT_CACHE_DIR_NAME.test(name)) continue;
+    const dirPath = path.join(parent, name);
+    try {
+      const entry = fs.lstatSync(dirPath);
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (fs.readdirSync(dirPath).length > 0) continue;
+      if (!dryRun) fs.rmdirSync(dirPath);
+    } catch {
+      // ENOTEMPTY (a concurrent run won the race), ENOENT, EACCES — all
+      // benign for a janitor; retried on the next sweep.
+      continue;
+    }
+    removed.push(dirPath);
+  }
+  return removed;
+}
+
+/**
+ * Locate the errors dir to retain, or null when it is not inside the vault
+ * being swept.
+ *
+ * Containment is load-bearing, not defensive tidiness:
+ * `resolveDistillErrorDir` goes through napkin's `findVault`, which falls
+ * back to the user's GLOBAL vault (`$XDG_CONFIG_HOME/napkin/config.json`)
+ * when the given path holds no vault anchor. A sweep for a throwaway or
+ * temporary vault would then resolve the user's real vault — and prune the
+ * real errors dir. The sweep only ever deletes inside the vault it was
+ * handed.
+ */
+function retentionErrorDir(vaultContentPath: string): string | null {
+  let resolved: string;
+  try {
+    resolved = resolveDistillErrorDir(vaultContentPath);
+  } catch {
+    return null;
+  }
+  const base = canonicalPath(vaultContentPath);
+  const target = canonicalPath(resolved);
+  const relative = path.relative(base, target);
+  if (
+    relative.length === 0 ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return null;
+  }
+  return resolved;
+}
+
+/** What {@link sweepDistillRetention} reclaimed. */
+export interface DistillRetentionResult {
+  /** Error-dir sidecars pruned, absolute paths (also filled by a dry run). */
+  prunedErrorFiles: string[];
+  /** Empty per-vault cache dirs removed, absolute paths (also filled by a dry run). */
+  removedCacheDirs: string[];
+  /** True when `child-refusals.log` was rotated (also set by a dry run). */
+  childRefusalsRotated: boolean;
+}
+
+/**
+ * The retention janitor (issue #196): prune old error-dir sidecars, rotate
+ * the child-refusal ledger past 1 MiB, and drop empty per-vault cache dirs.
+ * Called by {@link sweepStaleWorktrees} (session start and before every
+ * spawn) and usable on its own — none of the three steps needs git.
+ *
+ * Best-effort throughout: an unreadable errors dir or cache parent is a
+ * no-op, never a throw. Dry runs report without deleting. The errors dir is
+ * only touched when it resolves inside `vault.contentPath`
+ * ({@link retentionErrorDir}).
+ */
+export function sweepDistillRetention(
+  vault: StaleCleanupVault,
+  options: { dryRun?: boolean; now?: number } = {},
+): DistillRetentionResult {
+  const dryRun = options.dryRun === true;
+  const now = options.now ?? Date.now();
+  const result: DistillRetentionResult = {
+    prunedErrorFiles: [],
+    removedCacheDirs: [],
+    childRefusalsRotated: false,
+  };
+  const errorDir = retentionErrorDir(vault.contentPath);
+  if (errorDir !== null) {
+    result.prunedErrorFiles = pruneDistillErrorSidecars(errorDir, {
+      dryRun,
+      now,
+    });
+    result.childRefusalsRotated = rotateChildRefusalsLog(errorDir, { dryRun });
+  }
+  try {
+    result.removedCacheDirs = pruneEmptyVaultCacheDirs(
+      resolveCacheRoot(vault.contentPath),
+      { dryRun },
+    );
+  } catch {
+    // Missing/unreadable cache root — nothing to sweep.
+  }
+  return result;
 }
 
 /**

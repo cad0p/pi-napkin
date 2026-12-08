@@ -14,5 +14,10 @@ export default defineConfig({
     // an explicit positional timeout to `test()`/`it()`, which vitest
     // honors identically.
     testTimeout: 5_000,
+    // Issue #196: every test file runs with its own `XDG_CACHE_HOME` (a temp
+    // dir) and fails if it writes to the developer's real
+    // `~/.cache/napkin-distill`. Files that pin their own temp cache root
+    // still win; this is the floor that keeps a forgotten one sandboxed.
+    setupFiles: ["scripts/test-setup/isolated-cache-root.ts"],
   },
 });
