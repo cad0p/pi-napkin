@@ -135,7 +135,16 @@
  * recent-write window is what keeps another session's half-written note
  * out of commit (a) (#179 review A1, A3);
  * `--continue`, `--status`, `--json` and `-q` take no value.
- * `--vault` stays refused globally, and no positional may be absolute
+ * `--vault` is the one flag that opens a vault. In OPS mode it is
+ * refused wherever it appears EXCEPT with this run's own (#194):
+ * `--vault <p>` / `--vault=<p>` passes when `p` canonicalises to
+ * `vaultRoot` — the model passes it because the parent session's napkin
+ * calls carry it — and every other value, including a missing or
+ * unresolvable one, keeps the "opens another vault" refusal. Worktree
+ * mode keeps refusing every `--vault`, because there napkin's write
+ * subcommands are allowed and the wrapper's shim pins
+ * `--vault <worktree>`: a second flag would retarget a write at the main
+ * vault, outside the worktree. No positional may be absolute
  * or climb with `..`. A bare `napkin --help` / `-h`, or a subcommand
  * whose only argument is `--help` / `-h` (`napkin daily --help`), is
  * allowed for every subcommand: napkin prints usage and writes nothing.
@@ -209,6 +218,12 @@
  * (`AgentSession._executeNestedToolCall` -> `runToolCall` ->
  * `beforeToolCall`; `prepareToolCall` in `@earendil-works/pi-agent-core`).
  * `distill-child-fence.test.ts` drives those events in pi's real shape.
+ *
+ * `tool_search` (#194) is the harness's other top-level tool, and the child
+ * calls it before `kb_search`/`kb_read`. It only loads deferred schemas:
+ * the tool it surfaces is called through the pipeline above, so the fence
+ * judges it there — `Agent` and an MCP tool stay refused as direct calls
+ * and as nested ones.
  *
  * ## Parser note (fold round 2)
  *
@@ -452,12 +467,14 @@ export function snapshotDistillChildEnv(
 
 /**
  * Tools the child may call by name: pi's read-only tools, the two fenced
- * writers, `bash` (S3/S4) and `codemode` — the harness in which it is the
- * model's only top-level tool. Nested calls a codemode script makes arrive
- * as their own `tool_call` events and are judged by THIS set, so `Agent`,
- * `SendMessage`, `timer`, `heartbeat`, `navigate_tree`, `tool_search`
- * and MCP tools stay refused whether the model calls them directly or
- * through a script.
+ * writers, `bash` (S3/S4), `codemode` — the harness in which it is the
+ * model's only top-level tool — and `tool_search`, which is the harness's
+ * other one and only loads deferred tool schemas (#194): every tool it
+ * surfaces is judged by THIS set at call time, so it cannot widen it.
+ * Nested calls a codemode script makes arrive as their own `tool_call`
+ * events and are judged by the same set, so `Agent`, `SendMessage`,
+ * `timer`, `heartbeat`, `navigate_tree` and MCP tools stay refused
+ * whether the model calls them directly or through a script.
  */
 const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read",
@@ -468,6 +485,7 @@ const ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "edit",
   "bash",
   "codemode",
+  "tool_search",
 ]);
 
 /**
@@ -613,8 +631,13 @@ const NAPKIN_REFUSED_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "bookmark",
 ]);
 
-/** The one global flag refused wherever it appears: it opens another vault. */
-const NAPKIN_REFUSED_FLAGS: readonly string[] = ["--vault"];
+/**
+ * The one flag that opens a vault. In ops mode it is refused everywhere it
+ * appears EXCEPT when its value canonicalises to the vault this run was
+ * spawned for (#194); worktree mode refuses it outright: see
+ * `napkinOwnVaultFlags`.
+ */
+const NAPKIN_VAULT_FLAG = "--vault";
 
 /** The help flags: napkin prints usage for them and writes nothing. */
 const NAPKIN_HELP_FLAGS: ReadonlySet<string> = new Set(["--help", "-h"]);
@@ -1475,27 +1498,116 @@ function napkinOpsReadVerbReason(
   );
 }
 
+/** S3: the sentence a `--vault` naming anything but this vault gets. */
+function napkinOtherVaultReason(subject: string): string {
+  return (
+    "`napkin " +
+    subject +
+    "` opens another vault; a distill run reads the one it was spawned for"
+  );
+}
+
+/**
+ * True when a `--vault` value names THIS run's vault, and only then
+ * (#194). The value is resolved the way the shell resolves it (`~`, then
+ * the tracked cwd, via this module's `resolveToCwdLikePi`), so a
+ * home-relative or relative spelling of the same vault passes;
+ * `fs.realpathSync` follows a symlink that points AT this
+ * vault and refuses everything else — another vault, a subdirectory of it,
+ * a symlink out of it, and any missing or dangling path, because none of
+ * those can name the vault the run was spawned for. A fence with no
+ * `vaultRoot` has no vault to name (fail closed).
+ */
+function napkinNamesOwnVault(
+  value: string | undefined,
+  cwd: string,
+  context: FenceContext,
+): boolean {
+  const vaultRootReal = context.vaultRootReal;
+  if (value === undefined || value.length === 0) return false;
+  if (vaultRootReal === undefined) return false;
+  try {
+    return fs.realpathSync(resolveToCwdLikePi(value, cwd)) === vaultRootReal;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * #194: `--vault <p>` / `--vault=<p>` is the one global flag that changes
+ * which vault napkin acts on, so it stays refused wherever it appears —
+ * except, in OPS mode, when `p` names the vault this run was spawned for.
+ * The trial-week child passed the run's own vault 19 times (2026-12-07/08)
+ * because the parent session's napkin calls carry it, so those occurrences
+ * are stripped here, with their value, and every belt below judges the
+ * command napkin would run against that vault. Any other value keeps
+ * today's refusal: the flag cannot open a second vault.
+ *
+ * Worktree mode keeps main's outright refusal, so `--vault` is refused
+ * there even for the run's own vault. In that mode napkin's write
+ * subcommands ARE allowed and the wrapper's shim pins
+ * `--vault <worktree>` by prepending it, while commander keeps the LAST
+ * occurrence: a child's `--vault <vault>` would win and turn `napkin
+ * append` into a write of the main vault outside the worktree. Ops mode
+ * has no such gap (`napkin land` is the only writer and the shim's value
+ * is that same vault), so the allowance stays there.
+ */
+function napkinOwnVaultFlags(
+  args: readonly string[],
+  cwd: string,
+  context: FenceContext,
+): { readonly args: readonly string[]; readonly reason?: string } {
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    // Not a `--vault` spelling: every other token is judged as written.
+    if (arg !== NAPKIN_VAULT_FLAG && !arg.startsWith(NAPKIN_VAULT_FLAG + "=")) {
+      kept.push(arg);
+      continue;
+    }
+    // Worktree mode refuses every `--vault`, exactly as it did before
+    // #194, with the same subject (`--vault`, or `--vault=<p>` as written).
+    if (context.mode !== "ops") {
+      return { args: kept, reason: napkinOtherVaultReason(arg) };
+    }
+    const inline =
+      arg === NAPKIN_VAULT_FLAG
+        ? undefined
+        : arg.slice(NAPKIN_VAULT_FLAG.length + 1);
+    const value = inline ?? args[index + 1];
+    if (inline === undefined) index += 1;
+    if (!napkinNamesOwnVault(value, cwd, context)) {
+      return {
+        args: kept,
+        reason: napkinOtherVaultReason(
+          value === undefined || value.length === 0
+            ? arg
+            : NAPKIN_VAULT_FLAG + " " + value,
+        ),
+      };
+    }
+  }
+  return { args: kept };
+}
+
 /** S3: `napkin`, with its subcommand allow-set and path belts. */
 function napkinReason(
   args: readonly string[],
   cwd: string,
   context: FenceContext,
 ): string | undefined {
-  for (const arg of args) {
-    const flag = arg.split("=")[0];
-    if (NAPKIN_REFUSED_FLAGS.includes(flag)) {
-      return (
-        "`napkin " +
-        arg +
-        "` opens another vault; a distill run reads the one it was spawned for"
-      );
-    }
-  }
+  // #194: in ops mode, strip the `--vault` occurrences that name this
+  // run's own vault. Every belt below reads `argv`, the command without
+  // them. Worktree mode keeps main's outright refusal (see
+  // `napkinOwnVaultFlags`).
+  const ownVault = napkinOwnVaultFlags(args, cwd, context);
+  if (ownVault.reason !== undefined) return ownVault.reason;
+  const argv = ownVault.args;
   // #180: help is structure, not a write. `napkin daily --help` and
   // `napkin --help` print usage; the subcommand allow-sets below then only
   // ever judge a call that would DO something.
-  if (isNapkinHelpOnly(args)) return undefined;
-  const subcommand = args.find((arg) => !arg.startsWith("-"));
+  if (isNapkinHelpOnly(argv)) return undefined;
+  const subcommand = argv.find((arg) => !arg.startsWith("-"));
   if (subcommand !== undefined && NAPKIN_REFUSED_SUBCOMMANDS.has(subcommand)) {
     return (
       "`napkin " +
@@ -1506,14 +1618,14 @@ function napkinReason(
   if (subcommand === undefined) return "`napkin` with no subcommand";
   if (context.mode === "ops") {
     if (subcommand === NAPKIN_LAND_SUBCOMMAND) {
-      return napkinLandReason(args, cwd, context);
+      return napkinLandReason(argv, cwd, context);
     }
     const verbs = NAPKIN_OPS_READ_VERBS[subcommand];
     if (verbs !== undefined) {
       // #183: the verb must be the token right after the subcommand, never
       // a flag's value, and an absent verb is refused rather than guessed
       // at (a bare `napkin daily` is not a read).
-      const verb = args[args.indexOf(subcommand) + 1];
+      const verb = argv[argv.indexOf(subcommand) + 1];
       if (verb === undefined || !verbs.has(verb)) {
         return napkinOpsReadVerbReason(subcommand, verb, verbs);
       }
@@ -1545,7 +1657,7 @@ function napkinReason(
   if (verbs !== undefined) {
     // The verb must be the token right after the subcommand: a flag's value
     // (`template --name list insert`) must not stand in for it.
-    const verb = args[args.indexOf(subcommand) + 1];
+    const verb = argv[argv.indexOf(subcommand) + 1];
     if (verb === "--help" || verb === "-h") return undefined;
     if (
       verb !== undefined &&
@@ -1575,7 +1687,7 @@ function napkinReason(
       );
     }
   }
-  for (const arg of args) {
+  for (const arg of argv) {
     if (arg.startsWith("-")) continue;
     if (path.isAbsolute(arg)) {
       return (
