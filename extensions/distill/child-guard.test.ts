@@ -1752,7 +1752,9 @@ describe("ops mode — napkin: read subcommands and land only", () => {
 // `napkin --vault <the run's own vault>` refusals on 2026-12-07/08 — the
 // model passes it because the parent session's own napkin calls carry it.
 // The flag is allowed only when its value canonicalises to this run's
-// `vaultRoot`, in both modes (parity), so no other vault is reachable.
+// `vaultRoot`, and only in OPS mode: in worktree mode napkin's write
+// subcommands are allowed and the shim pins `--vault <worktree>`, so a
+// second flag would retarget a write at the main vault.
 describe("#194 — `--vault` names this run's own vault, and only it", () => {
   function opsFenceOn(roots: RealRoots): DistillChildFence {
     return { mode: "ops", writableRoot: roots.scratch, vaultRoot: roots.vault };
@@ -1811,12 +1813,31 @@ describe("#194 — `--vault` names this run's own vault, and only it", () => {
     ).toBeUndefined();
   });
 
-  test("worktree mode allows it too, for parity", () => {
+  // #194 is ops-only. In worktree mode the wrapper's shim prepends
+  // `--vault <worktree>` and napkin (commander) keeps the LAST occurrence,
+  // so allowing the child's own `--vault <vault>` would let `napkin
+  // append` write the main vault outside the worktree — the isolation the
+  // shim's pin provides. Worktree mode keeps main's refusal for every
+  // value, the run's own included.
+  test("worktree mode keeps refusing every --vault, its own vault included", () => {
     const roots = realRoots();
     for (const command of [
       "napkin --vault " + roots.vault + " overview",
-      "napkin append open-source/a.md --content x --vault " + roots.vault,
-      "napkin overview --vault=" + roots.vault,
+      "napkin --vault " + roots.vault + " search q",
+      "napkin append open-source/a.md --content y --vault " + roots.vault,
+      "napkin append open-source/a.md --content y --vault=" + roots.vault,
+      "napkin daily append --content y --vault " + roots.vault,
+    ]) {
+      const reason = blockReason(command, roots.fence, roots.parentCwd);
+      expect(reason, command).toBeDefined();
+      expect(reason, command).toContain("opens another vault");
+    }
+    // The same writers pass without the flag: only the retargeting is
+    // refused, not the legacy pipeline's own allow-set.
+    for (const command of [
+      "napkin overview",
+      "napkin search q",
+      "napkin append open-source/a.md --content y",
     ]) {
       expect(
         blockReason(command, roots.fence, roots.parentCwd),

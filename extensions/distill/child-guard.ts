@@ -135,12 +135,16 @@
  * recent-write window is what keeps another session's half-written note
  * out of commit (a) (#179 review A1, A3);
  * `--continue`, `--status`, `--json` and `-q` take no value.
- * `--vault` is the one flag that opens a vault, so it is refused wherever
- * it appears EXCEPT with this run's own (#194): `--vault <p>` /
- * `--vault=<p>` passes when `p` canonicalises to `vaultRoot` — the model
- * passes it because the parent session's napkin calls carry it — and
- * every other value, including a missing or unresolvable one, keeps the
- * "opens another vault" refusal. No positional may be absolute
+ * `--vault` is the one flag that opens a vault. In OPS mode it is
+ * refused wherever it appears EXCEPT with this run's own (#194):
+ * `--vault <p>` / `--vault=<p>` passes when `p` canonicalises to
+ * `vaultRoot` — the model passes it because the parent session's napkin
+ * calls carry it — and every other value, including a missing or
+ * unresolvable one, keeps the "opens another vault" refusal. Worktree
+ * mode keeps refusing every `--vault`, because there napkin's write
+ * subcommands are allowed and the wrapper's shim pins
+ * `--vault <worktree>`: a second flag would retarget a write at the main
+ * vault, outside the worktree. No positional may be absolute
  * or climb with `..`. A bare `napkin --help` / `-h`, or a subcommand
  * whose only argument is `--help` / `-h` (`napkin daily --help`), is
  * allowed for every subcommand: napkin prints usage and writes nothing.
@@ -628,9 +632,10 @@ const NAPKIN_REFUSED_SUBCOMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The one flag that opens a vault. It is refused everywhere it appears
- * EXCEPT when its value canonicalises to the vault this run was spawned
- * for (#194): see `napkinOwnVaultFlags`.
+ * The one flag that opens a vault. In ops mode it is refused everywhere it
+ * appears EXCEPT when its value canonicalises to the vault this run was
+ * spawned for (#194); worktree mode refuses it outright: see
+ * `napkinOwnVaultFlags`.
  */
 const NAPKIN_VAULT_FLAG = "--vault";
 
@@ -1531,12 +1536,21 @@ function napkinNamesOwnVault(
 /**
  * #194: `--vault <p>` / `--vault=<p>` is the one global flag that changes
  * which vault napkin acts on, so it stays refused wherever it appears —
- * except when `p` names the vault this run was spawned for. The trial-week
- * child passed the run's own vault 19 times (2026-12-07/08) because the
- * parent session's napkin calls carry it, so those occurrences are stripped
- * here, with their value, and every belt below judges the command napkin
- * would run against that vault. Any other value keeps today's refusal: the
- * flag cannot open a second vault.
+ * except, in OPS mode, when `p` names the vault this run was spawned for.
+ * The trial-week child passed the run's own vault 19 times (2026-12-07/08)
+ * because the parent session's napkin calls carry it, so those occurrences
+ * are stripped here, with their value, and every belt below judges the
+ * command napkin would run against that vault. Any other value keeps
+ * today's refusal: the flag cannot open a second vault.
+ *
+ * Worktree mode keeps main's outright refusal, so `--vault` is refused
+ * there even for the run's own vault. In that mode napkin's write
+ * subcommands ARE allowed and the wrapper's shim pins
+ * `--vault <worktree>` by prepending it, while commander keeps the LAST
+ * occurrence: a child's `--vault <vault>` would win and turn `napkin
+ * append` into a write of the main vault outside the worktree. Ops mode
+ * has no such gap (`napkin land` is the only writer and the shim's value
+ * is that same vault), so the allowance stays there.
  */
 function napkinOwnVaultFlags(
   args: readonly string[],
@@ -1550,6 +1564,11 @@ function napkinOwnVaultFlags(
     if (arg !== NAPKIN_VAULT_FLAG && !arg.startsWith(NAPKIN_VAULT_FLAG + "=")) {
       kept.push(arg);
       continue;
+    }
+    // Worktree mode refuses every `--vault`, exactly as it did before
+    // #194, with the same subject (`--vault`, or `--vault=<p>` as written).
+    if (context.mode !== "ops") {
+      return { args: kept, reason: napkinOtherVaultReason(arg) };
     }
     const inline =
       arg === NAPKIN_VAULT_FLAG
@@ -1577,8 +1596,10 @@ function napkinReason(
   cwd: string,
   context: FenceContext,
 ): string | undefined {
-  // #194: strip the `--vault` occurrences that name this run's own vault.
-  // Every belt below reads `argv`, the command without them.
+  // #194: in ops mode, strip the `--vault` occurrences that name this
+  // run's own vault. Every belt below reads `argv`, the command without
+  // them. Worktree mode keeps main's outright refusal (see
+  // `napkinOwnVaultFlags`).
   const ownVault = napkinOwnVaultFlags(args, cwd, context);
   if (ownVault.reason !== undefined) return ownVault.reason;
   const argv = ownVault.args;
