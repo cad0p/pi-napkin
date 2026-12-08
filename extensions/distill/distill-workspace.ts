@@ -30,8 +30,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-
 import { findVault, NAPKIN_MARKER } from "@cad0p/napkin/vault";
+import { resolveMaxParallel } from "./distill-limits";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 import { forkSessionPrefix } from "./session-fork";
 
@@ -248,6 +248,12 @@ export function resolveCacheRoot(vaultContentPath: string): string {
 /** Lifecycle states of one distill run. Append-only schema: readers MUST tolerate unknown fields and unknown future states. */
 export type DistillRunStateName =
   | "queued"
+  /**
+   * Waiting for a per-vault slot or for the same session's previous run
+   * (r3 §9 Q5 (b)). The helper is alive and owns the record; nothing has
+   * been built yet. Both pipelines queue the same way.
+   */
+  | "waiting"
   | "building"
   | "running"
   | "finished"
@@ -328,10 +334,23 @@ export interface DistillRunState {
    * at `worktreePath` instead of a worktree and lands through `napkin land`.
    */
   pipeline?: "ops" | "worktree";
-  /** Ops runs: the last entry of the snapshotted prefix (`Distill-Through`). */
+  /**
+   * The run's boundary (`Distill-Through`), written by the PARENT from its
+   * in-memory session leaf at decision time (r3 §9 Q6 (e)) and verified by
+   * the helper against the snapshotted prefix. Absent on records written
+   * before the claim schema, where the helper derives it from the prefix.
+   */
   throughEntryId?: string;
   /** Ops runs: the previous landed distill of this session's branch. */
   previousDistill?: { commit: string; through: string };
+  /**
+   * Cap on concurrent runs for this vault (`distill.maxParallel`), resolved
+   * by the parent and re-validated by the helper. Absent on records written
+   * before the cap: the helper falls back to the default.
+   */
+  maxParallel?: number;
+  /** ISO-8601 when the helper started waiting for a queue slot. */
+  waitingAt?: string;
 }
 
 /**
@@ -476,7 +495,7 @@ export function validateRunState(state: DistillRunState): string[] {
   };
   need(state.version === 1, `version must be 1 (got ${state.version})`);
   need(
-    ["queued", "building", "running", "finished", "failed"].includes(
+    ["queued", "waiting", "building", "running", "finished", "failed"].includes(
       state.state,
     ),
     `unknown state '${state.state}'`,
@@ -541,6 +560,21 @@ export function validateRunState(state: DistillRunState): string[] {
   need(
     Number.isSafeInteger(state.spawnedByPid) && state.spawnedByPid > 0,
     `spawnedByPid must be a positive integer`,
+  );
+  // The cap decides how many runs a vault may hold at once, so a corrupt
+  // value must not silently mean "unlimited" or "zero".
+  need(
+    state.maxParallel === undefined ||
+      (Number.isSafeInteger(state.maxParallel) &&
+        state.maxParallel >= 1 &&
+        state.maxParallel <= 64),
+    `maxParallel must be an integer in [1, 64]`,
+  );
+  need(
+    state.waitingAt === undefined ||
+      (typeof state.waitingAt === "string" &&
+        !Number.isNaN(Date.parse(state.waitingAt))),
+    `waitingAt must be an ISO-8601 timestamp`,
   );
   // `queuedAt` gates the decision-time filter on session writes: an
   // unparseable value silently turns that filter off, so a wrote-after-the-
@@ -1974,13 +2008,68 @@ export const KEPT_FOR_CONFLICT_MARKER = "kept-for-conflict";
 /** How long a scratch kept for a conflict survives the sweep. */
 export const KEPT_CONFLICT_SCRATCH_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** How long a terminal run-state record is kept for forensics and status. */
+export const RUN_STATE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Garbage-collect run-state records (PR #185 review, F8). A vault that runs
+ * distills for months accumulates one `*.request.json` per run, and every
+ * waiter re-lists the cache root every 500 ms. Deletes:
+ *
+ *   - terminal records older than {@link RUN_STATE_RETENTION_MS};
+ *   - non-terminal records past the pid-evidence decay
+ *     ({@link RUNSTATE_LIVE_PID_MAX_AGE_MS}, 24 h) whose owner pid is gone —
+ *     no legitimate run holds a record that long, and the queue already
+ *     refuses their pids.
+ *
+ * An unreadable record is reclaimed only after the full retention window.
+ * Best-effort: never throws, never touches a live record.
+ */
+export function gcRunStateFiles(cacheRoot: string, now = Date.now()): number {
+  let names: string[];
+  try {
+    names = fs.readdirSync(cacheRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.endsWith(".request.json")) continue;
+    const statePath = path.join(cacheRoot, name);
+    try {
+      const age = now - fs.statSync(statePath).mtimeMs;
+      const state = readRunState(statePath);
+      if (!state) {
+        if (age < RUN_STATE_RETENTION_MS) continue;
+      } else if (state.state !== "finished" && state.state !== "failed") {
+        if (age < RUNSTATE_LIVE_PID_MAX_AGE_MS) continue;
+        if (runStateHasLivePid(state)) continue;
+      } else if (age < RUN_STATE_RETENTION_MS) {
+        continue;
+      }
+      fs.rmSync(statePath, { force: true });
+      removed += 1;
+    } catch {
+      // best-effort: a concurrent write or a vanished file is not an error
+    }
+  }
+  return removed;
+}
+
 /**
  * Sweep stale distill worktrees and return how many were removed. Thin
  * wrapper over {@link sweepStaleWorktrees} for callers that only need the
- * count.
+ * count. Also garbage-collects old run-state records, so the queue's scan
+ * does not grow without bound.
  */
 export function cleanupStaleWorktrees(vault: StaleCleanupVault): number {
-  return sweepStaleWorktrees(vault).removed;
+  const removed = sweepStaleWorktrees(vault).removed;
+  try {
+    gcRunStateFiles(resolveCacheRoot(vault.contentPath));
+  } catch {
+    // best-effort: never block a distill on the janitor
+  }
+  return removed;
 }
 
 /**
@@ -2204,6 +2293,21 @@ export interface SpawnDistillOptions {
    */
   pipeline?: "ops" | "worktree";
   /**
+   * The boundary the run covers (r3 §9 Q6 (e)): the session leaf id the
+   * caller read from its in-memory session manager. The caller MUST read it
+   * before this call (this function stats the session file immediately, so
+   * the leaf is by construction inside the snapshot). The helper treats it
+   * as the run's `Distill-Through` and verifies it against the prefix
+   * instead of re-deriving the boundary from the byte count.
+   */
+  throughEntryId?: string;
+  /**
+   * `distill.maxParallel`, resolved by the caller. Absent means the helper's
+   * default (4). Recorded here because the helper must not read vault
+   * config itself: the parent already did, cheaply, off the same load.
+   */
+  maxParallel?: number;
+  /**
    * Override for the `spawn` function — wired by unit tests to capture calls
    * without actually starting processes. Defaults to the node:child_process
    * export at module load time.
@@ -2295,6 +2399,14 @@ export function spawnDistillInWorktree(
 ): SpawnDistillResult {
   const { vault, sessionFile, parentCwd, model, maxDurationSecs } = opts;
   const pipeline = opts.pipeline === "worktree" ? "worktree" : "ops";
+  if (
+    opts.throughEntryId !== undefined &&
+    !/^[A-Za-z0-9_-]{1,64}$/.test(opts.throughEntryId)
+  ) {
+    throw new DistillError(
+      `throughEntryId is not a session entry id: ${JSON.stringify(opts.throughEntryId)}`,
+    );
+  }
   const spawnFn = opts.spawnFn ?? spawn;
 
   // Cheap pre-spawn validation. These are the same contracts
@@ -2385,6 +2497,11 @@ export function spawnDistillInWorktree(
     spawnedByPid: process.pid,
     ...(sessionInode ? { sessionInode } : {}),
     pipeline,
+    ...(opts.throughEntryId ? { throughEntryId: opts.throughEntryId } : {}),
+    // Clamped HERE, at the write site: the validator accepts only [1, 64], so
+    // a raw caller value must never write a record every run then dies on
+    // (PR #185 review, F6).
+    maxParallel: resolveMaxParallel(opts.maxParallel),
   };
   try {
     // 0700: the cache root holds session-content copies (prefix, fork,

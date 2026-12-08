@@ -15,6 +15,7 @@ import type {
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { sendCustomMessageWithFallback } from "../shared/custom-message";
+import { DISTILL_OVERLAP_CUSTOM_TYPE } from "../shared/custom-types";
 import {
   countTrackedFiles,
   ensureVaultReadyForDistill,
@@ -24,6 +25,8 @@ import {
   DISTILL_CHILD_VAULT_ENV,
   registerDistillChildGuard,
 } from "./child-guard";
+import { resolveMaxParallel } from "./distill-limits";
+import { contenderIsLive, queueTimeoutFor } from "./distill-queue";
 import {
   type ActiveDistill,
   cleanupDistillWorkspace,
@@ -48,6 +51,13 @@ import {
   surfaceHealthFindings,
 } from "./health-notify";
 import { resolveDistillPipeline } from "./ops-run";
+import {
+  type ClaimSourceEntry,
+  DISTILL_CLAIM_CUSTOM_TYPE,
+  DISTILL_SESSION_STATE_CUSTOM_TYPE,
+  distillClaimData,
+  evaluateBranchClaimSkip,
+} from "./session-claims";
 import { isAutoDistillEligible } from "./session-eligibility";
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
@@ -108,6 +118,14 @@ export interface DistillConfig {
    * fallback while the ops pipeline is on trial.
    */
   pipeline?: "ops" | "worktree";
+  /**
+   * Cap on concurrent distill runs for the vault (r3 §9 Q5 (b)), default 4.
+   * Runs past the cap wait in order (FIFO by queuedAt) inside the detached
+   * helper and start when a slot frees; a crashed holder's slot is
+   * reclaimed by pid liveness. The cap bounds RAM and model spend — landing
+   * stays lock-free behind `napkin land`'s CAS push.
+   */
+  maxParallel?: number;
 }
 
 export interface VaultConfig {
@@ -195,6 +213,46 @@ const DISTILL_POLL_TICK_MS = 2000;
 const DEAD_OWNER_GRACE_MS = 60_000;
 
 /**
+ * Extra watchdog slack once the pre-agent budget has been derived from the
+ * helper's own constants (PR #185 review, adversarial F4). The pre-agent
+ * window is `queueTimeoutMs` (the helper's legal wait) plus the whole agent
+ * budget (a run that waited to the last second still gets its full budget),
+ * plus this grace for the build and land around it.
+ */
+const PRE_RUN_WATCHDOG_GRACE_MS = 60 * 1000;
+
+/** Test hook for the grace above (README "Testing hooks"). */
+const PRE_RUN_WATCHDOG_GRACE_ENV = "NAPKIN_DISTILL_PRE_RUN_GRACE_MS";
+
+function preRunWatchdogGraceMs(): number {
+  const raw = Number.parseFloat(process.env[PRE_RUN_WATCHDOG_GRACE_ENV] ?? "");
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return PRE_RUN_WATCHDOG_GRACE_MS;
+}
+
+/**
+ * The pre-agent watchdog budget, in ms: how long the parent waits from the
+ * spawn before it stops polling a run that never reported `runningAt`.
+ *
+ * Built from the helper's own constants — the queue wait bound, THEN the
+ * whole agent budget, then a small grace — because a run may legally spend
+ * the wait bound in the queue and its full budget in the agent afterwards.
+ * A shorter margin fired inside the helper's legal window and reported
+ * "timed out" while the run kept working (adversarial F4).
+ *
+ * Extracted and exported so a test pins the sum instead of trusting the
+ * call site (PR #185 review round 2, R2-F2): restoring the old
+ * "agent budget + 5 minutes" margin fails that test.
+ */
+export function preRunBudgetMs(config?: DistillConfig): number {
+  return (
+    queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+    getMaxDistillDurationMs(config) +
+    preRunWatchdogGraceMs()
+  );
+}
+
+/**
  * Custom entry type used to persist `/distill-auto-this-session` state into the
  * session file. CustomEntry (unlike CustomMessageEntry) does not participate in
  * LLM context, so we can write freely without affecting the agent.
@@ -202,7 +260,7 @@ const DEAD_OWNER_GRACE_MS = 60_000;
  * Schema is append-only: the `suppressed: boolean` key must remain stable so
  * new-version writers aren't shadowed by older valid entries.
  */
-const SESSION_STATE_CUSTOM_TYPE = "napkin-distill-session-state";
+const SESSION_STATE_CUSTOM_TYPE = DISTILL_SESSION_STATE_CUSTOM_TYPE;
 
 interface SessionPauseState {
   suppressed: boolean;
@@ -252,12 +310,164 @@ function persistSuppressed(sm: unknown, suppressed: boolean): void {
   } satisfies SessionPauseState);
 }
 
+/**
+ * The session surface the claim path uses. pi hands extensions a
+ * ReadonlySessionManager (getLeafId/getBranch are on it) while the claim
+ * needs the write method — the same runtime-is-full-SessionManager cast as
+ * persistSuppressed above.
+ */
+interface ClaimSessionShape {
+  getLeafId?(): string | null;
+  getBranch?(fromId?: string): SessionEntry[];
+  appendCustomEntry(customType: string, data?: unknown): string;
+}
+
+/**
+ * The current session leaf, read from pi's in-memory tree. This is the
+ * boundary's one source of truth (Q6 (e)) and it must stay a memory read:
+ * the spawn path is the shutdown critical path (#173), so the claim may
+ * never cost a session-file parse.
+ */
+export function readClaimLeaf(sm: unknown): string | undefined {
+  try {
+    const leaf = (sm as ClaimSessionShape).getLeafId?.();
+    return typeof leaf === "string" && leaf.length > 0 ? leaf : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Append the run's claim as a hidden CustomEntry (not LLM context). Only
+ * this pi process may write it — see session-claims.ts. A failure is never
+ * fatal: the run still lands its `Distill-Run` trailer, which is the
+ * confirmation the vault reads; the claim only makes the next decision
+ * cheaper.
+ */
+export function appendDistillClaim(
+  sm: unknown,
+  runId: string,
+  throughEntryId: string | undefined,
+): void {
+  if (!throughEntryId) return;
+  try {
+    (sm as ClaimSessionShape).appendCustomEntry(
+      DISTILL_CLAIM_CUSTOM_TYPE,
+      distillClaimData(runId, throughEntryId),
+    );
+  } catch (err) {
+    console.error("[napkin-distill] could not append the distill claim:", err);
+  }
+}
+
+/** What the parent can know about a claim's run without running git. */
+export type ClaimRunOutcome = "in-flight" | "succeeded" | "failed" | "unknown";
+
+/**
+ * The run-state proxy for "did this claim's run land?" (PR #185 review,
+ * adversarial F1). The vault is the only authority and git is not allowed
+ * here, so the parent reads the record it wrote at spawn:
+ *
+ *   - still `queued`/`waiting`/`building`/`running` AND still live by the
+ *     queue's own liveness rule → in flight; the skip stands and the
+ *     single-flight queue makes the next run wait;
+ *   - `finished` with a success class → succeeded;
+ *   - `failed`, or `finished` with a failure class → failed, so the retry
+ *     happens on the next tick instead of never;
+ *   - no record (crashed, refused spawn, garbage-collected) → unknown, which
+ *     is also "do not skip": one redundant run beats a silent gap.
+ *
+ * The non-terminal case deliberately reuses {@link contenderIsLive} rather
+ * than restating the bound: a crashed run whose record stays `running`
+ * (dead pid, or a pid recycled after a reboot) is not in flight, and the
+ * 24-hour pid-evidence decay bounds the recycled-pid case even when the
+ * GC keeps the record (review round 2, R2-F1). Without that bound a
+ * 30-day-old record suppressed the session's delta forever.
+ */
+export function readClaimRunOutcome(
+  cacheRoot: string,
+  runId: string,
+  now = Date.now(),
+): ClaimRunOutcome {
+  try {
+    const statePath = runStatePath(cacheRoot, `distill/${runId}`);
+    const state = readRunState(statePath);
+    if (!state) return "unknown";
+    if (state.state === "finished") {
+      const cls = state.terminalClass ?? "";
+      return cls.startsWith("failed:") ? "failed" : "succeeded";
+    }
+    if (state.state === "failed") return "failed";
+    const queuedAtMs = Date.parse(state.queuedAt);
+    return contenderIsLive(
+      {
+        statePath,
+        state,
+        queuedAtMs: Number.isNaN(queuedAtMs) ? 0 : queuedAtMs,
+      },
+      now,
+    )
+      ? "in-flight"
+      : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * The parent's cheap skip rule (Q6 item 2), evaluated over the in-memory
+ * branch: no spawn when every entry after the last claim's boundary is
+ * pi-napkin's own. A rewind or a fork needs no special case — `getBranch()`
+ * is the current leaf's path, so a claim on an abandoned branch is never
+ * visited and claims a fork copied before its fork point count naturally.
+ *
+ * The skip also asks what happened to the claiming run (`readOutcome`): an
+ * unconfirmed claim from a failed or vanished run must not suppress the
+ * retry forever (adversarial F1).
+ */
+export function evaluateSessionClaimSkip(
+  sm: unknown,
+  readOutcome?: (runId: string) => ClaimRunOutcome,
+): {
+  skip: boolean;
+  reason: string;
+} {
+  try {
+    const handle = sm as ClaimSessionShape;
+    const branch = handle.getBranch?.() ?? [];
+    const decision = evaluateBranchClaimSkip(branch as ClaimSourceEntry[]);
+    if (!decision.skip) return { skip: false, reason: decision.reason };
+    if (readOutcome && decision.lastClaim) {
+      const outcome = readOutcome(decision.lastClaim.runId);
+      if (outcome === "failed") {
+        return { skip: false, reason: "claim-run-failed" };
+      }
+      if (outcome === "unknown") {
+        return { skip: false, reason: "claim-run-unknown" };
+      }
+    }
+    return { skip: true, reason: decision.reason };
+  } catch {
+    // A branch this cannot read must never suppress a run.
+    return { skip: false, reason: "unreadable-branch" };
+  }
+}
+
 export const DEFAULT_DISTILL: DistillConfig = {
   enabled: false,
   intervalMinutes: 60,
   maxDurationMinutes: 10,
   onShutdown: true,
+  maxParallel: 4,
 };
+
+/**
+ * `distill.maxParallel` resolved and clamped. Kept next to the other config
+ * derivations so the parent and the helper's validator agree on the range.
+ */
+export function getMaxParallel(config?: DistillConfig): number {
+  return resolveMaxParallel(config?.maxParallel);
+}
 
 /**
  * Maximum number of characters from a {@link MalformedVaultConfigError}'s
@@ -1049,11 +1259,24 @@ export default function (pi: ExtensionAPI) {
             lastSessionSize,
           )
         ) {
+          // Q6 (e): the same claim skip the tick uses. In memory only, so
+          // the shutdown path stays the cheap spawn-and-stat path it is today, and
+          // a session whose only new entries are pi-napkin's own does not
+          // get a redundant final run. Manual /distill stays explicit.
+          const claimSkip = evaluateSessionClaimSkip(
+            ctx.sessionManager,
+            (runId) =>
+              readClaimRunOutcome(
+                resolveCacheRoot(vaultInfo.contentPath),
+                runId,
+              ),
+          );
           // Guard: we require git for the worktree path, rooted at the
           // vault's content directory (where auto-init placed `.git`).
           // Using `ctx.cwd` here would miss the repo when pi was launched
           // outside the vault — the very bug this change fixes.
           if (
+            !claimSkip.skip &&
             fs.existsSync(path.join(vaultInfo.contentPath, ".git")) &&
             sessionFile
           ) {
@@ -1068,14 +1291,25 @@ export default function (pi: ExtensionAPI) {
             const modelStr = config.model
               ? `${config.model.provider}/${config.model.id}`
               : undefined;
-            spawnDistillInWorktree({
+            // Q6 (e) + Q5 at shutdown: one in-memory leaf read, one claim
+            // append, one detached spawn. The queue wait happens in the
+            // helper, so the shell prompt is already back by then.
+            const throughEntryId = readClaimLeaf(ctx.sessionManager);
+            const spawned = spawnDistillInWorktree({
               vault: vaultInfo.contentPath,
               sessionFile,
               parentCwd: ctx.cwd,
               maxDurationSecs: getMaxDistillDurationSecs(config),
               model: modelStr,
               pipeline: resolveDistillPipeline(config.pipeline),
+              ...(throughEntryId ? { throughEntryId } : {}),
+              maxParallel: getMaxParallel(config),
             });
+            appendDistillClaim(
+              ctx.sessionManager,
+              spawned.workspace.branchName.slice("distill/".length),
+              throughEntryId,
+            );
             // Mark this size as "spawned" so if the parent re-enters shutdown
             // (unlikely but possible with session switch), we don't duplicate.
             lastSpawnedSize = currentSize;
@@ -1153,6 +1387,11 @@ export default function (pi: ExtensionAPI) {
    */
   interface DistillStrategy {
     /**
+     * Apply the claim skip rule before spawning (Q6 item 2). Set by the
+     * auto paths only: manual /distill is an explicit ask and always runs.
+     */
+    claimSkip?: boolean;
+    /**
      * Optional pre-flight check. Return `{ ok: false, errorStatus }` to
      * short-circuit with a status-bar message, or `{ ok: true }` to
      * continue. Invoked after config load + size dedup, before spawn.
@@ -1220,6 +1459,12 @@ export default function (pi: ExtensionAPI) {
        * blocking finding 3). Absent → the spawn time is the clock.
        */
       phaseStartMs?: () => number | null;
+      /**
+       * Optional phase name for the pre-agent status line (r3 §9 Q5): a run
+       * waiting for a distill slot is `waiting` in its run-state, not
+       * building. Read-only, swallowed on error.
+       */
+      phaseLabel?: () => string | null;
       /**
        * Optional probe for an abandoned run: non-null once the run's
        * owner (wrapper shell / build helper) is provably gone with no
@@ -1326,7 +1571,7 @@ export default function (pi: ExtensionAPI) {
     sendCustomMessageWithFallback({
       poster: pi,
       sm: ctx.sessionManager as Partial<SessionManager>,
-      customType: "napkin-distill-overlap",
+      customType: DISTILL_OVERLAP_CUSTOM_TYPE,
       content: formatOverlapNotice(overlap),
       display: true, // display: surface in TUI so the user sees what happened
     });
@@ -1386,6 +1631,23 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
+    // Q6 (e): the claim skip. In memory only (getLeafId/getBranch on pi's
+    // live tree) — no git, no session-file read — which is what makes a
+    // reopened session cheap: its byte-size bookkeeping is gone, but its
+    // claim is still the last thing after which nothing happened.
+    if (strategy.claimSkip) {
+      // One small run-state read on top of the in-memory branch walk: does
+      // the claiming run still have a chance to land? No git here.
+      const cacheRoot = resolveCacheRoot(vaultContentPath);
+      const claimSkip = evaluateSessionClaimSkip(ctx.sessionManager, (runId) =>
+        readClaimRunOutcome(cacheRoot, runId),
+      );
+      if (claimSkip.skip) {
+        lastDistillTimestamp = Date.now();
+        return;
+      }
+    }
+
     const theme = ctx.hasUI ? ctx.ui.theme : null;
 
     // Strategy-specific pre-flight.
@@ -1425,6 +1687,7 @@ export default function (pi: ExtensionAPI) {
       checkFailure,
       checkOutcome,
       phaseStartMs,
+      phaseLabel,
       deadOwner,
       errorDir: strategyErrorDir,
       destroyTargetOnTimeout,
@@ -1480,6 +1743,11 @@ export default function (pi: ExtensionAPI) {
       // lands, the spawn time stays the clock, which bounds a build that
       // never finishes.
       let phaseStart = startTime;
+      // True once the helper reported `runningAt` (the workspace exists and
+      // the agent phase started). Before that the run may still be queued
+      // behind its vault's cap or its session's previous run (r3 §9 Q5),
+      // which is legitimate waiting, not a stuck build.
+      let agentPhaseReported = false;
       try {
         const reported = phaseStartMs?.();
         if (
@@ -1488,12 +1756,21 @@ export default function (pi: ExtensionAPI) {
           reported > 0
         ) {
           phaseStart = reported;
+          agentPhaseReported = true;
         }
       } catch {
         phaseStart = startTime;
       }
-      const timedOut =
-        Date.now() - phaseStart > getMaxDistillDurationMs(config);
+      // Same constants as the helper: a run may wait for the queue bound and
+      // THEN run the whole agent budget, so a pre-agent watchdog that only
+      // added a small margin fired inside the helper's legal window and
+      // reported "timed out" while the run kept working (adversarial F4).
+      // A late outcome still lands through the outcome sidecar and the next
+      // session_start's failure ledger, so nothing is lost if this fires.
+      const budgetMs = agentPhaseReported
+        ? getMaxDistillDurationMs(config)
+        : preRunBudgetMs(config);
+      const timedOut = Date.now() - phaseStart > budgetMs;
 
       const targetExists = fs.existsSync(target);
       if (targetExists) targetSeen = true;
@@ -1537,10 +1814,16 @@ export default function (pi: ExtensionAPI) {
           }
           if (!buildEnded) {
             if (ctx.hasUI && theme && showStatus) {
+              let phase = "building";
+              try {
+                if (phaseLabel?.() === "waiting") phase = "queued";
+              } catch {
+                phase = "building";
+              }
               ctx.ui.setStatus(
                 "napkin-distill",
                 theme.fg("accent", "●") +
-                  theme.fg("dim", ` distill: building ${elapsed}s`),
+                  theme.fg("dim", ` distill: ${phase} ${elapsed}s`),
               );
             }
             return;
@@ -1781,6 +2064,9 @@ export default function (pi: ExtensionAPI) {
    */
   function runAutoDistill(ctx: RunCtx) {
     runDistillWith(ctx, {
+      // Auto paths honour the claim: nothing new since the last claim means
+      // no spawn (Q6 item 2). Manual /distill deliberately does not.
+      claimSkip: true,
       preflight: ({ vaultContentPath }) => {
         // Auto-distill requires the vault to be a git repo. Phase C1
         // auto-init wires this at session_start; we surface a one-shot
@@ -1827,8 +2113,20 @@ export default function (pi: ExtensionAPI) {
     destroyTargetOnTimeout?: boolean;
   } | null {
     const { vaultContentPath, sessionFile, config } = args;
+    // The leaf is read before the spawn for the same reason as the worktree
+    // path: it must be an entry that exists when the run starts. This
+    // pipeline never lands a `Distill-Run` trailer and writes no run-state,
+    // so its claim reads as `unknown` and the skip never fires on it — the
+    // deliberate direction (one re-read beats a gap), and the reason this
+    // manual-only path also sits outside the cap (PR #185 review, F7).
+    const throughEntryId = readClaimLeaf(args.ctx.sessionManager);
     const tmpDir = spawnDistill(sessionFile, vaultContentPath, config);
     if (!tmpDir) return null;
+    appendDistillClaim(
+      args.ctx.sessionManager,
+      path.basename(tmpDir),
+      throughEntryId,
+    );
     return {
       target: tmpDir,
       // The tmpdir IS this strategy's completion marker and holds only a
@@ -1866,6 +2164,7 @@ export default function (pi: ExtensionAPI) {
     checkFailure?: () => string | null;
     checkOutcome?: () => DistillOutcome | null;
     phaseStartMs?: () => number | null;
+    phaseLabel?: () => string | null;
     deadOwner?: () => string | null;
     errorDir?: string;
   } | null {
@@ -1879,6 +2178,11 @@ export default function (pi: ExtensionAPI) {
       // and prompt build all run in the detached wrapper's helper. This
       // call only validates cheap gates, snapshots the session byte
       // length, writes the run-state request and spawns the wrapper.
+      // Q6 (e): read the leaf BEFORE the spawn stats the session file, so
+      // the boundary the helper verifies is inside the snapshot by
+      // construction. Q5: the resolved cap travels in the run-state; the
+      // helper does the waiting, never this thread.
+      const throughEntryId = readClaimLeaf(c.sessionManager);
       const result = spawnDistillInWorktree({
         vault: vaultContentPath,
         sessionFile,
@@ -1886,7 +2190,14 @@ export default function (pi: ExtensionAPI) {
         maxDurationSecs: getMaxDistillDurationSecs(config),
         model: modelStr,
         pipeline: resolveDistillPipeline(config.pipeline),
+        ...(throughEntryId ? { throughEntryId } : {}),
+        maxParallel: getMaxParallel(config),
       });
+      appendDistillClaim(
+        c.sessionManager,
+        result.workspace.branchName.slice("distill/".length),
+        throughEntryId,
+      );
       // startSha is unknown at spawn time now — the helper records it in
       // the run-state file once the worktree exists. The completion
       // handler reads it back from there; the file outlives the worktree
@@ -1966,6 +2277,9 @@ export default function (pi: ExtensionAPI) {
         checkFailure: () => findDistillErrorLogForBranch(errorDir, branchShort),
         checkOutcome: () => findDistillOutcomeForBranch(errorDir, branchShort),
         phaseStartMs,
+        // Q5: a run queued behind the vault's cap says so in the status bar
+        // instead of looking like a slow build.
+        phaseLabel: () => readRunState(stateFilePath)?.state ?? null,
         deadOwner,
         errorDir,
       };

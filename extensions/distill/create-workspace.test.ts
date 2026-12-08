@@ -151,6 +151,8 @@ function queueDistillRequest(
     maxDurationSecs: 600,
     spawnFn: makeNoopSpawnFn(),
     pipeline,
+    // The parent's leaf: an ops run without one is refused (adversarial F5).
+    throughEntryId: lastEntryIdOf(sessionFile),
   });
   return {
     stateFile: runStatePath(
@@ -503,6 +505,12 @@ describe("create-workspace build helper (#173)", () => {
   }, 60_000);
 });
 
+/** The last entry id of a session file (the parent's boundary). */
+function lastEntryIdOf(sessionFile: string): string {
+  const ids = sessionEntryIds(sessionFile);
+  return ids[ids.length - 1];
+}
+
 /** Ids of every entry in a session file, in file order (header excluded). */
 function sessionEntryIds(sessionFile: string): string[] {
   return fs
@@ -588,6 +596,25 @@ describe("create-workspace build helper, ops pipeline (#176)", () => {
     expect(prompt).toContain("No earlier distill of this session");
     expect(prompt).not.toContain("git -C");
     expect(prompt).not.toContain("{{");
+  }, 60_000);
+
+  test("an ops record without the parent's boundary is refused, not guessed (adversarial F5)", () => {
+    const req = queueDistillRequest(vault, sessionFile, sessionDir, "ops");
+    const state = readRunState(req.stateFile);
+    if (!state) throw new Error("run-state unreadable");
+    const { throughEntryId: _dropped, ...withoutBoundary } = state;
+    fs.writeFileSync(req.stateFile, JSON.stringify(withoutBoundary));
+
+    const r = runBuildHelper(req.stateFile);
+    expect(r.status).toBe(1);
+    // No scratch is built and the failure names the missing boundary.
+    expect(fs.existsSync(req.worktreePath)).toBe(false);
+    const after = readRunState(req.stateFile);
+    expect(after?.state).toBe("failed");
+    // The PARENT-side refusal, named exactly: the later "the session prefix
+    // holds no entry" throw also says "no boundary", so a bare "no boundary"
+    // passed with this guard disabled (review round 2, R2-F4).
+    expect(after?.failureReason ?? "").toContain("carries no throughEntryId");
   }, 60_000);
 
   test("names the previous landed distill of this session's branch", () => {

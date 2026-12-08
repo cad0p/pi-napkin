@@ -6,8 +6,7 @@
  * never the stub's word.
  */
 
-import type { spawn } from "node:child_process";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -27,6 +26,7 @@ import {
   spawnDistillInWorktree,
   sweepStaleWorktrees,
 } from "./distill-workspace";
+import { resolvePreviousDistill } from "./ops-run";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 
 function git(args: string[]): string {
@@ -158,6 +158,9 @@ describe("ops pipeline end to end (#176)", () => {
       parentCwd: root,
       maxDurationSecs: 120,
       pipeline: "ops",
+      // Production always names the boundary; the ops helper now refuses a
+      // record without one (adversarial F5).
+      throughEntryId: lastEntryId(sessionFile),
       spawnFn: makeNoopSpawnFn(),
     });
     const cacheRoot = resolveCacheRoot(vault);
@@ -446,6 +449,259 @@ EOF`);
     expect(git(["-C", vault, "rev-parse", "HEAD"])).toBe(tip);
   }, 120_000);
 
+  // ---- r3 §9 Q5 (b): the per-vault cap and single-flight ---------------
+
+  /** A synthetic contender in the vault's cache root (another live run). */
+  function writeBlocker(args: {
+    name: string;
+    state?: "waiting" | "building" | "running" | "finished" | "failed";
+    pid?: number;
+    queuedAt?: number;
+    session?: string;
+  }): string {
+    const cacheRoot = resolveCacheRoot(vault);
+    fs.mkdirSync(cacheRoot, { recursive: true });
+    const file = path.join(cacheRoot, `${args.name}.request.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        state: args.state ?? "running",
+        branchName: `distill/${args.name}`,
+        vault,
+        configPath: path.join(vault, NAPKIN_MARKER),
+        errorDir: resolveDistillErrorDir(vault),
+        worktreePath: path.join(cacheRoot, args.name),
+        sessionForkPath: path.join(cacheRoot, args.name, "session.jsonl"),
+        sessionFile,
+        snapshotBytes: 10,
+        parentCwd: root,
+        maxDurationSecs: 120,
+        cacheRoot,
+        queuedAt: new Date(args.queuedAt ?? Date.now() - 1000).toISOString(),
+        spawnedByPid: process.pid,
+        ...(typeof args.pid === "number" ? { wrapperPid: args.pid } : {}),
+        ...(args.session ? { parentSessionId: args.session } : {}),
+      }),
+    );
+    return file;
+  }
+
+  /** Start a real wrapper run in the background (async, so tests can watch). */
+  function startRun(
+    opts: {
+      throughEntryId?: string;
+      maxParallel?: number;
+      extraEnv?: Record<string, string>;
+    } = {},
+  ): {
+    child: ReturnType<typeof spawn>;
+    done: Promise<{ status: number | null; outcome: string }>;
+    stateFile: string;
+    runId: string;
+    worktreePath: string;
+    errorDir: string;
+    branchName: string;
+  } {
+    const result = spawnDistillInWorktree({
+      vault,
+      sessionFile,
+      parentCwd: root,
+      maxDurationSecs: 120,
+      pipeline: "ops",
+      spawnFn: makeNoopSpawnFn(),
+      throughEntryId: opts.throughEntryId ?? lastEntryId(sessionFile),
+      ...(opts.maxParallel !== undefined
+        ? { maxParallel: opts.maxParallel }
+        : {}),
+    });
+    const cacheRoot = resolveCacheRoot(vault);
+    const stateFile = runStatePath(cacheRoot, result.workspace.branchName);
+    const errorDir = resolveDistillErrorDir(vault);
+    const runId = result.workspace.branchName.slice("distill/".length);
+    const child = spawn(
+      "bash",
+      [
+        DISTILL_WRAPPER_SCRIPT,
+        "--request",
+        stateFile,
+        errorDir,
+        cacheRoot,
+        vault,
+      ],
+      {
+        cwd: root,
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          NAPKIN_DISTILL_NODE: process.execPath,
+          NAPKIN_DISTILL_PI_BIN: stub,
+          NAPKIN_DISTILL_QUEUE_POLL_MS: "50",
+          ...(opts.extraEnv ?? {}),
+        },
+      },
+    );
+    const done = new Promise<{ status: number | null; outcome: string }>(
+      (resolve) => {
+        child.once("exit", (status) => {
+          const outcomeFile = fs
+            .readdirSync(errorDir)
+            .find((name) => name.endsWith(`-${runId}.outcome`));
+          resolve({
+            status,
+            outcome: outcomeFile
+              ? fs.readFileSync(path.join(errorDir, outcomeFile), "utf-8")
+              : "",
+          });
+        });
+      },
+    );
+    return {
+      child,
+      done,
+      stateFile,
+      runId,
+      worktreePath: result.workspace.worktreePath,
+      errorDir,
+      branchName: result.workspace.branchName,
+    };
+  }
+
+  /** Poll until the run-state satisfies `check` (or time out). */
+  async function waitForState(
+    stateFile: string,
+    check: (state: NonNullable<ReturnType<typeof readRunState>>) => boolean,
+    timeoutMs = 30_000,
+  ): Promise<NonNullable<ReturnType<typeof readRunState>>> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const state = readRunState(stateFile);
+      if (state && check(state)) return state;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `run-state never matched; last: ${JSON.stringify(state)}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  /** Append the claim the owning pi writes for a run. */
+  function appendClaim(runId: string, throughEntryId: string): void {
+    SessionManager.open(sessionFile).appendCustomEntry("napkin-distill-claim", {
+      runId,
+      throughEntryId,
+    });
+  }
+
+  test("runs past the cap wait as 'waiting' and start when a slot frees", async () => {
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"after the queue","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- queued then ran"}]}
+EOF`);
+    const first = writeBlocker({ name: "aaaaaa-1700000101", pid: process.pid });
+    writeBlocker({ name: "bbbbbb-1700000102", pid: process.pid });
+    const run = startRun({ maxParallel: 2 });
+
+    // Two live holders, cap 2: this run waits, visibly, before building.
+    const waiting = await waitForState(
+      run.stateFile,
+      (state) =>
+        state.state === "waiting" && typeof state.waitingAt === "string",
+    );
+    expect(waiting.waitingAt).toBeTruthy();
+    expect(fs.existsSync(run.worktreePath)).toBe(false);
+
+    // A slot frees: the waiting run builds, runs and lands.
+    fs.writeFileSync(
+      first,
+      JSON.stringify({
+        ...JSON.parse(fs.readFileSync(first, "utf-8")),
+        state: "finished",
+      }),
+    );
+    const { status, outcome } = await run.done;
+    expect(status).toBe(0);
+    expect(outcome.split("\n")[0]).toBe("merged-content");
+    const finalState = readRunState(run.stateFile);
+    expect(finalState?.waitingAt).toBeTruthy();
+    expect(finalState?.throughEntryId).toBe(lastEntryId(sessionFile));
+    expect(git(["--git-dir", origin, "show", "main:notes/x.md"])).toContain(
+      "- queued then ran",
+    );
+    expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+
+  test("a crashed holder's slot is reclaimed instead of wedging the queue", async () => {
+    writeStub(`cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"after a crash","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- after a crash"}]}
+EOF`);
+    // A run that died: state says running, no pid is alive. With cap 1 this
+    // would time out if the dead record still held a slot.
+    writeBlocker({
+      name: "cccccc-1700000103",
+      state: "running",
+      pid: 999_999_999,
+    });
+    const run = startRun({
+      maxParallel: 1,
+      extraEnv: { NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS: "10" },
+    });
+    const { status, outcome } = await run.done;
+    expect(status).toBe(0);
+    expect(outcome.split("\n")[0]).toBe("merged-content");
+  }, 120_000);
+
+  test("a queue wait past the bound fails as failed:queue-timeout", async () => {
+    const before = git(["--git-dir", origin, "rev-parse", "main"]);
+    writeStub(":");
+    writeBlocker({ name: "dddddd-1700000104", pid: process.pid });
+    const run = startRun({
+      maxParallel: 1,
+      extraEnv: { NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS: "1" },
+    });
+    const { status, outcome } = await run.done;
+    expect(status).toBe(1);
+    const [cls, hint] = outcome.split("\n");
+    expect(cls).toBe("failed:queue-timeout");
+    expect(hint).toContain("dddddd-1700000104");
+    expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
+    expect(readRunState(run.stateFile)?.state).toBe("failed");
+    expect(fs.existsSync(run.worktreePath)).toBe(false);
+  }, 120_000);
+
+  test("a same-session second run waits, then starts after the first run's boundary", async () => {
+    // The first run sleeps in its stub so the second is guaranteed to be
+    // queued behind it (single-flight, same session file).
+    writeStub(`sleep 2
+cat > "$S/ops.json" <<'EOF'
+{"version":1,"summary":"first of the pair","ops":[{"op":"append","path":"notes/x.md","heading":"Log","text":"- first of the pair"}]}
+EOF
+napkin land --ops "$S/ops.json" --run "$NAPKIN_DISTILL_RUN" --label stub >/dev/null
+`);
+    const throughEntryId = lastEntryId(sessionFile);
+    const first = startRun({ maxParallel: 4, throughEntryId });
+    appendClaim(first.runId, throughEntryId);
+    const second = startRun({ maxParallel: 4, throughEntryId });
+    appendClaim(second.runId, throughEntryId);
+
+    const firstResult = await first.done;
+    expect(firstResult.outcome.split("\n")[0]).toBe("merged-content");
+    const firstCommit = git(["--git-dir", origin, "rev-parse", "main"]);
+    expect(
+      git(["--git-dir", origin, "log", "-1", "--format=%B", "main"]),
+    ).toContain("Distill-Run: " + first.runId);
+
+    const secondResult = await second.done;
+    expect(secondResult.status).toBe(0);
+    expect(secondResult.outcome.split("\n")[0]).toBe("no-content");
+    const secondState = readRunState(second.stateFile);
+    expect(secondState?.waitingAt).toBeTruthy();
+    // The range starts after the first run's landed boundary, read from the
+    // vault after the wait — not from the 2-second-stale decision time.
+    expect(secondState?.previousDistill?.commit).toBe(firstCommit);
+    expect(secondState?.previousDistill?.through).toBe(throughEntryId);
+  }, 120_000);
+
   test("a crashed child lands nothing and fails loudly", () => {
     const before = git(["--git-dir", origin, "rev-parse", "main"]);
     writeStub(`cat > "$S/ops.json" <<'EOF'
@@ -631,5 +887,47 @@ describe("sweep of ops scratch dirs (#179 review A2, F5, F6)", () => {
       configPath: path.join(vault, NAPKIN_MARKER),
     });
     expect(fs.existsSync(dir)).toBe(true);
+  });
+});
+
+describe("resolvePreviousDistill prefers the claim's boundary (round 2, R2-F4)", () => {
+  const commit = "a".repeat(40);
+  const branchIds = new Set(["m1", "m2", "m9"]);
+  const confirmedRun = new Map([["run-1", { commit, through: "m9" }]]);
+
+  test("the claim's own boundary wins over the commit's trailer pairing", () => {
+    // Both markers are on the branch, so only the claim-vs-trailer choice
+    // decides: deriving the range from the trailer would start past m9 and
+    // skip real content (adversarial F6).
+    const resolved = resolvePreviousDistill({
+      trailers: { byRunId: confirmedRun },
+      claims: [{ entryId: "c1", runId: "run-1", throughEntryId: "m2" }],
+      branchIds,
+    });
+    expect(resolved.previous).toEqual({ commit, through: "m2" });
+    expect(resolved.confirmedClaim?.runId).toBe("run-1");
+  });
+
+  test("a claim copied out of a fork falls back to the confirmed trailer", () => {
+    // The claim's boundary is not on THIS branch (copied from a fork), so
+    // the commit's own Distill-Through is the only usable pairing.
+    const resolved = resolvePreviousDistill({
+      trailers: { byRunId: confirmedRun },
+      claims: [{ entryId: "c1", runId: "run-1", throughEntryId: "gone" }],
+      branchIds,
+    });
+    expect(resolved.previous).toEqual({ commit, through: "m9" });
+  });
+
+  test("with no confirmed claim the newest Distill-Through on the branch wins", () => {
+    const resolved = resolvePreviousDistill({
+      trailers: {
+        byRunId: new Map(),
+        byThrough: { commit, through: "m1" },
+      },
+      claims: [{ entryId: "c1", runId: "run-1", throughEntryId: "m2" }],
+      branchIds,
+    });
+    expect(resolved).toEqual({ previous: { commit, through: "m1" } });
   });
 });

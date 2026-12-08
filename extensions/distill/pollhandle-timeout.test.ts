@@ -310,6 +310,11 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       /* intervalMinutes */ 1,
       /* maxDurationMinutes */ 100 / 60_000,
     );
+    // The parent's pre-agent watchdog is derived from the helper's own queue
+    // bound plus the whole agent budget (PR #185 review, F4). Pin both to
+    // zero here so the 100 ms budget below is what fires, not a real wait.
+    process.env.NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS = "0";
+    process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = "0";
     const sm = SessionManager.create(vault, vault);
     sm.appendMessage({ role: "user", content: "hello" });
     sm.appendMessage({ role: "assistant", content: "hi" });
@@ -360,7 +365,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // Wait out the 100 ms override so the next poll tick sees
     // Date.now() - startTime > getMaxDistillDurationMs().
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 300));
 
     // Tick #2: timeout branch fires. isRunning flips back to false and the
     // status bar reports the timeout — but the worktree is NOT removed.
@@ -379,6 +384,12 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     // a NEW run-state request appears (the spawn contract post-#173 —
     // the first request file is never removed by the timeout cleanup,
     // so two files means the second spawn went ahead).
+    //
+    // The session gets a new assistant message first: the claim skip
+    // (r3 §9 Q6 (e)) deliberately suppresses a second run whose session has
+    // no entry after the last claim, and this test is about isRunning, not
+    // about the skip.
+    sm.appendMessage({ role: "assistant", content: "after the timeout" });
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
     expect(countRequestFiles(vault)).toBe(2);
@@ -389,6 +400,8 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     // racing the helper's checkout (and so the helper never writes its
     // forensic artifacts into an already-deleted vault).
     await waitForHaltedBuild(vault);
+    delete process.env.NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS;
+    delete process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
   }, 30_000); // two sequential detached workspace builds (~2-4 s each) blow past the 5 s default; 30 s matches the routing-test precedent for wrapper-driving tests
 
   test("no config → production default is 10 minutes", async () => {
@@ -455,5 +468,53 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
         maxDurationMinutes: 100 / 60_000,
       }),
     ).toBeCloseTo(100, 0);
+  });
+});
+
+describe("the pre-agent watchdog covers the helper's legal window (round 2, R2-F2)", () => {
+  test("the budget is at least the queue wait bound plus the agent budget", async () => {
+    const {
+      preRunBudgetMs,
+      getMaxDistillDurationMs,
+      getMaxDistillDurationSecs,
+      DEFAULT_DISTILL,
+    } = await import("./index");
+    const { queueTimeoutFor } = await import("./distill-queue");
+    // Both sides read the same env hooks, so a leaked override cancels out.
+    for (const maxDurationMinutes of [10, 1, 0.5, 60]) {
+      const config = { ...DEFAULT_DISTILL, maxDurationMinutes };
+      const legalWindow =
+        queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+        getMaxDistillDurationMs(config);
+      expect(preRunBudgetMs(config)).toBeGreaterThanOrEqual(legalWindow);
+      // ...and the slack is the named build/land grace, not a second
+      // budget: the old "budget + 5 minutes" margin fails the bound above.
+      expect(preRunBudgetMs(config) - legalWindow).toBeLessThanOrEqual(
+        5 * 60 * 1000,
+      );
+    }
+  });
+
+  test("a grace of zero still leaves the whole legal window, never less", async () => {
+    const { preRunBudgetMs, DEFAULT_DISTILL } = await import("./index");
+    const { queueTimeoutFor } = await import("./distill-queue");
+    const { getMaxDistillDurationMs, getMaxDistillDurationSecs } = await import(
+      "./index"
+    );
+    const saved = process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+    process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = "0";
+    try {
+      const config = { ...DEFAULT_DISTILL, maxDurationMinutes: 10 };
+      expect(preRunBudgetMs(config)).toBe(
+        queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+          getMaxDistillDurationMs(config),
+      );
+    } finally {
+      if (saved === undefined) {
+        delete process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+      } else {
+        process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = saved;
+      }
+    }
   });
 });

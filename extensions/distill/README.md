@@ -5,7 +5,8 @@ Pi extension that automatically distills knowledge from conversations into your 
 ## How it works
 
 1. Runs on a configurable interval (default: 60 minutes)
-2. Checks if the conversation changed since last distill
+2. Checks if the conversation changed since last distill — a claim in the
+   session, confirmed by the vault (see [Progress claims and the cap](#progress-claims-and-the-cap))
 3. Sends the new conversation to a model
 4. The model extracts structured notes using your vault's templates
 5. Notes are written directly into the vault
@@ -21,6 +22,47 @@ never runs git and never writes the vault; the wrapper finishes with a
 deterministic land when the child did not. The prompt is
 `distill-prompt-ops.md`. `distill.pipeline: "worktree"` selects the pipeline
 below for one release as the trial fallback.
+
+## Progress claims and the cap
+
+A spawn appends a hidden `napkin-distill-claim` CustomEntry
+(`{runId, throughEntryId}`, never LLM context) to the session the owning pi
+has open; the landed commit carries `Distill-Run` / `Distill-Through`
+trailers. The next decision takes the newest claim on the current branch
+(walked through `parentId`, so a claim on a rewound-away branch never counts
+and a fork's copied claims count only if the fork's branch reaches them):
+
+- confirmed by a commit with that `Distill-Run` → the range starts after the
+  commit's `Distill-Through`;
+- unconfirmed (no-content, failed, crashed) → the previous confirmed claim,
+  then the newest `Distill-Through` on the branch, so a no-content run costs
+  one re-read and never a gap;
+- still in flight → wait (single-flight, below).
+
+The auto paths skip the spawn when every entry after the last claim's
+boundary is pi-napkin's own (claims, the pause state, the completion
+messages, napkin-context's overview), so a resumed session with nothing new
+stops re-distilling — but only while that claim's run can still land. The
+parent reads the run's own record: skip while it is in flight or finished
+with a success class (`merged-content`, `merged-local`, `no-content`), retry
+on the next tick after any `failed:` class, and retry when the record is gone
+(crashed, refused, garbage-collected) — one re-read, never a silent gap.
+Run-state records are kept seven days, so a claim that landed longer ago than
+that reads as unknown and costs one redundant `no-content` run at the next
+session start: a cheap no-op, never a gap. The git confirmation still runs in
+the helper; pi's side is an in-memory `getBranch` read plus that one small
+run-state read.
+
+`distill.maxParallel` (default 4, clamped 1–64) caps concurrent runs per
+vault. Every run-state request in the cache root is a queue entry ordered by
+`queuedAt`; a run starts when fewer than `maxParallel` live runs are ahead
+of it and no live run of the same session is ahead of it. The wait is in the
+detached helper (`distill-queue.ts`), recorded as run-state `waiting`, with
+a bound of the agent budget plus three minutes (`failed:queue-timeout` past
+it). A holder counts only inside its own lifetime (queue wait + agent budget
++ grace) and the sweep's 24-hour pid-evidence decay, so a crashed run with a
+recycled pid frees its slot; a record that fails the structural check contends
+for nothing. Both pipelines queue.
 
 ## Integration (worktree fallback): origin-first, two commits
 
@@ -116,6 +158,7 @@ All distill settings live in `.napkin/config.json` under the `distill` key:
 | `distill.model.provider` | `"anthropic"` | LLM provider |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model for distillation |
 | `distill.pipeline` | `"ops"` | `"ops"` (scratch dir + `napkin land`) or `"worktree"` (the one-release fallback) |
+| `distill.maxParallel` | `4` | Concurrent runs per vault (clamped 1–64). Runs past the cap wait in the detached helper, FIFO, and start when a slot frees (`failed:queue-timeout` past the bound). |
 
 
 ## Manual trigger

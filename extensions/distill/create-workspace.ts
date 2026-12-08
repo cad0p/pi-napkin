@@ -44,6 +44,12 @@ import { pathToFileURL } from "node:url";
 import { ensureVaultReadyForDistill } from "./auto-setup";
 import { buildDistillOpsPrompt, buildDistillPrompt } from "./distill-prompt";
 import {
+  describeBlockers,
+  queueTimeoutFor,
+  resolveMaxParallel,
+  waitForQueueSlot,
+} from "./distill-queue";
+import {
   cleanupDistillWorkspace,
   cleanupStaleWorktrees,
   copySessionWritesToWorktree,
@@ -60,9 +66,10 @@ import {
 } from "./distill-workspace";
 import {
   createDistillScratchDir,
-  findPreviousDistill,
   readSessionBoundary,
   resolveBundledNapkinCli,
+  resolvePreviousDistill,
+  scanDistillTrailers,
 } from "./ops-run";
 import { copySessionPrefixStreaming, forEachSessionLine } from "./session-fork";
 import { extractFileOpsFromMessage } from "./session-touched-files";
@@ -153,7 +160,11 @@ function writeBuildErrorLog(
  * write_outcome) and append the failure-surface line the next
  * session_start surfaces through the ledger.
  */
-function writeBuildOutcome(req: DistillRunState, hint: string): void {
+function writeBuildOutcome(
+  req: DistillRunState,
+  hint: string,
+  outcomeClass: string = BUILD_FAILURE_CLASS,
+): void {
   const branchShort = req.branchName.replace(/^distill\//, "");
   const ts = isoNow();
   const outcomePath = path.join(
@@ -164,7 +175,7 @@ function writeBuildOutcome(req: DistillRunState, hint: string): void {
   if (!errorDirTrustworthy(req)) return;
   try {
     fs.mkdirSync(req.errorDir, { recursive: true });
-    fs.writeFileSync(tmp, `failed:${BUILD_FAILURE_CLASS}\n${hint}\n`);
+    fs.writeFileSync(tmp, `failed:${outcomeClass}\n${hint}\n`);
     fs.renameSync(tmp, outcomePath);
   } catch {
     try {
@@ -176,7 +187,7 @@ function writeBuildOutcome(req: DistillRunState, hint: string): void {
   try {
     fs.appendFileSync(
       path.join(req.errorDir, "failures.log"),
-      `${isoNow()} failed:${BUILD_FAILURE_CLASS} branch=${req.branchName} dangling=none (build never completed)\n`,
+      `${isoNow()} failed:${outcomeClass} branch=${req.branchName} dangling=none (build never completed)\n`,
     );
   } catch {
     // best-effort
@@ -224,6 +235,7 @@ function failBuild(
   req: DistillRunState,
   step: string,
   err: unknown,
+  outcomeClass: string = BUILD_FAILURE_CLASS,
 ): never {
   const message = err instanceof Error ? err.message : String(err);
   // Ordering invariant (review round-1 functional finding 3): forensic
@@ -234,6 +246,7 @@ function failBuild(
   writeBuildOutcome(
     req,
     `The distill workspace could not be built (step: ${step}). See the error log alongside this outcome; the next distill retries from scratch. Detail: ${message.slice(0, 300)}`,
+    outcomeClass,
   );
   // Roll back the partial workspace. Two independent gates, both required:
   //   1. ownership — this process created the worktree (N1 above);
@@ -259,7 +272,7 @@ function failBuild(
   try {
     transitionRunState(stateFile, {
       state: "failed",
-      terminalClass: `failed:${BUILD_FAILURE_CLASS}`,
+      terminalClass: `failed:${outcomeClass}`,
       failureReason: `${step}: ${message.slice(0, 300)}`,
       finishedAt: isoNow(),
     });
@@ -510,6 +523,46 @@ function build(stateFile: string): void {
     );
   }
 
+  // Queue wait (r3 §9 Q5 (b)), BEFORE anything is built and before the
+  // boundary is read: at most `maxParallel` runs per vault, FIFO by
+  // `queuedAt`, and one run per session. A same-session predecessor's
+  // landed trailer must be visible to this run's range decision, so the
+  // wait cannot move below the prompt build.
+  const maxParallel = resolveMaxParallel(req.maxParallel);
+  try {
+    // Record the owner and the phase first: the parent's poller judges
+    // liveness by pid, and `waiting` is what the parent's status bar shows
+    // instead of a slow build.
+    transitionRunState(stateFile, {
+      state: "waiting",
+      buildPid: process.pid,
+      wrapperPid,
+      waitingAt: isoNow(),
+    });
+  } catch (err) {
+    releaseBuildLock(stateFile);
+    failBuild(stateFile, req, "state-transition", err);
+  }
+  const timeoutMs = queueTimeoutFor(req.maxDurationSecs);
+  const queue = waitForQueueSlot({
+    cacheRoot: req.cacheRoot,
+    statePath: stateFile,
+    maxParallel,
+    timeoutMs,
+  });
+  if (!queue.ready) {
+    releaseBuildLock(stateFile);
+    failBuild(
+      stateFile,
+      req,
+      "queue-timeout",
+      new Error(
+        `waited ${Math.round(timeoutMs / 1000)}s for a distill slot (maxParallel=${maxParallel}, state 'waiting'); blocking runs: ${describeBlockers(queue.verdict)}`,
+      ),
+      "queue-timeout",
+    );
+  }
+
   // Transition to building BEFORE any worktree exists, so a concurrent
   // sweep that observes the worktree mid-build always finds a state file
   // naming a live owner.
@@ -586,7 +639,23 @@ function build(stateFile: string): void {
       const touched = ops ? [] : extractTouchedFilesFromPrefix(prefixPath);
 
       step = "boundary";
-      const boundary = ops ? readSessionBoundary(prefixPath) : undefined;
+      // The parent's leaf is the run's boundary (Q6 (e)); the helper verifies
+      // it against the snapshot rather than trusting it, and there is no
+      // fallback to the prefix's last line — that could be an abandoned
+      // branch or an external append (adversarial F5).
+      if (ops && !req.throughEntryId) {
+        throw new Error(
+          "the request carries no throughEntryId, so the run has no boundary (an ops run without the parent's leaf is refused rather than guessed)",
+        );
+      }
+      const boundary = ops
+        ? readSessionBoundary(prefixPath, req.throughEntryId as string)
+        : undefined;
+      if (ops && boundary?.requestedMissing !== undefined) {
+        throw new Error(
+          `the parent's throughEntryId ${boundary.requestedMissing} is not in the snapshotted prefix; the session file changed shape under the run`,
+        );
+      }
       if (ops && boundary?.throughEntryId === undefined) {
         throw new Error(
           "the session prefix holds no entry, so the run has no boundary",
@@ -634,13 +703,19 @@ function build(stateFile: string): void {
       step = "prompt";
       const defaultBranch = detectDefaultBranch(req.vault);
       const throughEntryId = boundary?.throughEntryId;
+      // Range decision, after the wait: the newest claim the vault confirms
+      // on this branch, else the newest landed Distill-Through on it.
       const previousDistill =
         ops && boundary
-          ? findPreviousDistill({
-              vault: req.vault,
-              defaultBranch,
+          ? resolvePreviousDistill({
+              trailers: scanDistillTrailers({
+                vault: req.vault,
+                defaultBranch,
+                branchIds: boundary.branchIds,
+              }),
+              claims: boundary.claims,
               branchIds: boundary.branchIds,
-            })
+            }).previous
           : undefined;
       const prompt =
         ops && throughEntryId !== undefined
