@@ -4,6 +4,8 @@ Distill this conversation into the napkin vault at `{{vaultPath}}`. You do not e
 
 Boundary: this run covers the conversation up to and including session entry `{{throughEntryId}}`. {{previousBoundary}}
 
+Session entry ids never appear in the conversation text above, so locate each boundary by its timestamp and the quoted message, never by searching session files (this run cannot read them).
+
 1. `napkin overview` — learn the vault structure and what exists. Read `_about.md` files to understand what each folder is for.
 2. `napkin template list` and `napkin template read` — learn the note formats.
 3. Identify what's worth capturing. The vault structure and templates tell you what kinds of notes belong.

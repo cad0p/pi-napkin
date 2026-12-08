@@ -233,8 +233,62 @@ export interface DistillOpsPromptInputs {
   throughEntryId: string;
   /** The session label commit (a)'s subject names (`--label`). */
   runLabel: string;
-  /** The previous landed distill of this session's branch, when one exists. */
-  previous?: { commit: string; through: string };
+  /**
+   * The previous landed distill of this session's branch, when one exists.
+   * `anchor` is how the child can find that boundary in the conversation it
+   * can see (issue #195): pi does not render entry ids into the model's
+   * context, so the id alone names a point the model cannot locate.
+   */
+  previous?: {
+    commit: string;
+    through: string;
+    anchor?: BoundaryAnchorInput;
+  };
+}
+
+/** The conversation-visible facts about one boundary entry (issue #195). */
+export interface BoundaryAnchorInput {
+  /** The entry's `timestamp`, as pi wrote it (ISO 8601). */
+  at?: string;
+  /** First line of the nearest user message at or before the entry. */
+  userMessage?: string;
+}
+
+/**
+ * Longest anchor quote {@link describePreviousBoundary} emits. The ops
+ * prompt is prepended to every run, and a quote only has to be long enough
+ * for the model to recognise the message it already has in context.
+ */
+export const BOUNDARY_ANCHOR_MAX_CHARS = 160;
+
+/**
+ * Shape a session excerpt for the ops prompt (issue #195 item 3): strip
+ * ASCII control characters (a newline would break out of the sentence it
+ * sits in), backticks (the prompt's quoting convention), the curly quotes
+ * used as the quote delimiters themselves, and mustache runs (this loader's
+ * placeholder syntax — an anchor of `{{` must never re-expand on a later
+ * substitution pass); then collapse whitespace and truncate.
+ *
+ * Sanitising rather than rejecting is deliberate: the excerpt is the user's
+ * own conversation, not a caller-controlled path, so a session whose text
+ * contains backticks or mustache braces must not fail a run — it just cannot
+ * smuggle them into the prompt. Values that sanitise to empty are treated as
+ * absent by the caller.
+ */
+export function sanitizeAnchor(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control chars IS the sanitiser's job
+    .replace(/[\x00-\x1F\x7F]+/g, " ")
+    .replace(/`+/g, "'")
+    .replace(/\{\{+/g, "{")
+    .replace(/\}\}+/g, "}")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > BOUNDARY_ANCHOR_MAX_CHARS
+    ? `${cleaned.slice(0, BOUNDARY_ANCHOR_MAX_CHARS - 1).trimEnd()}\u2026`
+    : cleaned;
 }
 
 const REQUIRED_OPS_PLACEHOLDERS = [
@@ -246,19 +300,54 @@ const REQUIRED_OPS_PLACEHOLDERS = [
   "{{runLabel}}",
 ] as const;
 
-/** The sentence that names where the previous distill of this session stopped. */
+/**
+ * The sentence that names where the previous distill of this session
+ * stopped, in terms the model can see (issue #195): the entry id alone is
+ * never rendered into the conversation, so the sentence carries the entry's
+ * timestamp and the user message the boundary follows.
+ *
+ * Three shapes, in order of what the run knows:
+ *   - no previous distill — the whole conversation is in scope;
+ *   - a previous distill whose entry the run could not place on this
+ *     conversation's branch — say so, whole conversation in scope;
+ *   - a placed entry — timestamp (and the quoted user message, when the
+ *     session carries one) plus "capture only what happened after that
+ *     point". A quote sanitising to empty drops the clause rather than
+ *     quoting nothing.
+ */
 export function describePreviousBoundary(
   previous: DistillOpsPromptInputs["previous"],
 ): string {
   if (previous === undefined) {
     return "No earlier distill of this session's branch is recorded in the vault, so the whole conversation is in scope.";
   }
+  const commit = `\`${previous.commit.slice(0, 12)}\``;
+  const through = `\`${previous.through}\``;
+  const at = sanitizeAnchor(previous.anchor?.at);
+  const quote = sanitizeAnchor(previous.anchor?.userMessage);
+  if (at === "" && quote === "") {
+    return (
+      "The previous distill of this session landed as commit " +
+      commit +
+      " through entry " +
+      through +
+      ", which is not part of this conversation's current branch, so the whole conversation above is in scope. What it captured is already in the vault, so search before you add."
+    );
+  }
+  const where = [
+    ...(at === "" ? [] : [`at ${at}`]),
+    ...(quote === ""
+      ? []
+      : [`right after the user message that starts \u201c${quote}\u201d`]),
+  ];
   return (
-    "The previous distill of this session landed as commit `" +
-    previous.commit.slice(0, 12) +
-    "` through entry `" +
-    previous.through +
-    "`: capture only what happened after that entry. What it captured is already in the vault, so search before you add."
+    "The previous distill of this session landed as commit " +
+    commit +
+    " through entry " +
+    through +
+    ", " +
+    where.join(", ") +
+    ": capture only what happened after that point. What it captured is already in the vault, so search before you add."
   );
 }
 
@@ -275,6 +364,11 @@ export function buildDistillOpsPromptFromFile(
   if (inputs.previous !== undefined) {
     validateInput("previous.commit", inputs.previous.commit);
     validateInput("previous.through", inputs.previous.through);
+    // `anchor.at` and `anchor.userMessage` are conversation text, not a
+    // caller-shaped path: they are sanitised in
+    // {@link describePreviousBoundary} rather than rejected here, so a
+    // session whose text carries backticks or mustache braces cannot fail
+    // a run.
   }
   let template: string;
   try {

@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { BOUNDARY_ANCHOR_MAX_CHARS } from "./distill-prompt";
 import {
   type ClaimSourceEntry,
   DISTILL_CLAIM_CUSTOM_TYPE,
@@ -105,6 +106,125 @@ export function readSessionBoundary(
     claims: scan.claims,
     ...(scan.leafId === undefined ? { requestedMissing: expectedThrough } : {}),
   };
+}
+
+/**
+ * How a boundary entry looks to an agent reading only the conversation
+ * (issue #195): its timestamp, and the first line of the user message the
+ * entry follows on its branch. pi renders neither entry ids nor parents
+ * into the model's context, so this is what the ops prompt can name.
+ */
+export interface BoundaryAnchor {
+  /** The entry's `timestamp` as pi wrote it (ISO 8601), when it has one. */
+  at?: string;
+  /** First line of the nearest user message on the branch, ≤ 160 chars. */
+  userMessage?: string;
+}
+
+/**
+ * The visible text of a session message: a plain string, or the `text`
+ * blocks of a multi-part message. Images, tool calls and thinking blocks
+ * carry no text the model would recognise as "the message", so they are
+ * ignored; a message that is all of those has no anchor.
+ */
+function messageText(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block === null || typeof block !== "object") continue;
+    const { type, text } = block as { type?: unknown; text?: unknown };
+    if (type === "text" && typeof text === "string") parts.push(text);
+  }
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+/**
+ * Read where a boundary entry sits in the conversation the child can see
+ * (issue #195): the entry's timestamp and the nearest user message at or
+ * before it.
+ *
+ * "At or before" walks the entry's own `parentId` chain — the current
+ * branch — not the file's line order. A session that rewound has whole
+ * abandoned branches in the file, whose user messages are nearer by line
+ * number and would name the wrong turn; only an ancestor can be the message
+ * the boundary follows.
+ *
+ * Returns `undefined` when the prefix does not hold the entry at all (a
+ * boundary recorded against another session file, or one the snapshot no
+ * longer reaches). A missing timestamp or user message yields an object
+ * with the other fact absent — the prompt drops that clause.
+ *
+ * Memory: one small record per entry (ids, a timestamp, and at most
+ * {@link BOUNDARY_ANCHOR_MAX_CHARS} characters for a user message), never a
+ * parsed message body — the largest live session on the measurement host is
+ * 448 MB. Called once per run, and only when the vault confirms a previous
+ * distill, so most runs never read the prefix a second time.
+ */
+export function readBoundaryAnchor(
+  prefixFile: string,
+  entryId: string,
+): BoundaryAnchor | undefined {
+  interface AnchorEntry {
+    parentId: string | null;
+    at?: string;
+    userLine?: string;
+  }
+  const entries = new Map<string, AnchorEntry>();
+  forEachSessionLine(prefixFile, (line) => {
+    if (!line.trim()) return;
+    let entry: {
+      type?: unknown;
+      id?: unknown;
+      parentId?: unknown;
+      timestamp?: unknown;
+      message?: { role?: unknown; content?: unknown };
+    };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (entry.type === "session") return;
+    if (typeof entry.id !== "string" || !ENTRY_ID_SHAPE.test(entry.id)) return;
+    const userLine =
+      entry.type === "message" && entry.message?.role === "user"
+        ? messageText(entry.message.content)
+        : undefined;
+    entries.set(entry.id, {
+      parentId: typeof entry.parentId === "string" ? entry.parentId : null,
+      ...(typeof entry.timestamp === "string" ? { at: entry.timestamp } : {}),
+      ...(userLine === undefined
+        ? {}
+        : { userLine: firstLine(userLine, BOUNDARY_ANCHOR_MAX_CHARS) }),
+    });
+  });
+  const boundary: AnchorEntry | undefined = entries.get(entryId);
+  if (boundary === undefined) return undefined;
+  const anchor: BoundaryAnchor = {
+    ...(boundary.at === undefined ? {} : { at: boundary.at }),
+  };
+  // Walk the entry's own chain for the user message. The timestamp is the
+  // boundary entry's own — an ancestor's would date a different point.
+  let cursor: string | null = entryId;
+  const seen = new Set<string>();
+  while (cursor !== null && !seen.has(cursor)) {
+    seen.add(cursor);
+    const current: AnchorEntry | undefined = entries.get(cursor);
+    if (current === undefined) break;
+    if (current.userLine !== undefined) {
+      anchor.userMessage = current.userLine;
+      break;
+    }
+    cursor = current.parentId;
+  }
+  return anchor;
+}
+
+/** The first line of `text`, truncated to at most `max` characters. */
+function firstLine(text: string, max: number): string {
+  const line = text.split(/\r?\n/)[0].trim();
+  return line.length > max ? line.slice(0, max) : line;
 }
 
 /** The newest landed distill of this session's current branch. */

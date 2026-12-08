@@ -20,7 +20,11 @@ the main checkout and (b) the ops, with `Distill-Run` / `Distill-Through`
 trailers, on a fresh origin tip, then pushes as a compare-and-swap. The child
 never runs git and never writes the vault; the wrapper finishes with a
 deterministic land when the child did not. The prompt is
-`distill-prompt-ops.md`. `distill.pipeline: "worktree"` selects the pipeline
+`distill-prompt-ops.md`: it names the run's boundary, and the previous
+run's, by the entry's timestamp and the first line of the user message it
+follows — never by entry id alone, since pi renders ids nowhere in the
+model's context and the child cannot find one (`describePreviousBoundary`,
+`readBoundaryAnchor`). `distill.pipeline: "worktree"` selects the pipeline
 below for one release as the trial fallback.
 
 ## Progress claims and the cap
