@@ -57,6 +57,10 @@ All notable changes to this project will be documented in this file.
 - *(napkin-context)* Build the overview in the child through @cad0p/napkin/overview (closes #151) ([#152](https://github.com/cad0p/pi-napkin/pull/152))
 - *(napkin-context)* Fork the overview child with a 2 MB young generation and one malloc arena (closes #155) ([#156](https://github.com/cad0p/pi-napkin/pull/156))
 
+### 🧪 Testing
+
+- *(distill)* Assert the spawn path's session reads structurally, not by wall clock (closes #202) ([#203](https://github.com/cad0p/pi-napkin/pull/203))
+
 
 ## [0.7.3] - 2026-08-24
 
