@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* A distill child cannot act as the session it distills (closes #111)
 - *(distill)* Fence allows a pipeline inside && / || and napkin <cmd> --help; ops prompt names napkin as the only executable (closes #180)
 - *(distill)* Fence allows napkin read-only file and daily path/read subcommands (closes #183)
+- *(distill)* NAPKIN_DISTILL_AUTO=off turns auto-distill off for one pi process (closes #188)
 
 ### 💼 Other
 
