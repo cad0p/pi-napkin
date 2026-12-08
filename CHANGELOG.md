@@ -48,6 +48,7 @@ All notable changes to this project will be documented in this file.
 - Bump @cad0p/napkin to 0.14.0-20261120.3, cold batch build (closes #157) ([#158](https://github.com/cad0p/pi-napkin/pull/158))
 - Bump @cad0p/napkin to 0.14.0-20261120.4, frontmatter without gray-matter's cache (closes #159) ([#160](https://github.com/cad0p/pi-napkin/pull/160))
 - Bump @cad0p/napkin to 0.14.0-20261208.4 (land: symlinked vault, clean filters) (closes #192) ([#193](https://github.com/cad0p/pi-napkin/pull/193))
+- Bump @cad0p/napkin to 0.14.0-20261208.6, FTS5 search store behind search.engine (closes #200) ([#201](https://github.com/cad0p/pi-napkin/pull/201))
 
 ### ⚡ Performance
 
