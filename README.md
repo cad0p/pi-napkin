@@ -273,6 +273,8 @@ To pause for the current session only (e.g., you're drafting sensitive content y
 
 Toggles back on with `/distill-auto-this-session on`. State persists across pi restarts of that same session.
 
+To turn auto-distill off for one pi **process** — the orchestrator case, where one worker runs per `pi --mode rpc` process and an RPC session is eligible by default — set `NAPKIN_DISTILL_AUTO=off` (also `0` or `false`, case-insensitive, surrounding whitespace ignored) in that process's environment. An opted-out session arms no interval, paints no status entry and spawns no shutdown distill; unset, empty or any other value changes nothing, and manual `/distill` keeps working. Unlike `NAPKIN_DISTILL_NO_RECURSE`, it does not fence the process's tools.
+
 ## Ops pipeline (default)
 
 Since #176 an auto-distill run creates no worktree. The wrapper's build helper makes a per-run scratch directory at `$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<run>/` holding only the session fork, the run's metadata, a napkin shim and, later, the ops file. The child resumes the forked session at the parent's cwd (prompt-cache parity, unchanged), reads the main checkout with napkin's read commands, and writes its note changes as one ops file (`<scratch>/ops.json`: `create`, `append`, `replace`, `daily`). It then runs `napkin land` (from the bundled `@cad0p/napkin`), which builds two commits from blobs on a fresh `origin/<default>` — (a) `autocommit:` of every uncommitted file in the main checkout, (b) `distill:` with the ops and the trailers `Distill-Run: <run>` and `Distill-Through: <entry id>` — pushes them with a plain push as the compare-and-swap, and fast-forwards the main checkout. A conflict hands the run back to the same agent (`napkin land --explain conflicts`).
