@@ -754,10 +754,18 @@ describe("cleanupStaleWorktrees", () => {
   let vault: string;
   let sessionDir: string;
   let sourceSession: string;
+  // Issue #196: the sweep reclaims a worktree but not the per-vault cache dir
+  // that held it, so these tests used to drop (empty) vault-hash dirs into the
+  // developer's real `~/.cache/napkin-distill`. Each test now pins
+  // `XDG_CACHE_HOME` inside its own temp dir; the value is restored in the
+  // afterEach and the dir goes away with `sessionDir`.
+  let savedXdgCacheHome: string | undefined;
 
   beforeEach(() => {
+    savedXdgCacheHome = process.env.XDG_CACHE_HOME;
     vault = createGitVault();
     sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "stale-wt-src-"));
+    process.env.XDG_CACHE_HOME = path.join(sessionDir, "cache");
     sourceSession = createSeededSessionFile(sessionDir, sessionDir);
   });
 
@@ -807,6 +815,8 @@ describe("cleanupStaleWorktrees", () => {
   }
 
   afterEach(() => {
+    if (savedXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = savedXdgCacheHome;
     fs.rmSync(sessionDir, { recursive: true, force: true });
     fs.rmSync(vault, { recursive: true, force: true });
   });

@@ -481,13 +481,15 @@ rm -rf ~/.cache/napkin-distill/<vault-hash>/
 rm -rf ~/.cache/napkin-distill/
 ```
 
-Safe — anything valuable is either already committed to main or was never going to commit.
+Safe — anything valuable is either already committed to main or was never going to commit. Per-vault cache dirs are also reclaimed automatically: the sweep `rmdir`s a `<cacheHome>/napkin-distill/<vault-hash>/` directory (never recursively) that holds nothing, other than the current vault's own.
 
 ### Distill keeps failing (`failed:<reason>`)
 
 Outcome sidecar: `<vault>/.napkin/distill/errors/<ISO-timestamp>-<pid>-<branch-hash>.outcome`. First line is the class string (`failed:<reason>`); remaining lines are a human-readable recovery hint.
 
 Companion error log (if produced): `<ISO-timestamp>-<pid>-<branch-hash>.log` — wrapper diagnostics + the agent's stderr.
+
+Both sidecars are forensics with a short shelf life, not an archive: the sweep that runs at every session start and before every spawn (`sweepStaleWorktrees`) deletes `.outcome`, `.log` and `.warning.log` files older than 14 days, and only files that match the wrapper's own `<ISO-timestamp>-<pid>-<branch-hash>.<ext>` name pattern. `failures.log`, `failures.log.seen` and `child-refusals.log` are ledgers and are never pruned. `child-refusals.log` — one line per tool call the child was refused — is rotated to `child-refusals.log.1` once it passes 1 MiB, keeping a single archive. `sweepStaleWorktrees(vault, { dryRun: true })` reports what would be pruned without deleting anything.
 
 See the [Outcome classes](#outcome-classes) table for what each `<reason>` means and the recommended recovery action. Common patterns:
 
