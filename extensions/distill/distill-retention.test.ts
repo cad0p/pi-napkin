@@ -115,7 +115,7 @@ describe("pruneDistillErrorSidecars", () => {
   });
 
   test("prunes only wrapper-named sidecars older than the window", () => {
-    const old = (DISTILL_ERROR_SIDECAR_RETENTION_MS + DAY_MS) / 1;
+    const old = DISTILL_ERROR_SIDECAR_RETENTION_MS + DAY_MS;
     const oldOutcome = writeFile(
       path.join(errorDir, wrapperSidecar(undefined, "outcome")),
     );
@@ -167,7 +167,7 @@ describe("pruneDistillErrorSidecars", () => {
       "2026-01-02T03:04:05Z-4242-abcdef-1700000000.ops.json",
       "notes.outcome",
     ].map((name) => writeFile(path.join(errorDir, name)));
-    const old = (DISTILL_ERROR_SIDECAR_RETENTION_MS + DAY_MS) / 1;
+    const old = DISTILL_ERROR_SIDECAR_RETENTION_MS + DAY_MS;
     for (const p of keep) age(p, old);
 
     expect(pruneDistillErrorSidecars(errorDir, { now: Date.now() })).toEqual(
