@@ -50,6 +50,7 @@ All notable changes to this project will be documented in this file.
 - Bump @cad0p/napkin to 0.14.0-20261208.4 (land: symlinked vault, clean filters) (closes #192) ([#193](https://github.com/cad0p/pi-napkin/pull/193))
 - Bump @cad0p/napkin to 0.14.0-20261208.6, FTS5 search store behind search.engine (closes #200) ([#201](https://github.com/cad0p/pi-napkin/pull/201))
 - Bump @cad0p/napkin to 0.14.0-20261208.9 (per-directory freshness walk, napkin #148) (closes #204)
+- Bump @cad0p/napkin to 0.14.0-20261208.10 (FTS build lock published with its owner, napkin #159) (closes #206)
 
 ### ⚡ Performance
 
