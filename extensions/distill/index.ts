@@ -58,7 +58,11 @@ import {
   distillClaimData,
   evaluateBranchClaimSkip,
 } from "./session-claims";
-import { isAutoDistillEligible } from "./session-eligibility";
+import {
+  hasSubagentRoleEntry,
+  isAutoDistillEligible,
+  sessionRecordsSubagentRole,
+} from "./session-eligibility";
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
 import { shouldDistillOnShutdown } from "./should-distill-on-shutdown";
@@ -776,14 +780,18 @@ export default function (pi: ExtensionAPI) {
   // session. Path (b) is closed upstream by the arm gate in session_start;
   // this guard remains the backstop for queued ticks around either path.
   let sessionGeneration = 0;
-  // Session-role eligibility (issue #116). Decided exactly ONCE, in
-  // `session_start` (see ./session-eligibility.ts), and never recomputed: the
-  // interval arm, the countdown, the per-session setup work and the
-  // `session_shutdown` spawn all read this single flag. Subagent children run
-  // this factory too — pi-subagents creates an in-process `AgentSession` per
-  // subagent and emits `session_start` / `session_shutdown` for it — and a
-  // child must neither arm the interval nor spawn a distill on shutdown. Its
-  // transcript already reaches the vault through the parent's tool result.
+  // Session-role eligibility (issues #116, #186, #188). Decided in
+  // `session_start` (see ./session-eligibility.ts): the explicit
+  // `subagents:role` entry first, then `NAPKIN_DISTILL_AUTO=off`, then the
+  // `hasUI` / mode backstop. The interval arm, the countdown, the
+  // per-session setup work and the `session_shutdown` spawn all read this
+  // single flag. Subagent children run this factory too — pi-subagents
+  // creates an in-process `AgentSession` per subagent and emits
+  // `session_start` / `session_shutdown` for it — and a child must neither
+  // arm the interval nor spawn a distill on shutdown. Its transcript already
+  // reaches the vault through the parent's tool result. The role entry is
+  // re-read at each auto spawn (still in memory, no file read) because a host
+  // may reuse one session object for a child after an eligible start.
   // A process that opted out with `NAPKIN_DISTILL_AUTO=off|0|false` (issue
   // #188) is ineligible the same way: no interval, no shutdown distill, no
   // status entry, and no tool_call fence (that marker is
@@ -893,11 +901,15 @@ export default function (pi: ExtensionAPI) {
     // (issue #96).
     staleCtxDisarmed = false;
 
-    // Session-role gate (issue #116), decided ONCE here and read everywhere
-    // else in this closure. Subagent children activate this same factory in
-    // their own `AgentSession`; distilling them duplicates the parent's
-    // distill and hands the child's brief to a distill agent (issue #117).
-    // Returning before vault resolution / config load / auto-setup /
+    // Session-role gate (issues #116, #186): the explicit
+    // `subagents:role` entry is read first from the session's in-memory
+    // entries (pi-subagents writes it before extensions bind), then the
+    // process opt-out, then the `hasUI` / mode backstop. Decided here and
+    // read everywhere else in this closure, with the role marker re-read at
+    // each auto spawn. Subagent children activate this same factory in their
+    // own `AgentSession`; distilling them duplicates the parent's distill
+    // and hands the child's brief to a distill agent (issue #117). Returning
+    // before vault resolution / config load / auto-setup /
     // `cleanupStaleWorktrees` keeps children free of every per-session side
     // effect auto-distill needs (git init + commit, `git worktree list`
     // sweeps, the napkin CLI probe) — all of which are spawnSync calls that
@@ -1179,6 +1191,14 @@ export default function (pi: ExtensionAPI) {
       if (armedGeneration !== sessionGeneration) return; // old-session tick → clean no-op (#93)
       if (autoDistillSuppressed) return;
       try {
+        // The explicit role marker is re-read at the spawn (issue #186): the
+        // session's entries can grow after session_start, and a session that
+        // records itself as a subagent must not distill even if its start was
+        // eligible. `getEntries()` is the live in-memory array, so this
+        // costs one scan and no file read. It stays INSIDE this try on
+        // purpose: a stale ctx must reach the #96 lockdown below (disarm +
+        // one log) instead of being swallowed as a refusal.
+        if (hasSubagentRoleEntry(ctx.sessionManager.getEntries())) return;
         runAutoDistill(ctx);
       } catch (err) {
         // A tick must never take down pi: any unexpected error (stale ctx,
@@ -1221,13 +1241,18 @@ export default function (pi: ExtensionAPI) {
     // next session's status-bar rendering.
     isRunning = false;
 
-    // Role gate (issue #116), the same one-time decision from session_start:
-    // a subagent child must never spawn a distill when its host tears it down.
-    // Return BEFORE resolveDistillVault / config load / the full health check /
-    // the wrapper spawn — none of that work belongs to a child, and a child's
-    // `session_shutdown` (pi-subagents emits "quit" for every settle, stop and
-    // reload handover) must stay cheap.
-    if (!autoDistillEligible) {
+    // Role gate (issues #116, #186): the session_start decision, plus one
+    // last in-memory re-read of the explicit `subagents:role` entry — a
+    // subagent child must never spawn a distill when its host tears it down,
+    // whatever its start looked like. Return BEFORE resolveDistillVault /
+    // config load / the full health check / the wrapper spawn — none of that
+    // work belongs to a child, and a child's `session_shutdown`
+    // (pi-subagents emits "quit" for every settle, stop and reload handover)
+    // must stay cheap.
+    if (
+      !autoDistillEligible ||
+      sessionRecordsSubagentRole(ctx.sessionManager)
+    ) {
       uiRef = null;
       return;
     }
