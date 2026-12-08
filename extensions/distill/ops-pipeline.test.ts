@@ -7,6 +7,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -713,6 +714,78 @@ exit 3`);
     expect(run.outcome.split("\n")[0]).toBe("failed:agent-exit-nonzero");
     expect(git(["--git-dir", origin, "rev-parse", "main"])).toBe(before);
     expectNoWorkspaceLeft(run.worktreePath);
+  }, 120_000);
+
+  test("the prompt names the previous boundary by timestamp and the user message (#195)", () => {
+    /** Append one pi-shaped message entry; returns its id. */
+    function appendMessage(
+      role: "user" | "assistant",
+      content: string,
+      at: string,
+    ): string {
+      const id = randomBytes(4).toString("hex");
+      fs.appendFileSync(
+        sessionFile,
+        `${JSON.stringify({
+          type: "message",
+          id,
+          parentId: lastEntryId(sessionFile),
+          timestamp: at,
+          message: { role, content },
+        })}\n`,
+      );
+      return id;
+    }
+
+    // A first turn lands; a second turn is what the next run covers. The
+    // trial's runs grepped the session file for the boundary entry id it
+    // named — pi renders ids nowhere, so the prompt now names the boundary
+    // by its timestamp and the user message it follows.
+    appendMessage(
+      "user",
+      "second task: fix the distill boundary",
+      "2026-09-01T10:00:00.000Z",
+    );
+    const previousBoundary = appendMessage(
+      "assistant",
+      "boundary work done",
+      "2026-09-01T10:05:00.000Z",
+    );
+    appendMessage("user", "third task", "2026-09-01T10:10:00.000Z");
+    const through = appendMessage(
+      "assistant",
+      "third task in progress",
+      "2026-09-01T10:11:00.000Z",
+    );
+    git([
+      "-C",
+      vault,
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      `distill: earlier capture\n\nDistill-Run: earlier-1700000001\nDistill-Through: ${previousBoundary}`,
+    ]);
+    git(["-C", vault, "push", "-q", "origin", "main"]);
+
+    const argvDump = path.join(root, "argv.txt");
+    writeStub(`printf '%s\\n' "$@" > ${JSON.stringify(argvDump)}`);
+    const run = runDistill();
+    expect(run.status).toBe(0);
+    expect(run.outcome.split("\n")[0]).toBe("no-content");
+
+    const argv = fs.readFileSync(argvDump, "utf-8");
+    expect(argv).toContain(`up to and including session entry \`${through}\``);
+    expect(argv).toContain(
+      `through entry \`${previousBoundary}\`, at 2026-09-01T10:05:00.000Z, right after the user message that starts \u201csecond task: fix the distill boundary\u201d`,
+    );
+    expect(argv).toContain(
+      "Session entry ids never appear in the conversation text above",
+    );
+    expect(argv).not.toContain(
+      "not part of this conversation's current branch",
+    );
+    expect(argv).not.toContain("{{");
   }, 120_000);
 });
 
