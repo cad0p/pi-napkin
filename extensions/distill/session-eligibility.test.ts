@@ -16,7 +16,12 @@ import {
 import { isDistillChild, snapshotDistillChildEnv } from "./child-guard";
 import { resolveCacheRoot } from "./distill-workspace";
 import distillExtension from "./index";
-import { isAutoDistillEligible } from "./session-eligibility";
+import {
+  hasSubagentRoleEntry,
+  isAutoDistillEligible,
+  SUBAGENT_ROLE_CUSTOM_TYPE,
+  sessionRecordsSubagentRole,
+} from "./session-eligibility";
 
 /**
  * Issue #116 — auto-distill fires on subagent (child) sessions.
@@ -43,17 +48,34 @@ import { isAutoDistillEligible } from "./session-eligibility";
 /** An environment with no NAPKIN_DISTILL_AUTO in it at all. */
 const NO_AUTO_ENV: NodeJS.ProcessEnv = {};
 
+/**
+ * The payload pi-subagents' `writeRoleEntry` appends for a spawned child
+ * (upstream #310, `src/session-role.ts`). Kept as a literal so a payload
+ * change upstream cannot silently make these tests pass by matching less.
+ */
+const CHILD_ROLE = {
+  v: 1,
+  role: "subagent",
+  id: "agent-1",
+  name: "Olivia",
+  type: "general-purpose",
+  depth: 1,
+};
+
 /** Capture auto-distill interval arming without scheduling real timers. */
 const armedIntervals: Array<() => void> = [];
+/** Delay of each entry in {@link armedIntervals}, in arm order. */
+const armedIntervalMs: number[] = [];
 const originalSetInterval = globalThis.setInterval;
 
 function installIntervalSpy(): void {
   globalThis.setInterval = ((
     cb: () => void,
-    _ms: number,
+    ms: number,
     ..._rest: unknown[]
   ) => {
     armedIntervals.push(cb);
+    armedIntervalMs.push(ms);
     return {
       unref: () => {},
       ref: () => {},
@@ -157,6 +179,160 @@ describe("auto-distill session-role signal (issue #116)", () => {
   });
 });
 
+describe("auto-distill explicit role entry (issue #186)", () => {
+  /** A real in-memory SessionManager holding the entries a test appends. */
+  function sessionWith(...roles: unknown[]): SessionManager {
+    const sm = SessionManager.inMemory("/vault");
+    sm.appendMessage({ role: "user", content: "hello" });
+    for (const role of roles)
+      sm.appendCustomEntry(SUBAGENT_ROLE_CUSTOM_TYPE, role);
+    return sm;
+  }
+
+  function hasRoleEntry(sm: SessionManager): boolean {
+    return sm
+      .getEntries()
+      .some(
+        (entry) =>
+          entry.type === "custom" &&
+          entry.customType === SUBAGENT_ROLE_CUSTOM_TYPE,
+      );
+  }
+
+  function eligibleWith(
+    sm: SessionManager,
+    mode: "tui" | "rpc" | "print" = "tui",
+  ): boolean {
+    return isAutoDistillEligible(
+      { hasUI: true, mode, sessionManager: sm },
+      NO_AUTO_ENV,
+    );
+  }
+
+  test("the role entry refuses a TUI session and an RPC session", () => {
+    // The whole point of #186: the decision no longer depends on the host
+    // mode. A child bound with "tui"/"rpc" (or a future host that does) is
+    // refused because of the entry, not because of print mode.
+    for (const mode of ["tui", "rpc"] as const) {
+      const sm = sessionWith(CHILD_ROLE);
+      expect(hasRoleEntry(sm), mode).toBe(true);
+      expect(eligibleWith(sm, mode), mode).toBe(false);
+    }
+  });
+
+  test("a depth-2 entry is refused too (any depth)", () => {
+    const sm = sessionWith({
+      ...CHILD_ROLE,
+      id: "agent-2",
+      depth: 2,
+      parentAgentId: "agent-1",
+    });
+    expect(eligibleWith(sm, "tui")).toBe(false);
+    expect(eligibleWith(sm, "rpc")).toBe(false);
+  });
+
+  test("the parent's entry copied by a fork, followed by the child's own, is refused", () => {
+    // /fork with inherit_context copies the parent's role entry into the
+    // child, then the child's own follows. Matching the customType anywhere,
+    // not just the last entry, makes the decision independent of order.
+    const sm = sessionWith(CHILD_ROLE, {
+      ...CHILD_ROLE,
+      id: "agent-2",
+      depth: 2,
+      parentAgentId: "agent-1",
+    });
+    expect(
+      sm.getEntries().filter((entry) => entry.type === "custom"),
+    ).toHaveLength(2);
+    expect(eligibleWith(sm, "tui")).toBe(false);
+    expect(eligibleWith(sm, "rpc")).toBe(false);
+  });
+
+  test("a payload this build cannot read is refused (fail closed)", () => {
+    // The customType is the child's own statement; the payload is versioned
+    // data a future release may reshape. None of these may re-enable the
+    // session: an absent data, a future version, a renamed role, or junk.
+    for (const [label, data] of [
+      ["no data at all", undefined],
+      ["a future version and role", { v: 2, role: "agent" }],
+      ["no role field", { v: 1, kind: "subagent" }],
+      ["a bare version", { v: 1 }],
+      ["a string", "subagent"],
+      ["null", null],
+    ] as const) {
+      const sm = sessionWith(data);
+      expect(eligibleWith(sm, "tui"), label).toBe(false);
+      expect(eligibleWith(sm, "rpc"), label).toBe(false);
+    }
+  });
+
+  test("an unmarked TUI session and an unmarked RPC session stay eligible", () => {
+    for (const mode of ["tui", "rpc"] as const) {
+      const sm = SessionManager.inMemory("/vault");
+      sm.appendMessage({ role: "user", content: "hello" });
+      sm.appendMessage({ role: "assistant", content: "hi" });
+      expect(hasRoleEntry(sm), mode).toBe(false);
+      expect(eligibleWith(sm, mode), mode).toBe(true);
+    }
+  });
+
+  test("a /fork'ed session with parentSession set stays eligible", () => {
+    // pi writes parentSession for /fork, /clone and /tree branch creation, so
+    // it must not become a proxy for the role. Only the entry refuses.
+    const parentSession = "/sessions/2026-12-08_parent.jsonl";
+    const sm = SessionManager.inMemory("/vault", { parentSession });
+    sm.appendMessage({ role: "user", content: "hello" });
+    expect(sm.getHeader()?.parentSession).toBe(parentSession);
+    expect(hasRoleEntry(sm)).toBe(false);
+    expect(eligibleWith(sm, "tui")).toBe(true);
+    expect(eligibleWith(sm, "rpc")).toBe(true);
+  });
+
+  test("other extensions' custom entries leave the session eligible", () => {
+    const sm = SessionManager.inMemory("/vault");
+    sm.appendCustomEntry("pi-subagents:record", { runId: "run-1" });
+    sm.appendCustomEntry("napkin-distill-claim", { runId: "run-1" });
+    sm.appendCustomEntry("another-extension", { role: "subagent" });
+    expect(hasRoleEntry(sm)).toBe(false);
+    expect(eligibleWith(sm, "tui")).toBe(true);
+    expect(eligibleWith(sm, "rpc")).toBe(true);
+  });
+
+  test("hasSubagentRoleEntry matches a custom entry with that exact customType only", () => {
+    expect(hasSubagentRoleEntry(undefined)).toBe(false);
+    expect(hasSubagentRoleEntry([])).toBe(false);
+    expect(
+      hasSubagentRoleEntry([
+        { type: "custom", customType: "subagents:record" },
+      ]),
+    ).toBe(false);
+    // A custom_message is model context, not the hidden role marker.
+    expect(
+      hasSubagentRoleEntry([
+        { type: "custom_message", customType: SUBAGENT_ROLE_CUSTOM_TYPE },
+      ]),
+    ).toBe(false);
+    expect(
+      hasSubagentRoleEntry([
+        { type: "custom", customType: SUBAGENT_ROLE_CUSTOM_TYPE },
+      ]),
+    ).toBe(true);
+  });
+
+  test("unreadable session entries answer refused (fail closed)", () => {
+    expect(
+      sessionRecordsSubagentRole({
+        getEntries: () => {
+          throw new Error("unreadable session");
+        },
+      }),
+    ).toBe(true);
+    expect(sessionRecordsSubagentRole(SessionManager.inMemory("/vault"))).toBe(
+      false,
+    );
+  });
+});
+
 describe("auto-distill env opt-out (issue #188)", () => {
   test.each(["off", "OFF", "Off", " off ", "0", "false", "FALSE", "False\n"])(
     "NAPKIN_DISTILL_AUTO=%j makes TUI and RPC sessions ineligible",
@@ -244,6 +420,7 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
 
   beforeEach(() => {
     armedIntervals.length = 0;
+    armedIntervalMs.length = 0;
     delete process.env.NAPKIN_DISTILL_NO_RECURSE;
     delete process.env.NAPKIN_DISTILL_AUTO;
     xdgCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "issue116-xdg-"));
@@ -400,5 +577,57 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
       await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
       expect(countWorktrees(vault), mode).toBe(0);
     }
+  });
+
+  test("subagents:role entry: no interval, no status and no shutdown distill in tui or rpc", async () => {
+    // The #186 acceptance case: a real SessionManager holding the marker
+    // pi-subagents writes, and a ctx whose mode is "tui"/"rpc" — the modes
+    // that used to make every child eligible. Nothing may arm or paint, and
+    // the shutdown must not fall through to the final spawn.
+    vault = createVault(true);
+    for (const mode of ["tui", "rpc"] as const) {
+      armedIntervals.length = 0;
+      armedIntervalMs.length = 0;
+      const sm = createSession(vault);
+      sm.appendCustomEntry(SUBAGENT_ROLE_CUSTOM_TYPE, CHILD_ROLE);
+      const { api, captured } = makeMockExtensionAPI();
+      distillExtension(api as never);
+      const { ui, notifyCalls, setStatusCalls } = makeFakeUI();
+      const ctx = makeUICtx(sm, vault, ui, mode);
+
+      await captured.handlers.session_start({ reason: "startup" }, ctx);
+
+      expect(armedIntervals, mode).toHaveLength(0);
+      expect(setStatusCalls, mode).toEqual([]);
+      // Silent, exactly like the #188 env opt-out: a child's UI proxy would
+      // forward a notify into the parent's window.
+      expect(notifyCalls, mode).toEqual([]);
+
+      await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
+      expect(countWorktrees(vault), mode).toBe(0);
+    }
+  });
+
+  test("a role entry appended after an eligible start stops the tick and the shutdown spawn", async () => {
+    // The entries can grow during a session. The role marker is re-read at
+    // each auto spawn from the in-memory array, so a host that reuses one
+    // session object for a child cannot inherit an armed interval.
+    vault = createVault(true);
+    const sm = createSession(vault);
+    const { api, captured } = makeMockExtensionAPI();
+    distillExtension(api as never);
+    const { ui } = makeFakeUI();
+    const ctx = makeUICtx(sm, vault, ui, "tui");
+
+    await captured.handlers.session_start({ reason: "startup" }, ctx);
+    const autoIndex = armedIntervalMs.indexOf(60 * 60 * 1000);
+    expect(autoIndex).toBeGreaterThanOrEqual(0);
+
+    sm.appendCustomEntry(SUBAGENT_ROLE_CUSTOM_TYPE, CHILD_ROLE);
+    armedIntervals[autoIndex]();
+    expect(countWorktrees(vault)).toBe(0);
+
+    await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
+    expect(countWorktrees(vault)).toBe(0);
   });
 });

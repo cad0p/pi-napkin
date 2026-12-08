@@ -265,6 +265,8 @@ Auto-distill requires git **and** the subdir vault layout (see [Auto-distill req
 
 Once configured, nothing further is required: open any pi session in a directory under the vault and the timer arms automatically. You'll see a `distill: Xm..s` countdown in the status bar and a one-time notice when a distill begins, completes, or fails.
 
+Auto-distill runs only in a top-level session. Three signals decide it, in this order: a session holding a `custom` entry with `customType: "subagents:role"` is refused at any depth — `@cad0p/pi-subagents-tintinweb` writes it into every child before extensions bind, so it is visible at session start and re-read (in memory) at each auto spawn; `NAPKIN_DISTILL_AUTO=off` refuses it for the whole pi process; and as a backstop for hosts that write no marker, the session needs `ctx.hasUI` plus a host-bound mode that is not `"print"` (`"tui"`, `"rpc"`). A `/fork`ed or cloned top-level session stays eligible: the header's `parentSession` is not a signal, and only the role entry is matched. Manual `/distill` ignores all three.
+
 To pause for the current session only (e.g., you're drafting sensitive content you don't want captured):
 
 ```

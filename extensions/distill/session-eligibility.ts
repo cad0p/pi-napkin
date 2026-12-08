@@ -42,6 +42,39 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
  *   as "legacy, allow", which keeps the pre-#116 behavior instead of silently
  *   disabling auto-distill for that host.
  *
+ * The explicit role entry below is the signal; the mode rule is the backstop
+ * for hosts that write no marker.
+ *
+ * ## Why the explicit role entry comes first (issue #186)
+ *
+ * pi-subagents records every child's role as a `custom` entry with
+ * `customType: "subagents:role"` (cad0p/pi-subagents-tintinweb#310). On a
+ * spawn the entry is appended BEFORE extensions bind, so `session_start`
+ * already sees it in `ctx.sessionManager.getEntries()`; on a resume it is
+ * written before the child session is created. A fork that inherits its
+ * parent's context copies the parent's entry and appends the child's own, so
+ * the list can hold two — the child's is last. This gate matches the
+ * customType anywhere in the entries, so a copied parent entry is enough.
+ *
+ * The match is on the customType ONLY, never on the payload. The entry is the
+ * child's own statement that it is a subagent, and the payload is versioned
+ * data (`v`, `role`, `depth`, ...) that a later release may reshape. An
+ * entry this build cannot read — a future `v`, a renamed or absent `role`,
+ * a malformed `data` — must still refuse: that is the threat model's
+ * fail-closed direction. A real top-level session never writes this
+ * customType, which is what keeps it safe to refuse on the type alone; a
+ * payload-based allow would bring every child's distill back. The string is
+ * matched literally on purpose — no import of pi-subagents, so a missing,
+ * older or disabled host changes nothing here.
+ *
+ * The header's `parentSession` is still not a signal (see above), and the
+ * marker is re-read at each auto spawn from the same in-memory entries
+ * ({@link hasSubagentRoleEntry} in the tick, where the read stays inside the
+ * stale-ctx try; {@link sessionRecordsSubagentRole} in `session_start` and
+ * at shutdown, where a throw must not escape): a host that reuses one
+ * session object to run a child after an eligible `session_start` stops
+ * spawning instead of only being refused at teardown.
+ *
  * ## Why an environment opt-out (issue #188)
  *
  * An orchestrator that starts one `pi --mode rpc` worker per process has no
@@ -60,15 +93,81 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
  * arms no fence, and manual `/distill` and `/distill-auto-this-session`
  * ignore it.
  *
- * Known limit: a host that binds a child with an explicit non-"print" mode
- * would pass this gate. The durable fix is a pi API for session role (e.g. an
- * `isSubagent` / `sessionRole` on ExtensionContext, or a `bindExtensions`
- * option the host sets) — see issue #116 for the upstream note.
+ * A host that writes no role entry and binds a child with an explicit
+ * non-"print" mode would still pass this gate; that is exactly why the mode
+ * stays a backstop rather than the signal. Every host that records a role is
+ * refused on it before the mode is read.
  */
 export type AutoDistillSessionCtx = {
   hasUI: boolean;
   mode?: ExtensionContext["mode"];
+  /**
+   * The session's live entries, when the host exposes them. Only the explicit
+   * subagent-role marker is read from them (issue #186). A host that exposes
+   * no entries (an older pi, a partial ctx) is treated as unmarked, the same
+   * legacy rule as an absent `mode`; pi has exposed `sessionManager` on
+   * every ctx since long before the peer floor.
+   */
+  sessionManager?: {
+    getEntries(): readonly SessionRoleEntryLike[];
+  };
 };
+
+/** The customType pi-subagents records a session's role under (upstream #310). */
+export const SUBAGENT_ROLE_CUSTOM_TYPE = "subagents:role";
+
+/**
+ * The part of a pi session entry this gate inspects. Structural on purpose:
+ * pi's `SessionEntry` union satisfies it, and the helper stays callable with
+ * a plain array in a test. `data` is not read — see
+ * {@link hasSubagentRoleEntry}.
+ */
+export type SessionRoleEntryLike = {
+  type?: string;
+  customType?: string;
+};
+
+/**
+ * True when `entries` records an explicit subagent role (issue #186).
+ *
+ * The customType alone decides: pi-subagents writes this entry only for a
+ * child, before extensions bind, and its payload is versioned data a future
+ * release may reshape. An entry whose `data` this build cannot parse still
+ * says "this session is a subagent", so it refuses. Any match refuses, not
+ * just the last one: a fork copies its parent's entry, and matching anywhere
+ * makes the decision independent of order.
+ */
+export function hasSubagentRoleEntry(
+  entries: readonly SessionRoleEntryLike[] | undefined,
+): boolean {
+  if (!entries) return false;
+  return entries.some(
+    (entry) =>
+      entry?.type === "custom" &&
+      entry.customType === SUBAGENT_ROLE_CUSTOM_TYPE,
+  );
+}
+
+/**
+ * Re-read of {@link hasSubagentRoleEntry} from a live session manager
+ * (issue #186): `getEntries()` is the in-memory array, so this costs one scan
+ * and no file read. Used at `session_start` through
+ * {@link isAutoDistillEligible} and again at the shutdown spawn in
+ * `index.ts`; the interval tick reads {@link hasSubagentRoleEntry} directly
+ * inside its stale-ctx try instead, so a stale read still reaches the #96
+ * lockdown. Unreadable entries answer `true` here (fail closed): a session
+ * we cannot prove is top-level must not arm or spawn. No UI side effect — a
+ * child's UI proxy would forward a notify into the parent's window.
+ */
+export function sessionRecordsSubagentRole(sessionManager: {
+  getEntries(): readonly SessionRoleEntryLike[];
+}): boolean {
+  try {
+    return hasSubagentRoleEntry(sessionManager.getEntries());
+  } catch {
+    return true;
+  }
+}
 
 /** Env var that turns auto-distill off for one pi process (issue #188). */
 export const AUTO_DISTILL_ENV = "NAPKIN_DISTILL_AUTO";
@@ -99,13 +198,20 @@ export function isAutoDistillDisabledByEnv(env: NodeJS.ProcessEnv): boolean {
  * True when this session may run auto-distill: an interactive top-level
  * session, never a subagent child, and never a process that opted out with
  * `NAPKIN_DISTILL_AUTO=off|0|false`. Decided once, at `session_start`, from
- * the `env` read there.
+ * the `env` read there; the role marker is re-read at each auto spawn (see
+ * ./index.ts) with {@link sessionRecordsSubagentRole}.
+ *
+ * The explicit role entry is read FIRST (issue #186), then the process
+ * opt-out (issue #188), then the `hasUI` / mode backstop (issue #116). The
+ * order only decides which refusal wins — every branch returns false.
  */
 export function isAutoDistillEligible(
   ctx: AutoDistillSessionCtx,
   env: NodeJS.ProcessEnv,
 ): boolean {
-  if (!ctx.hasUI) return false;
+  if (ctx.sessionManager && sessionRecordsSubagentRole(ctx.sessionManager))
+    return false;
   if (isAutoDistillDisabledByEnv(env)) return false;
+  if (!ctx.hasUI) return false;
   return ctx.mode !== "print";
 }
