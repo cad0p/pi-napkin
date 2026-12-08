@@ -1,7 +1,7 @@
 {
   "name": "@cad0p/pi-napkin",
   "version": "0.7.3",
-  "description": "\ud83d\udcdc Napkin integration for pi \u2014 vault context, knowledge tools, and automatic distillation with git-worktree concurrency safety",
+  "description": "📜 Napkin integration for pi — vault context, knowledge tools, and automatic distillation with git-worktree concurrency safety",
   "type": "module",
   "exports": {
     "./steering": {
@@ -79,7 +79,7 @@
     "vitest": "^2.1.0"
   },
   "dependencies": {
-    "@cad0p/napkin": "0.14.0-20261208.0",
+    "@cad0p/napkin": "0.14.0-20261208.2",
     "@cad0p/unbash-walker": "0.1.0-20260904.0",
     "unbash": "^4.0.11"
   },
