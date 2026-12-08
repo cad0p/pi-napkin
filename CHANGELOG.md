@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Ops pipeline by default — scratch dir and napkin land, no worktree (closes #176)
 - *(distill)* A session claim confirmed by the vault, and a per-vault cap (closes #182)
 - *(napkin-context)* Kb_search runs napkin's async search, napkin 0.14.0-20261208.2 (closes #187) ([#190](https://github.com/cad0p/pi-napkin/pull/190))
+- *(distill)* Refuse auto-distill in a session that records a subagents:role entry (closes #186) ([#191](https://github.com/cad0p/pi-napkin/pull/191))
 
 ### 🐛 Bug Fixes
 
