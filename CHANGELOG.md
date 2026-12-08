@@ -33,6 +33,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Fence allows a pipeline inside && / || and napkin <cmd> --help; ops prompt names napkin as the only executable (closes #180)
 - *(distill)* Fence allows napkin read-only file and daily path/read subcommands (closes #183)
 - *(distill)* NAPKIN_DISTILL_AUTO=off turns auto-distill off for one pi process (closes #188)
+- *(distill)* Ops prompt names the previous boundary by timestamp and the user message it follows (closes #195) ([#198](https://github.com/cad0p/pi-napkin/pull/198))
 
 ### 💼 Other
 
