@@ -13,6 +13,7 @@ import {
   makeUICtx,
   withNapkinOnPath,
 } from "./_test-helpers";
+import { isDistillChild, snapshotDistillChildEnv } from "./child-guard";
 import { resolveCacheRoot } from "./distill-workspace";
 import distillExtension from "./index";
 import { isAutoDistillEligible } from "./session-eligibility";
@@ -38,6 +39,9 @@ import { isAutoDistillEligible } from "./session-eligibility";
  * legitimate top-level forks/clones, so a forked user session must stay
  * eligible (pinned below).
  */
+
+/** An environment with no NAPKIN_DISTILL_AUTO in it at all. */
+const NO_AUTO_ENV: NodeJS.ProcessEnv = {};
 
 /** Capture auto-distill interval arming without scheduling real timers. */
 const armedIntervals: Array<() => void> = [];
@@ -115,31 +119,112 @@ function countWorktrees(vault: string): number {
 
 describe("auto-distill session-role signal (issue #116)", () => {
   test("top-level TUI session (hasUI, mode 'tui') is eligible", () => {
-    expect(isAutoDistillEligible({ hasUI: true, mode: "tui" })).toBe(true);
+    expect(
+      isAutoDistillEligible({ hasUI: true, mode: "tui" }, NO_AUTO_ENV),
+    ).toBe(true);
   });
 
   test("RPC host session (hasUI, mode 'rpc') is eligible", () => {
-    expect(isAutoDistillEligible({ hasUI: true, mode: "rpc" })).toBe(true);
+    expect(
+      isAutoDistillEligible({ hasUI: true, mode: "rpc" }, NO_AUTO_ENV),
+    ).toBe(true);
   });
 
   test("subagent child (UI proxy + inherited default mode 'print') is NOT eligible", () => {
     // Exactly what pi-subagents' child sees (pi 1.5.2 + 0.22.0): hasUI is
     // true because of createChildUIProxy, mode stays pi's default "print".
-    expect(isAutoDistillEligible({ hasUI: true, mode: "print" })).toBe(false);
+    expect(
+      isAutoDistillEligible({ hasUI: true, mode: "print" }, NO_AUTO_ENV),
+    ).toBe(false);
   });
 
   test("non-interactive host / subprocess (no UI, mode 'print') is NOT eligible", () => {
-    expect(isAutoDistillEligible({ hasUI: false, mode: "print" })).toBe(false);
+    expect(
+      isAutoDistillEligible({ hasUI: false, mode: "print" }, NO_AUTO_ENV),
+    ).toBe(false);
     // A host that binds no UI is ineligible whatever mode it declares.
-    expect(isAutoDistillEligible({ hasUI: false, mode: "tui" })).toBe(false);
+    expect(
+      isAutoDistillEligible({ hasUI: false, mode: "tui" }, NO_AUTO_ENV),
+    ).toBe(false);
   });
 
   test("legacy ctx without mode keeps the pre-#116 behavior", () => {
     // Older pi / partial hosts do not expose ctx.mode. Treating an absent mode
     // as "allow" avoids silently disabling auto-distill there; the print-mode
     // default only exists on hosts that do expose it.
-    expect(isAutoDistillEligible({ hasUI: true })).toBe(true);
-    expect(isAutoDistillEligible({ hasUI: false })).toBe(false);
+    expect(isAutoDistillEligible({ hasUI: true }, NO_AUTO_ENV)).toBe(true);
+    expect(isAutoDistillEligible({ hasUI: false }, NO_AUTO_ENV)).toBe(false);
+  });
+});
+
+describe("auto-distill env opt-out (issue #188)", () => {
+  test.each(["off", "OFF", "Off", " off ", "0", "false", "FALSE", "False\n"])(
+    "NAPKIN_DISTILL_AUTO=%j makes TUI and RPC sessions ineligible",
+    (value) => {
+      const env = { NAPKIN_DISTILL_AUTO: value };
+      expect(isAutoDistillEligible({ hasUI: true, mode: "tui" }, env)).toBe(
+        false,
+      );
+      expect(isAutoDistillEligible({ hasUI: true, mode: "rpc" }, env)).toBe(
+        false,
+      );
+    },
+  );
+
+  test("unset, empty and every other value leave the gate unchanged", () => {
+    for (const value of [
+      undefined,
+      "",
+      "   ",
+      "on",
+      "ON",
+      "1",
+      "true",
+      "offf",
+      "auto",
+      "no",
+    ]) {
+      const env =
+        value === undefined ? NO_AUTO_ENV : { NAPKIN_DISTILL_AUTO: value };
+      const label = value === undefined ? "unset" : JSON.stringify(value);
+      // TUI and RPC stay eligible, print and no-UI stay ineligible: exactly
+      // what the gate did before issue #188.
+      expect(
+        isAutoDistillEligible({ hasUI: true, mode: "tui" }, env),
+        label,
+      ).toBe(true);
+      expect(
+        isAutoDistillEligible({ hasUI: true, mode: "rpc" }, env),
+        label,
+      ).toBe(true);
+      expect(
+        isAutoDistillEligible({ hasUI: true, mode: "print" }, env),
+        label,
+      ).toBe(false);
+      expect(
+        isAutoDistillEligible({ hasUI: false, mode: "tui" }, env),
+        label,
+      ).toBe(false);
+    }
+  });
+
+  test("NAPKIN_DISTILL_AUTO=off does not arm the child fence", () => {
+    // The reason the opt-out is a separate variable: a worker that turned
+    // auto-distill off must stay a normal session (writes, bash), never a
+    // fenced distill child the way NAPKIN_DISTILL_NO_RECURSE would make it.
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      NAPKIN_DISTILL_AUTO: "off",
+    };
+    for (const name of [
+      "NAPKIN_DISTILL_NO_RECURSE",
+      "NAPKIN_DISTILL_SCRATCH",
+      "NAPKIN_DISTILL_WORKTREE",
+      "NAPKIN_DISTILL_VAULT",
+    ])
+      delete env[name];
+    expect(isDistillChild(env)).toBe(false);
+    expect(snapshotDistillChildEnv(env).isChild).toBe(false);
   });
 });
 
@@ -147,6 +232,7 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
   let vault: string | null = null;
   let xdgCacheDir: string | null = null;
   const savedRecurse = process.env.NAPKIN_DISTILL_NO_RECURSE;
+  const savedAuto = process.env.NAPKIN_DISTILL_AUTO;
   const savedXdgCache = process.env.XDG_CACHE_HOME;
   const savedGitEnv = {
     authorName: process.env.GIT_AUTHOR_NAME,
@@ -159,6 +245,7 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
   beforeEach(() => {
     armedIntervals.length = 0;
     delete process.env.NAPKIN_DISTILL_NO_RECURSE;
+    delete process.env.NAPKIN_DISTILL_AUTO;
     xdgCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "issue116-xdg-"));
     process.env.XDG_CACHE_HOME = xdgCacheDir;
     process.env.GIT_AUTHOR_NAME = "Napkin CI";
@@ -176,6 +263,8 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
     if (savedRecurse !== undefined)
       process.env.NAPKIN_DISTILL_NO_RECURSE = savedRecurse;
     else delete process.env.NAPKIN_DISTILL_NO_RECURSE;
+    if (savedAuto !== undefined) process.env.NAPKIN_DISTILL_AUTO = savedAuto;
+    else delete process.env.NAPKIN_DISTILL_AUTO;
     for (const [key, val] of [
       ["GIT_AUTHOR_NAME", savedGitEnv.authorName],
       ["GIT_AUTHOR_EMAIL", savedGitEnv.authorEmail],
@@ -285,5 +374,31 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
 
     await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
     expect(countWorktrees(vault)).toBe(1);
+  });
+
+  test("NAPKIN_DISTILL_AUTO=off: no interval armed, no status entry, no shutdown distill", async () => {
+    // The orchestrator case from issue #188: one `pi --mode rpc` worker per
+    // process, opted out through the environment instead of the vault config
+    // or the per-session toggle. session_start must arm nothing (the interval
+    // AND the countdown repaint), paint no status, and session_shutdown must
+    // not fall through to the final distill spawn.
+    process.env.NAPKIN_DISTILL_AUTO = "off";
+    vault = createVault(true);
+    for (const mode of ["tui", "rpc"] as const) {
+      armedIntervals.length = 0;
+      const sm = createSession(vault);
+      const { api, captured } = makeMockExtensionAPI();
+      distillExtension(api as never);
+      const { ui, setStatusCalls } = makeFakeUI();
+      const ctx = makeUICtx(sm, vault, ui, mode);
+
+      await captured.handlers.session_start({ reason: "startup" }, ctx);
+
+      expect(armedIntervals, mode).toHaveLength(0);
+      expect(setStatusCalls, mode).toEqual([]);
+
+      await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
+      expect(countWorktrees(vault), mode).toBe(0);
+    }
   });
 });

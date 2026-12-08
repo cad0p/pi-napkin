@@ -784,6 +784,10 @@ export default function (pi: ExtensionAPI) {
   // subagent and emits `session_start` / `session_shutdown` for it — and a
   // child must neither arm the interval nor spawn a distill on shutdown. Its
   // transcript already reaches the vault through the parent's tool result.
+  // A process that opted out with `NAPKIN_DISTILL_AUTO=off|0|false` (issue
+  // #188) is ineligible the same way: no interval, no shutdown distill, no
+  // status entry, and no tool_call fence (that marker is
+  // `NAPKIN_DISTILL_NO_RECURSE`, which this flag never consults).
   let autoDistillEligible = false;
   // Stale-ctx lockdown (issue #96): if a tick ever catches the stale-ctx
   // error (the session_start's ctx was invalidated without the matching
@@ -898,7 +902,11 @@ export default function (pi: ExtensionAPI) {
     // effect auto-distill needs (git init + commit, `git worktree list`
     // sweeps, the napkin CLI probe) — all of which are spawnSync calls that
     // would otherwise run once per subagent.
-    autoDistillEligible = isAutoDistillEligible(ctx);
+    //
+    // The environment is read here, once (issue #188): `NAPKIN_DISTILL_AUTO`
+    // = off|0|false turns auto-distill off for this pi process only. Manual
+    // `/distill` and `/distill-auto-this-session` never consult this flag.
+    autoDistillEligible = isAutoDistillEligible(ctx, process.env);
     if (!autoDistillEligible) {
       // A session replacement/reload in a child must not leave a stale
       // `uiRef` pointing at the previous session's UI.

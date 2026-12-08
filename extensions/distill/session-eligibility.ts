@@ -42,6 +42,24 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
  *   as "legacy, allow", which keeps the pre-#116 behavior instead of silently
  *   disabling auto-distill for that host.
  *
+ * ## Why an environment opt-out (issue #188)
+ *
+ * An orchestrator that starts one `pi --mode rpc` worker per process has no
+ * way to keep those workers from auto-distilling: an RPC session is eligible
+ * here by design (Q8, 2026-12-07). One process per worker makes the
+ * environment the right carrier, so `NAPKIN_DISTILL_AUTO=off|0|false`
+ * (case-insensitive, surrounding whitespace ignored) makes this session
+ * ineligible for auto-distill and nothing else: no interval timer, no
+ * shutdown distill, no status entry. Unset, empty and every other value
+ * change nothing.
+ *
+ * `NAPKIN_DISTILL_NO_RECURSE` is deliberately NOT reused. It marks a distill
+ * child: `isDistillChild` (./child-guard.ts) arms the tool_call fence on it,
+ * which would leave a worker unable to write or run anything but napkin, and
+ * the variable is inherited by everything the worker spawns. This opt-out
+ * arms no fence, and manual `/distill` and `/distill-auto-this-session`
+ * ignore it.
+ *
  * Known limit: a host that binds a child with an explicit non-"print" mode
  * would pass this gate. The durable fix is a pi API for session role (e.g. an
  * `isSubagent` / `sessionRole` on ExtensionContext, or a `bindExtensions`
@@ -52,11 +70,42 @@ export type AutoDistillSessionCtx = {
   mode?: ExtensionContext["mode"];
 };
 
+/** Env var that turns auto-distill off for one pi process (issue #188). */
+export const AUTO_DISTILL_ENV = "NAPKIN_DISTILL_AUTO";
+
+/** The values of `NAPKIN_DISTILL_AUTO` that mean "off", already lowercased. */
+const AUTO_DISTILL_OFF_VALUES: ReadonlySet<string> = new Set([
+  "off",
+  "0",
+  "false",
+]);
+
+/**
+ * True when `NAPKIN_DISTILL_AUTO` asks for auto-distill to stay off in this
+ * process (issue #188): `off`, `0` or `false` in any case, surrounded by
+ * whitespace or not. Unset, empty and every other value mean "unchanged".
+ *
+ * Pure on purpose — the caller hands in the environment it read, so the
+ * decision is testable without touching `process.env` and is made against
+ * one snapshot per `session_start`.
+ */
+export function isAutoDistillDisabledByEnv(env: NodeJS.ProcessEnv): boolean {
+  const raw = env[AUTO_DISTILL_ENV];
+  if (typeof raw !== "string") return false;
+  return AUTO_DISTILL_OFF_VALUES.has(raw.trim().toLowerCase());
+}
+
 /**
  * True when this session may run auto-distill: an interactive top-level
- * session, never a subagent child. Decided once, at `session_start`.
+ * session, never a subagent child, and never a process that opted out with
+ * `NAPKIN_DISTILL_AUTO=off|0|false`. Decided once, at `session_start`, from
+ * the `env` read there.
  */
-export function isAutoDistillEligible(ctx: AutoDistillSessionCtx): boolean {
+export function isAutoDistillEligible(
+  ctx: AutoDistillSessionCtx,
+  env: NodeJS.ProcessEnv,
+): boolean {
   if (!ctx.hasUI) return false;
+  if (isAutoDistillDisabledByEnv(env)) return false;
   return ctx.mode !== "print";
 }
