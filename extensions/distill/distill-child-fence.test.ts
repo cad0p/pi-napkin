@@ -153,7 +153,6 @@ describe("distill child fence — registered by the extension factory", () => {
       "timer",
       "heartbeat",
       "navigate_tree",
-      "tool_search",
       "mcp__dev-radius__search",
     ]) {
       expect(await callTool(handler, toolName, {})).toEqual({
@@ -171,6 +170,33 @@ describe("distill child fence — registered by the extension factory", () => {
         code: "return tools.bash({ command: 'napkin overview' })",
       }),
     ).toBeUndefined();
+  });
+
+  // #194: `tool_search` is the codemode harness's other top-level tool and
+  // the trial week lost 7 turns to it. It only loads deferred schemas; the
+  // schemas it draws from are not calls the child may make, so a tool it
+  // surfaces is refused when it arrives — directly or from a script.
+  test("tool_search is allowed, and what it surfaces is refused when called (#194)", async () => {
+    armChildEnv();
+    const handler = requireHandler();
+    expect(
+      await callTool(handler, "tool_search", { query: "subagent" }),
+    ).toBeUndefined();
+    expect(
+      await callTool(
+        handler,
+        "tool_search",
+        { query: "agent" },
+        "call_codemode/1",
+      ),
+    ).toBeUndefined();
+    for (const parentToolCallId of [undefined, "call_codemode/2"]) {
+      for (const toolName of ["Agent", "mcp__dev-radius__search"]) {
+        expect(
+          await callTool(handler, toolName, { prompt: "go" }, parentToolCallId),
+        ).toEqual({ block: true, reason: toolReason(toolName) });
+      }
+    }
   });
 
   test("what a codemode script calls is judged as it arrives (nested events)", async () => {

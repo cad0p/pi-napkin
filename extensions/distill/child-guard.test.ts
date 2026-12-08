@@ -103,6 +103,9 @@ interface RealRoots {
   root: string;
   worktree: string;
   vault: string;
+  /** A symlink to `vault`, for #194's "the same vault, another spelling". */
+  vaultLink: string;
+  scratch: string;
   elsewhere: string;
   home: string;
   parentCwd: string;
@@ -116,12 +119,15 @@ function realRoots(): RealRoots {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pin171-guard-"));
   const worktree = path.join(root, "worktree");
   const vault = path.join(root, "vault");
+  const vaultLink = path.join(root, "vault-link");
+  const scratch = path.join(root, "scratch");
   const elsewhere = path.join(root, "elsewhere");
   const home = path.join(root, "home");
   const parentCwd = path.join(root, "parent");
-  for (const dir of [worktree, vault, elsewhere, home, parentCwd]) {
+  for (const dir of [worktree, vault, scratch, elsewhere, home, parentCwd]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  fs.symlinkSync(vault, vaultLink);
   fs.mkdirSync(path.join(worktree, ".git"), { recursive: true });
   fs.mkdirSync(path.join(worktree, ".napkin", "distill", "bin"), {
     recursive: true,
@@ -134,6 +140,8 @@ function realRoots(): RealRoots {
     root,
     worktree,
     vault,
+    vaultLink,
+    scratch,
     elsewhere,
     home,
     parentCwd,
@@ -232,6 +240,7 @@ describe("tool allow-list — S1", () => {
     "edit",
     "bash",
     "codemode",
+    "tool_search",
     "kb_search",
     "kb_read",
     "kb_outline",
@@ -248,7 +257,6 @@ describe("tool allow-list — S1", () => {
     "timer",
     "heartbeat",
     "navigate_tree",
-    "tool_search",
     "mcp__dev-radius__search",
   ]) {
     test("refuses " + name + " with the fence reason", () => {
@@ -269,6 +277,36 @@ describe("tool allow-list — S1", () => {
       });
     });
   }
+
+  // #194: the trial week lost 7 turns to a refused `tool_search`, the
+  // other top-level tool of a codemode harness. It only loads deferred
+  // schemas: the set it draws from is not a set the child may call, and
+  // every tool it surfaces is judged here when its own call arrives (the
+  // nested, pi-shaped cases live in `distill-child-fence.test.ts`).
+  test("allows tool_search but not the tools it would surface (#194)", () => {
+    expect(
+      evaluateDistillChildToolCall(
+        { toolName: "tool_search", input: { query: "subagent" } },
+        { cwd: PARENT_CWD },
+        FENCE,
+      ),
+    ).toBeUndefined();
+    for (const toolName of [
+      "Agent",
+      "SendMessage",
+      "mcp__dev-radius__search",
+      "timer",
+    ]) {
+      expect(isDistillChildToolAllowed(toolName)).toBe(false);
+      expect(
+        evaluateDistillChildToolCall(
+          { toolName, input: { prompt: "go" } },
+          { cwd: PARENT_CWD },
+          FENCE,
+        )?.block,
+      ).toBe(true);
+    }
+  });
 
   test("allows the outer codemode call (the harness's only top-level tool)", () => {
     expect(
@@ -1698,7 +1736,7 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     expect(missing).toEqual([]);
   });
 
-  test("--vault and the vault's own state are still refused in ops mode", () => {
+  test("another vault and the vault's own state are still refused in ops mode", () => {
     for (const command of [
       "napkin overview --vault /other/vault",
       "napkin update",
@@ -1707,6 +1745,159 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     ]) {
       expect(opsBlockReason(command), command).toBeDefined();
     }
+  });
+});
+
+// #194: `.napkin/distill/errors/child-refusals.log` recorded 19
+// `napkin --vault <the run's own vault>` refusals on 2026-12-07/08 — the
+// model passes it because the parent session's own napkin calls carry it.
+// The flag is allowed only when its value canonicalises to this run's
+// `vaultRoot`, in both modes (parity), so no other vault is reachable.
+describe("#194 — `--vault` names this run's own vault, and only it", () => {
+  function opsFenceOn(roots: RealRoots): DistillChildFence {
+    return { mode: "ops", writableRoot: roots.scratch, vaultRoot: roots.vault };
+  }
+
+  test("the shapes the trial week refused are allowed in ops mode", () => {
+    const roots = realRoots();
+    const fence = opsFenceOn(roots);
+    for (const command of [
+      "napkin --vault " + roots.vault + " daily path",
+      "napkin daily path --vault " + roots.vault,
+      "napkin search 'distill fence' --vault " + roots.vault,
+      "napkin --vault=" + roots.vault + " daily path",
+      "napkin file list --folder open-source --vault " + roots.vault,
+      "napkin land --status --vault " + roots.vault,
+      "napkin --vault " + roots.vault + " search x --vault " + roots.vault,
+      "napkin --vault=" +
+        roots.vault +
+        " --vault=" +
+        roots.vault +
+        " daily path",
+      "cd " + roots.vault + " && napkin --vault " + roots.vault + " daily read",
+    ]) {
+      expect(
+        opsBlockReason(command, fence, roots.parentCwd),
+        command,
+      ).toBeUndefined();
+    }
+  });
+
+  test("the same vault through a symlink is allowed: the path is canonicalised", () => {
+    const roots = realRoots();
+    const fence = opsFenceOn(roots);
+    for (const command of [
+      "napkin --vault " + roots.vaultLink + " daily path",
+      "napkin --vault " + roots.vault + "/ daily path",
+    ]) {
+      expect(
+        opsBlockReason(command, fence, roots.parentCwd),
+        command,
+      ).toBeUndefined();
+    }
+    // And the other way round: the fence names the link (napkin's own
+    // resolution may report the symlinked vault, #193), the child the
+    // canonical path.
+    expect(
+      opsBlockReason(
+        "napkin --vault " + roots.vault + " daily path",
+        {
+          mode: "ops",
+          writableRoot: roots.scratch,
+          vaultRoot: roots.vaultLink,
+        },
+        roots.parentCwd,
+      ),
+    ).toBeUndefined();
+  });
+
+  test("worktree mode allows it too, for parity", () => {
+    const roots = realRoots();
+    for (const command of [
+      "napkin --vault " + roots.vault + " overview",
+      "napkin append open-source/a.md --content x --vault " + roots.vault,
+      "napkin overview --vault=" + roots.vault,
+    ]) {
+      expect(
+        blockReason(command, roots.fence, roots.parentCwd),
+        command,
+      ).toBeUndefined();
+    }
+  });
+
+  test("another vault, a symlink out, a subdirectory, a missing path and no value stay refused", () => {
+    const roots = realRoots();
+    const fence = opsFenceOn(roots);
+    for (const command of [
+      "napkin --vault /other/vault daily path",
+      "napkin --vault=/other/vault daily path",
+      "napkin daily path --vault /other/vault",
+      "napkin --vault " + roots.elsewhere + " daily path",
+      // A symlink that points at ANOTHER vault: the canonical path decides.
+      "napkin --vault " + path.join(roots.worktree, "link") + " daily path",
+      // Inside this run's vault but not its root.
+      "napkin --vault " + path.join(roots.vault, "daily") + " daily path",
+      // Not there at all, so it cannot name the vault.
+      "napkin --vault " + path.join(roots.root, "missing") + " daily path",
+      "napkin --vault ../x daily path",
+      "napkin --vault .. daily path",
+      // No value, or an empty one.
+      "napkin daily path --vault",
+      "napkin --vault daily path",
+      "napkin --vault= daily path",
+      "napkin --vault '' daily path",
+      // A second, foreign occurrence beside an allowed one.
+      "napkin --vault " + roots.vault + " --vault /other/vault daily path",
+    ]) {
+      const reason = opsBlockReason(command, fence, roots.parentCwd);
+      expect(reason, command).toBeDefined();
+      expect(reason, command).toContain("opens another vault");
+    }
+    // The refusal names the value the child passed, so the next trial week
+    // reads why this one was refused and not only that it was.
+    expect(
+      opsBlockReason(
+        "napkin daily path --vault /other/vault",
+        fence,
+        roots.parentCwd,
+      ),
+    ).toContain("`napkin --vault /other/vault`");
+  });
+
+  test("a fence with no vault named refuses every --vault (tmpdir mode)", () => {
+    const roots = realRoots();
+    const fence: DistillChildFence = {
+      mode: "worktree",
+      writableRoot: roots.vault,
+    };
+    expect(
+      blockReason(
+        "napkin overview --vault " + roots.vault,
+        fence,
+        roots.parentCwd,
+      ),
+    ).toContain("opens another vault");
+  });
+
+  test("the stripped value does not carry an operand past the belts", () => {
+    const roots = realRoots();
+    const fence = opsFenceOn(roots);
+    const leading = "napkin --vault " + roots.vault + " ";
+    expect(
+      opsBlockReason(leading + "read /etc/passwd", fence, roots.parentCwd),
+    ).toContain("is absolute");
+    expect(
+      opsBlockReason(leading + "read ../../etc/passwd", fence, roots.parentCwd),
+    ).toContain("climbs out");
+    expect(
+      opsBlockReason(leading + "daily append x", fence, roots.parentCwd),
+    ).toContain("only writer is `napkin land`");
+    expect(
+      opsBlockReason(leading + "file move a b", fence, roots.parentCwd),
+    ).toContain("only writer is `napkin land`");
+    expect(
+      opsBlockReason(leading + "update", fence, roots.parentCwd),
+    ).toContain("rewrites the vault's own state");
   });
 });
 
