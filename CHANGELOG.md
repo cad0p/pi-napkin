@@ -2,6 +2,69 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- *(napkin-context)* Bump @cad0p/napkin to 0.14.0-20261119.6, reuse vault walks for 5 s in kb_search (closes #130) ([#131](https://github.com/cad0p/pi-napkin/pull/131))
+- *(napkin-context)* Build the vault overview in a worker thread (closes #132) ([#133](https://github.com/cad0p/pi-napkin/pull/133))
+- *(distill)* Ops pipeline by default — scratch dir and napkin land, no worktree (closes #176)
+- *(distill)* A session claim confirmed by the vault, and a per-vault cap (closes #182)
+- *(napkin-context)* Kb_search runs napkin's async search, napkin 0.14.0-20261208.2 (closes #187) ([#190](https://github.com/cad0p/pi-napkin/pull/190))
+- *(distill)* Refuse auto-distill in a session that records a subagents:role entry (closes #186) ([#191](https://github.com/cad0p/pi-napkin/pull/191))
+
+### 🐛 Bug Fixes
+
+- *(distill)* Past-tense overlap-notice wording (closes #104)
+- *(distill)* Preflight the napkin CLI and surface a repair notice when missing (closes #109)
+- *(package)* Ship CHANGELOG.md so Pi shows Extension Updates (closes #114)
+- *(napkin-context)* Skip the overview when the session has one; build it in the background, never trigger a turn (closes #126)
+- *(napkin-context)* Build the vault overview in a child process (closes #139) ([#140](https://github.com/cad0p/pi-napkin/pull/140))
+- *(napkin-context)* No in-thread overview build after the child fails or times out (closes #161) ([#162](https://github.com/cad0p/pi-napkin/pull/162))
+- *(distill)* Auto-distill only in the top-level session, never in subagent sessions (closes #116) ([#163](https://github.com/cad0p/pi-napkin/pull/163))
+- *(distill)* Sweep finished merged worktrees at spawn and close the never-spawned leak (closes #166)
+- *(distill)* Integrate against origin inside the worktree + two-commit session autocommit ([#170](https://github.com/cad0p/pi-napkin/pull/170))
+- *(distill)* Non-blocking distill spawn (closes #173)
+- *(distill)* A distill child cannot act as the session it distills (closes #111)
+- *(distill)* Fence allows a pipeline inside && / || and napkin <cmd> --help; ops prompt names napkin as the only executable (closes #180)
+- *(distill)* Fence allows napkin read-only file and daily path/read subcommands (closes #183)
+- *(distill)* NAPKIN_DISTILL_AUTO=off turns auto-distill off for one pi process (closes #188)
+- *(distill)* Ops prompt names the previous boundary by timestamp and the user message it follows (closes #195) ([#198](https://github.com/cad0p/pi-napkin/pull/198))
+- *(distill)* Fence allows napkin --vault <the run's own vault> (ops mode) and tool_search (closes #194) ([#197](https://github.com/cad0p/pi-napkin/pull/197))
+- *(distill)* Prune the errors dir after 14 days, rotate child-refusals.log, and keep tests out of the real cache root (closes #196) ([#199](https://github.com/cad0p/pi-napkin/pull/199))
+- *(napkin-context)* Set the vault mandate as a system prompt section, not a forced prompt (closes #209) ([#210](https://github.com/cad0p/pi-napkin/pull/210))
+
+### 💼 Other
+
+- Bump @cad0p/napkin to 0.14.0-20261119.9 (closes #134) ([#136](https://github.com/cad0p/pi-napkin/pull/136))
+- Bump @cad0p/napkin to 0.14.0-20261119.11 (closes #137) ([#138](https://github.com/cad0p/pi-napkin/pull/138))
+- Bump @cad0p/napkin to 0.14.0-20261119.12 (closes #141) ([#142](https://github.com/cad0p/pi-napkin/pull/142))
+- Bump @cad0p/napkin to 0.14.0-20261119.13 (closes #143) ([#144](https://github.com/cad0p/pi-napkin/pull/144))
+- Bump @cad0p/napkin to 0.14.0-20261119.14 (closes #145) ([#146](https://github.com/cad0p/pi-napkin/pull/146))
+- Bump @cad0p/napkin to 0.14.0-20261120.2, folder-term rows and content ignore fingerprint (closes #153) ([#154](https://github.com/cad0p/pi-napkin/pull/154))
+- Bump @cad0p/napkin to 0.14.0-20261120.3, cold batch build (closes #157) ([#158](https://github.com/cad0p/pi-napkin/pull/158))
+- Bump @cad0p/napkin to 0.14.0-20261120.4, frontmatter without gray-matter's cache (closes #159) ([#160](https://github.com/cad0p/pi-napkin/pull/160))
+- Bump @cad0p/napkin to 0.14.0-20261208.4 (land: symlinked vault, clean filters) (closes #192) ([#193](https://github.com/cad0p/pi-napkin/pull/193))
+- Bump @cad0p/napkin to 0.14.0-20261208.6, FTS5 search store behind search.engine (closes #200) ([#201](https://github.com/cad0p/pi-napkin/pull/201))
+- Bump @cad0p/napkin to 0.14.0-20261208.9 (per-directory freshness walk, napkin #148) (closes #204)
+- Bump @cad0p/napkin to 0.14.0-20261208.10 (FTS build lock published with its owner, napkin #159) (closes #206)
+
+### ⚡ Performance
+
+- *(napkin-context)* Fork the overview child with a 4 MB young generation (closes #147) ([#148](https://github.com/cad0p/pi-napkin/pull/148))
+- *(napkin-context, distill)* Resolve the vault through @cad0p/napkin/vault and load the SDK lazily, outside jiti (closes #149) ([#150](https://github.com/cad0p/pi-napkin/pull/150))
+- *(napkin-context)* Build the overview in the child through @cad0p/napkin/overview (closes #151) ([#152](https://github.com/cad0p/pi-napkin/pull/152))
+- *(napkin-context)* Fork the overview child with a 2 MB young generation and one malloc arena (closes #155) ([#156](https://github.com/cad0p/pi-napkin/pull/156))
+
+### 🧪 Testing
+
+- *(distill)* Assert the spawn path's session reads structurally, not by wall clock (closes #202) ([#203](https://github.com/cad0p/pi-napkin/pull/203))
+
+
 ## [0.7.3] - 2026-08-24
 
 <!-- USER-EDITABLE SECTION START -->
