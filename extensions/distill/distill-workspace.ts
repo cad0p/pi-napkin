@@ -1232,7 +1232,7 @@ export function createDistillWorkspace(
 
   // parentCwd is load-bearing for prompt-cache parity (POST-R6-CACHE):
   // pi is spawned at parentCwd so the session-fork header and the
-  // resulting system prompt's `Current working directory:` line stay
+  // resulting system prompt's `<cwd>` section stay
   // byte-identical to the parent's. A relative path or a stale path
   // that doesn't exist would silently degrade to the wrapper's
   // `cd $PARENT_CWD || exit 1` graceful failure (UI-silent, error log

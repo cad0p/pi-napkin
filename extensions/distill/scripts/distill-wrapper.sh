@@ -42,7 +42,7 @@
 #                    or a HEAD-ref lookup so the wrapper doesn't hardcode `main`.
 #   <parentCwd>      REQUIRED. Absolute path of the parent pi session's cwd.
 #                    Pi is spawned at this cwd so the system prompt's
-#                    `Current working directory:` line is byte-identical
+#                    `<cwd>` section is byte-identical
 #                    to the parent's, preserving prompt-cache hits. Vault
 #                    writes are still routed to the worktree via the
 #                    napkin shim installed at
@@ -372,8 +372,8 @@ fi
 # populate the shared variables").
 if [ "$DISTILL_MODE" = "A" ]; then
 # parentCwd (arg 9) is required since POST-R6-CACHE: pi spawns at
-# parentCwd to keep the system prompt's `Current working directory:`
-# line byte-identical to the parent's, preserving prompt-cache hits.
+# parentCwd to keep the system prompt's `<cwd>` section
+# byte-identical to the parent's, preserving prompt-cache hits.
 # Falling back silently to $WORKTREE (pre-R7) re-introduces the cache
 # regression with no observable signal — hard-fail instead so any
 # out-of-tree caller surfaces the contract violation immediately.
@@ -1782,7 +1782,7 @@ fi
 # --- Install per-distill napkin shim that auto-routes to the worktree -------
 #
 # Pi runs at PARENT_CWD (not the worktree) to keep the system prompt's
-# `Current working directory:` line byte-identical to the parent's,
+# `<cwd>` section byte-identical to the parent's,
 # preserving prompt-cache hits across the spawn boundary. That means
 # napkin's cwd-based vault walk-up resolves to the *parent's* vault
 # (typically the same one we want, but the writes need to land in the
