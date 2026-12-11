@@ -36,6 +36,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Ops prompt names the previous boundary by timestamp and the user message it follows (closes #195) ([#198](https://github.com/cad0p/pi-napkin/pull/198))
 - *(distill)* Fence allows napkin --vault <the run's own vault> (ops mode) and tool_search (closes #194) ([#197](https://github.com/cad0p/pi-napkin/pull/197))
 - *(distill)* Prune the errors dir after 14 days, rotate child-refusals.log, and keep tests out of the real cache root (closes #196) ([#199](https://github.com/cad0p/pi-napkin/pull/199))
+- *(napkin-context)* Set the vault mandate as a system prompt section, not a forced prompt (closes #209) ([#210](https://github.com/cad0p/pi-napkin/pull/210))
 
 ### 💼 Other
 
