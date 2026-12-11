@@ -84,7 +84,7 @@
     "unbash": "^4.0.11"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.74.0",
+    "@earendil-works/pi-coding-agent": ">=0.86.0",
     "@earendil-works/pi-tui": ">=0.74.0",
     "@sinclair/typebox": "^0.34.49"
   },

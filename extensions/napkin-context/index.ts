@@ -719,13 +719,14 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("before_agent_start", async (event) => {
-    if (!hasVault || !vaultRoot) return {};
-    return {
-      systemPrompt:
-        event.systemPrompt +
-        `\n\nA napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.`,
-    };
+  // A section, not a returned `systemPrompt`: a returned prompt forces the
+  // whole prompt for the run and drops the sections that later extensions
+  // write, pi's built-in codemode section included. Custom sections render
+  // after project_context and skills, so the mandate still outranks a repo's
+  // AGENTS.md.
+  pi.on("before_agent_start", (event) => {
+    if (!hasVault || !vaultRoot) return;
+    event.systemPromptOptions.sections.napkin = `A napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.`;
   });
 
   // ── Tools ───────────────────────────────────────────────────────

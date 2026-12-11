@@ -1101,6 +1101,9 @@ describe("vault overview (session context)", () => {
 });
 
 describe("before_agent_start (system prompt mandate)", () => {
+  const mandate = (vault: string) =>
+    `A napkin obsidian vault with the user context is available at ${vault}. Before answering, you must consult it via kb_search.`;
+
   // session_start and before_agent_start must come from the SAME
   // loadExtension() call — hasVault/vaultRoot live in the extension
   // closure and only session_start sets them. Run session_start first,
@@ -1109,6 +1112,7 @@ describe("before_agent_start (system prompt mandate)", () => {
     injected: string[];
     calls: number;
     res: unknown;
+    sections: Record<string, string>;
   }> {
     const { handlers } = loadExtension();
     const injected: string[] = [];
@@ -1133,44 +1137,41 @@ describe("before_agent_start (system prompt mandate)", () => {
     await sessionStart(undefined, ctx as never);
     // before_agent_start runs while the deferred overview build is still
     // pending, proving the mandate no longer waits for the overview.
+    const sections: Record<string, string> = {};
     const res = await beforeAgentStart(
-      { systemPrompt: "base prompt", systemPromptOptions: {} },
+      { systemPrompt: "base prompt", systemPromptOptions: { sections } },
       undefined as never,
     );
     await flushBackgroundWork();
-    return { injected, calls, res };
+    return { injected, calls, res, sections };
   }
 
-  test("appends the vault mandate to the system prompt when a vault is present", async () => {
+  test("sets the vault mandate as a napkin section when a vault is present", async () => {
     const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
 
-    const { calls, res } = await runMandate(vault);
+    const { calls, res, sections } = await runMandate(vault);
 
     expect(calls).toBe(1);
     // vault.contentPath === the fixture dir (proven here via the mandate
     // string); the root does not depend on the overview build.
-    expect(res).toEqual({
-      systemPrompt:
-        "base prompt\n\nA napkin obsidian vault with the user context is available at " +
-        `${vault}. Before answering, you must consult it via kb_search.`,
-    });
+    expect(sections).toEqual({ napkin: mandate(vault) });
+    // Never a returned systemPrompt: that forces the whole prompt and drops
+    // the sections later extensions write (pi's codemode section).
+    expect(res).toBeUndefined();
   });
 
   test("empty vault: no overview injected, but the mandate is still set", async () => {
     const vault = makeVault({});
 
-    const { injected, calls, res } = await runMandate(vault);
+    const { injected, calls, res, sections } = await runMandate(vault);
 
     expect(calls).toBe(0);
     expect(injected).toEqual([]);
     // Vault presence now comes from resolution, not from a non-empty
     // overview, so the first prompt knows the vault even on a fresh/empty
     // vault.
-    expect(res).toEqual({
-      systemPrompt:
-        "base prompt\n\nA napkin obsidian vault with the user context is available at " +
-        `${vault}. Before answering, you must consult it via kb_search.`,
-    });
+    expect(sections).toEqual({ napkin: mandate(vault) });
+    expect(res).toBeUndefined();
   });
 });
 
