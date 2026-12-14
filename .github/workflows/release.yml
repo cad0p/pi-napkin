@@ -21,6 +21,26 @@ jobs:
         with:
           skip_release: ${{ github.ref != 'refs/heads/main' }}
 
+  # The piercloud halves (piercloud.json, durable/, bb/) as one archive on the
+  # same tag, for a piercloud slice to pin (docs/piercloud.md).
+  piercloud:
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.release.outputs.version }}
+        run: |
+          git fetch --tags --force
+          scripts/piercloud-pack.sh "$TAG" .
+          gh release upload "$TAG" pi-napkin-*-piercloud.tar.gz pi-napkin-*-piercloud.tar.gz.sha256 --clobber
+
   publish:
     needs: release
     if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
