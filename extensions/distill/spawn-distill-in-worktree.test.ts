@@ -316,6 +316,45 @@ describe("spawnDistillInWorktree (unit, mocked spawn)", () => {
     expect(state.model).toBe("anthropic/claude-sonnet-4-5");
   });
 
+  test("records the child's own session name when the parent is named (#223)", () => {
+    // The fork inherits the parent's session_info entry, so the child would
+    // otherwise be listed under the parent's name. The run-state carries the
+    // suffixed child name; the helper emits it and the wrapper hands it to
+    // `pi --name` (ops-pipeline.test.ts proves that half).
+    const { spawnFn, calls } = makeMockSpawn();
+    const result = spawnDistillInWorktree({
+      vault,
+      sessionFile,
+      parentCwd: sessionDir,
+      maxDurationSecs: 600,
+      parentSessionName: "tenant-day-mode",
+      spawnFn,
+    });
+    workspaces.push(result.workspace);
+
+    const state = JSON.parse(fs.readFileSync(calls[0].args[2], "utf-8"));
+    expect(state.distillSessionName).toBe("tenant-day-mode-distill");
+  });
+
+  test("writes no child session name for an unnamed parent (#223)", () => {
+    // Unnamed stays exactly as before: no field, no --name, the child keeps
+    // whatever the fork carries.
+    const { spawnFn, calls } = makeMockSpawn();
+    const result = spawnDistillInWorktree({
+      vault,
+      sessionFile,
+      parentCwd: sessionDir,
+      maxDurationSecs: 600,
+      parentSessionName: "   ",
+      spawnFn,
+    });
+    workspaces.push(result.workspace);
+
+    const state = JSON.parse(fs.readFileSync(calls[0].args[2], "utf-8"));
+    expect(state.distillSessionName).toBeUndefined();
+    expect("distillSessionName" in state).toBe(false);
+  });
+
   test("ensures errorDir exists on disk before spawning", () => {
     const { spawnFn, calls } = makeMockSpawn();
     const result = spawnDistillInWorktree({

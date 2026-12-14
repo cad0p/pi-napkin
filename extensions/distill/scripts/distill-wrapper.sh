@@ -69,6 +69,15 @@
 #                    function that built <worktree>'s parent dir), so the
 #                    two sides stay in sync. Required: the wrapper hard-fails
 #                    at startup if absent or empty.
+#   <distillSessionName> Optional. The distill child's own session name
+#                    (`<parent name>-distill`), handed to the child as
+#                    `pi --name` in mode A. In mode B the helper emits it
+#                    from the run-state record (DISTILL_SESSION_NAME) and
+#                    this positional is absent. Empty/absent means "pass no
+#                    --name", the pre-#223 behaviour: the session fork
+#                    inherits the parent's name entry, so a named parent's
+#                    run is listed as a second copy of the interactive
+#                    session (issue #223).
 #
 # Lifecycle (happy path, PR #12):
 #   1. install napkin shim at <worktree>/.napkin/distill/bin/napkin and
@@ -76,7 +85,8 @@
 #   2. cd <parentCwd>                            (cache parity — keeps pi's
 #                                                 system prompt cwd line
 #                                                 byte-identical to parent's)
-#   3. timeout <maxDurationSecs> pi --session <sessionFork> -p <prompt>
+#   3. timeout <maxDurationSecs> pi --session <sessionFork>
+#      [--name <distillSessionName>] -p <prompt>
 #                                                (single agent task: produces
 #                                                 content, runs git merge into
 #                                                 distill branch, squashes to
@@ -168,7 +178,7 @@ set -uo pipefail
 #   Mode A (positional, pre-#173 contract — the integration tests pin it):
 #     distill-wrapper.sh <vault> <worktree> <branch> <sessionFork> <prompt>
 #       <errorDir> [<model>] [<defaultBranch>] [<parentCwd>] [<maxDurationSecs>]
-#       [<expectedCacheRoot>]
+#       [<expectedCacheRoot>] [<distillSessionName>]
 #   Mode B (request file, production since #173):
 #     distill-wrapper.sh --request <stateFile> <errorDir> <cacheRoot>
 #
@@ -232,6 +242,8 @@ MODEL="${MODEL:-}"
 PARENT_CWD="${PARENT_CWD:-}"
 MAX_DURATION_SECS="${MAX_DURATION_SECS:-}"
 EXPECTED_CACHE_ROOT="${EXPECTED_CACHE_ROOT:-}"
+# #223: the child's own session name. Absent/empty means no `pi --name`.
+DISTILL_SESSION_NAME="${DISTILL_SESSION_NAME:-}"
 # #176: the pipeline and the ops run's pins, emitted by the helper in mode
 # B. Mode A (positional) is always the worktree pipeline.
 PIPELINE="${PIPELINE:-worktree}"
@@ -359,6 +371,9 @@ else
   # SEC-2 / CORR-3: explicit cache root the worktree must live under.
   # Required: validated below after the lower-numbered positional args.
   EXPECTED_CACHE_ROOT="${11:-}"
+  # #223: optional, so mode A callers that predate it stay valid. Mode B
+  # supplies the same variable through the helper's --emit-env.
+  DISTILL_SESSION_NAME="${12:-}"
 fi
 # Treat empty string as "use fallback", not "literal empty branch name".
 # `:-{}` because `set -u` makes a bare "$DEFAULT_BRANCH" fatal in mode B,
@@ -1621,6 +1636,13 @@ if [ "$PIPELINE" = "ops" ]; then
   if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
     PI_BIN="${NAPKIN_DISTILL_PI_BIN:-pi}"
     pi_args=(--session "$SESSION_FORK")
+    # #223: the fork inherited the parent's session_info entry, so a named
+    # parent's run is otherwise listed as a second copy of the interactive
+    # session. `--name` appends a new session_info entry, which is what
+    # getSessionName() resolves. Unnamed parents pass nothing.
+    if [ -n "${DISTILL_SESSION_NAME:-}" ]; then
+      pi_args+=(--name "$DISTILL_SESSION_NAME")
+    fi
     if [ -n "$MODEL" ]; then
       pi_args+=(--model "$MODEL")
     fi
@@ -1956,6 +1978,12 @@ AGENT_RC=0
 if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
   PI_BIN="${NAPKIN_DISTILL_PI_BIN:-pi}"
   pi_args=(--session "$SESSION_FORK")
+  # #223: same contract as the ops spawn above — name the child
+  # `<parent>-distill` when the parent session is named, pass nothing when
+  # it is not.
+  if [ -n "${DISTILL_SESSION_NAME:-}" ]; then
+    pi_args+=(--name "$DISTILL_SESSION_NAME")
+  fi
   if [ -n "$MODEL" ]; then
     pi_args+=(--model "$MODEL")
   fi

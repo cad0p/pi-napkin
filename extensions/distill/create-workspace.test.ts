@@ -138,6 +138,7 @@ function queueDistillRequest(
   sessionFile: string,
   parentCwd: string,
   pipeline: "ops" | "worktree" = "worktree",
+  extra: { parentSessionName?: string } = {},
 ): {
   stateFile: string;
   branchName: string;
@@ -153,6 +154,7 @@ function queueDistillRequest(
     pipeline,
     // The parent's leaf: an ops run without one is refused (adversarial F5).
     throughEntryId: lastEntryIdOf(sessionFile),
+    ...extra,
   });
   return {
     stateFile: runStatePath(
@@ -684,6 +686,9 @@ describe("create-workspace build helper, ops pipeline (#176)", () => {
       }
     }
     const ids = sessionEntryIds(sessionFile);
+    // #223: an unnamed parent emits an empty name, so the wrapper's
+    // `set -u` read stays defined and no --name is built.
+    expect(pairs.get("DISTILL_SESSION_NAME")).toBe("");
     expect(pairs.get("PIPELINE")).toBe("ops");
     expect(pairs.get("RUN_ID")).toBe(req.branchName.slice("distill/".length));
     expect(pairs.get("THROUGH_ENTRY_ID")).toBe(ids[ids.length - 1]);
@@ -695,5 +700,23 @@ describe("create-workspace build helper, ops pipeline (#176)", () => {
     });
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("--ops");
+  }, 60_000);
+
+  test("emit-env carries the child's own session name for a named parent (#223)", () => {
+    // The name is decided by the parent (distillSessionName) and travels in
+    // the record, so the helper never re-derives it from a session file the
+    // child could have rewritten.
+    const req = queueDistillRequest(vault, sessionFile, sessionDir, "ops", {
+      parentSessionName: "tenant-day-mode",
+    });
+    expect(runBuildHelper(req.stateFile).status).toBe(0);
+    const env = spawnSync(TSX_BIN, [HELPER_TS, "--emit-env", req.stateFile], {
+      encoding: "utf-8",
+      timeout: 60_000,
+    });
+    expect(env.status).toBe(0);
+    expect(env.stdout).toContain(
+      "DISTILL_SESSION_NAME='tenant-day-mode-distill'",
+    );
   }, 60_000);
 });

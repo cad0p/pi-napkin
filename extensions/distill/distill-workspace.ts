@@ -32,6 +32,10 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { findVault, NAPKIN_MARKER } from "@cad0p/napkin/vault";
 import { resolveMaxParallel } from "./distill-limits";
+import {
+  distillSessionName,
+  isUsableSessionName,
+} from "./distill-session-name";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 import { forkSessionPrefix } from "./session-fork";
 
@@ -351,6 +355,16 @@ export interface DistillRunState {
   maxParallel?: number;
   /** ISO-8601 when the helper started waiting for a queue slot. */
   waitingAt?: string;
+  /**
+   * The distill child's OWN session name (`<parent name>-distill`, see
+   * `distillSessionName`), set only when the parent session is named. The
+   * fork inherits the parent's `session_info` entry, so without this the
+   * child is listed under the parent's name — a second copy of the
+   * interactive session (issue #223). The wrapper passes it to the child as
+   * `pi --name`. Absent on unnamed parents (pre-#223 behaviour) and on
+   * records written before the field existed.
+   */
+  distillSessionName?: string;
 }
 
 /**
@@ -575,6 +589,14 @@ export function validateRunState(state: DistillRunState): string[] {
       (typeof state.waitingAt === "string" &&
         !Number.isNaN(Date.parse(state.waitingAt))),
     `waitingAt must be an ISO-8601 timestamp`,
+  );
+  // The child's name reaches argv as `pi --name <value>` and the wrapper's
+  // environment through emit-env, so a record must never hand it something
+  // the writer would not: a non-empty, single-line string (issue #223).
+  need(
+    state.distillSessionName === undefined ||
+      isUsableSessionName(state.distillSessionName),
+    `distillSessionName must be a non-empty single-line string`,
   );
   // `queuedAt` gates the decision-time filter on session writes: an
   // unparseable value silently turns that filter off, so a wrote-after-the-
@@ -2624,6 +2646,14 @@ export interface SpawnDistillOptions {
    */
   maxParallel?: number;
   /**
+   * The parent pi session's display name (`pi.getSessionName()`), when it
+   * has one. The run-state records `<name>-distill` as the child's own
+   * name (issue #223) so the child is distinguishable from the interactive
+   * session it was forked from. Undefined/blank leaves the child unnamed,
+   * exactly as before.
+   */
+  parentSessionName?: string;
+  /**
    * Override for the `spawn` function — wired by unit tests to capture calls
    * without actually starting processes. Defaults to the node:child_process
    * export at module load time.
@@ -2771,6 +2801,10 @@ export function spawnDistillInWorktree(
   }
 
   const parentSessionId = readSessionId(sessionFile);
+  // The child's own name: `<parent name>-distill` when the parent is named,
+  // nothing otherwise (issue #223). Resolved once, here, so the record, the
+  // helper's emit-env and the wrapper all carry the same bytes.
+  const childSessionName = distillSessionName(opts.parentSessionName);
 
   // Error dir lives on the MAIN vault (not in the worktree — worktrees are
   // removed on cleanup, which would lose the logs). Passed to the wrapper
@@ -2818,6 +2852,9 @@ export function spawnDistillInWorktree(
     // a raw caller value must never write a record every run then dies on
     // (PR #185 review, F6).
     maxParallel: resolveMaxParallel(opts.maxParallel),
+    // Sanitized HERE, at the write site, for the same reason: the wrapper
+    // hands this straight to `pi --name` and emit-env (issue #223).
+    ...(childSessionName ? { distillSessionName: childSessionName } : {}),
   };
   try {
     // 0700: the cache root holds session-content copies (prefix, fork,
