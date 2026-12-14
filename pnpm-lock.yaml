@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@cad0p/napkin':
-        specifier: 0.14.0-20261208.10
-        version: 0.14.0-20261208.10
+        specifier: 0.14.0-20261214.0
+        version: 0.14.0-20261214.0
       '@cad0p/unbash-walker':
         specifier: 0.1.0-20260904.0
         version: 0.1.0-20260904.0
@@ -201,8 +201,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@cad0p/napkin@0.14.0-20261208.10':
-    resolution: {integrity: sha512-4pAnkzAjlhM9HRd8oDT1q8bWofyv7cEh7j2IUKEPExuHtor6cf/+DQwzjIqK20wcD6qVOdjaxcaigHTUvxwHvA==}
+  '@cad0p/napkin@0.14.0-20261214.0':
+    resolution: {integrity: sha512-DmrnWSgVtpTPc7eFpP3fEdP7+MrcH0rERc6asy7qhJwbYRMHGo9an4vzIkN2aWDpOzusDWtTnip55ykMZn+uwQ==}
     engines: {node: '>=22.16'}
     hasBin: true
 
@@ -992,10 +992,6 @@ packages:
     resolution: {integrity: sha512-ag87y7cJJ9/3+GxFr8Oy4O5faDsGRGnBGsJj/YjOSsSx/5eadKLYTMPlzuR6obgoCDDm0abAAZitXXQkMOPSpA==}
     engines: {node: '>= 20'}
 
-  ignore@7.0.6:
-    resolution: {integrity: sha512-BAg6QkE8W+TuQLrrw0Ugr7HegXduRuuj8/ti2kSOc+jz1dmx8/WNcjr6XGnq5YpDWxFwwaavqD0+jIUOKelTsw==}
-    engines: {node: '>= 4'}
-
   ignore@7.0.8:
     resolution: {integrity: sha512-YYNsSlXBjMk92SKnkwvB5LOVSa6OznlFUGcsvrFgNJbJCd0M1XKeFVRc8ZByeCqz32FivYNHJVooLmdqrmvp/Q==}
     engines: {node: '>= 4'}
@@ -1599,12 +1595,12 @@ snapshots:
   '@biomejs/cli-win32-x64@2.5.4':
     optional: true
 
-  '@cad0p/napkin@0.14.0-20261208.10':
+  '@cad0p/napkin@0.14.0-20261214.0':
     dependencies:
       chalk: 5.6.2
       commander: 14.0.3
       gray-matter: 4.0.3
-      ignore: 7.0.6
+      ignore: 7.0.8
       jexl: 2.3.0
       js-yaml: 4.3.0
       minisearch: 7.2.0
@@ -2298,8 +2294,6 @@ snapshots:
     transitivePeerDependencies:
       - kerberos
       - supports-color
-
-  ignore@7.0.6: {}
 
   ignore@7.0.8: {}
 
