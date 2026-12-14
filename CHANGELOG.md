@@ -38,6 +38,8 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Fence allows napkin --vault <the run's own vault> (ops mode) and tool_search (closes #194) ([#197](https://github.com/cad0p/pi-napkin/pull/197))
 - *(distill)* Prune the errors dir after 14 days, rotate child-refusals.log, and keep tests out of the real cache root (closes #196) ([#199](https://github.com/cad0p/pi-napkin/pull/199))
 - *(napkin-context)* Set the vault mandate as a system prompt section, not a forced prompt (closes #209) ([#210](https://github.com/cad0p/pi-napkin/pull/210))
+- *(piercloud)* The release signs the archive (Ed25519 .sig, public half in docs/piercloud.pub.pem) (closes #217)
+- *(piercloud)* The release public key lives at the root (piercloud-release.pub), so this merge cuts the first signed archive (closes #219)
 
 ### 💼 Other
 
@@ -65,6 +67,10 @@ All notable changes to this project will be documented in this file.
 ### 🧪 Testing
 
 - *(distill)* Assert the spawn path's session reads structurally, not by wall clock (closes #202) ([#203](https://github.com/cad0p/pi-napkin/pull/203))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Publish the piercloud archive as its own release piercloud-v<version> (closes #215)
 
 
 ## [0.7.3] - 2026-08-24
