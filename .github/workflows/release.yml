@@ -21,11 +21,11 @@ jobs:
         with:
           skip_release: ${{ github.ref != 'refs/heads/main' }}
 
-  # The piercloud halves (piercloud.json, durable/, bb/) as one archive built
-  # from the release tag, for a piercloud slice to pin (docs/piercloud.md).
+  # The piercloud halves (pc.json, durable/, bb/) as one archive built
+  # from the release tag, for a piercloud slice to pin (docs/pc.md).
   # Releases here are immutable (no asset upload after publish), so the archive
-  # goes out as its own release, tag piercloud-v<version> on the same commit.
-  piercloud:
+  # goes out as its own release, tag pc-v<version> on the same commit.
+  pc:
     needs: release
     if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
@@ -37,29 +37,29 @@ jobs:
           fetch-depth: 0
       # The archive, its sha256 and a detached Ed25519 signature over it (the
       # extensions decision's "signed"; same shape as bb-plugin-pc-agentd's
-      # release). pc-tenant pins the public half (docs/piercloud.pub.pem here,
+      # release). pc-tenant pins the public half (pc-release.pub here,
       # committed) and verifies the archive before it unpacks it. No key, no
       # release: an unsigned archive is not one a slice will take.
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.release.outputs.version }}
-          RELEASE_KEY: ${{ secrets.PIERCLOUD_RELEASE_KEY }}
+          RELEASE_KEY: ${{ secrets.PC_RELEASE_KEY }}
         run: |
           set -euo pipefail
           git fetch --tags --force
-          scripts/piercloud-pack.sh "$TAG" .
-          out="$(ls pi-napkin-*-piercloud.tar.gz)"
-          [ -n "${RELEASE_KEY:-}" ] || { echo "::error::PIERCLOUD_RELEASE_KEY is not set"; exit 1; }
+          scripts/pc-pack.sh "$TAG" .
+          out="$(ls pi-napkin-*-pc.tar.gz)"
+          [ -n "${RELEASE_KEY:-}" ] || { echo "::error::PC_RELEASE_KEY is not set"; exit 1; }
           umask 077
           printf '%s\n' "$RELEASE_KEY" >"$RUNNER_TEMP/key.pem"
           openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in "$out" -out "$out.sig"
           rm -f "$RUNNER_TEMP/key.pem"
-          openssl pkeyutl -verify -pubin -inkey docs/piercloud.pub.pem -rawin -in "$out" -sigfile "$out.sig" \
-            || { echo "::error::the signature does not verify against the committed docs/piercloud.pub.pem"; exit 1; }
-          gh release create "piercloud-$TAG" "$out" "$out.sha256" "$out.sig" \
+          openssl pkeyutl -verify -pubin -inkey pc-release.pub -rawin -in "$out" -sigfile "$out.sig" \
+            || { echo "::error::the signature does not verify against the committed pc-release.pub"; exit 1; }
+          gh release create "pc-$TAG" "$out" "$out.sha256" "$out.sig" \
             --target "$(git rev-list -n1 "$TAG")" --prerelease --latest=false \
-            --title "piercloud halves of $TAG" \
-            --notes "piercloud.json, durable/ and bb/ of $TAG, packed by scripts/piercloud-pack.sh (reproducible)."
+            --title "pc halves of $TAG" \
+            --notes "pc.json, durable/ and bb/ of $TAG, packed by scripts/pc-pack.sh (reproducible)."
 
   publish:
     needs: release
