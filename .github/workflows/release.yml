@@ -21,8 +21,10 @@ jobs:
         with:
           skip_release: ${{ github.ref != 'refs/heads/main' }}
 
-  # The piercloud halves (piercloud.json, durable/, bb/) as one archive on the
-  # same tag, for a piercloud slice to pin (docs/piercloud.md).
+  # The piercloud halves (piercloud.json, durable/, bb/) as one archive built
+  # from the release tag, for a piercloud slice to pin (docs/piercloud.md).
+  # Releases here are immutable (no asset upload after publish), so the archive
+  # goes out as its own release, tag piercloud-v<version> on the same commit.
   piercloud:
     needs: release
     if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
@@ -39,7 +41,10 @@ jobs:
         run: |
           git fetch --tags --force
           scripts/piercloud-pack.sh "$TAG" .
-          gh release upload "$TAG" pi-napkin-*-piercloud.tar.gz pi-napkin-*-piercloud.tar.gz.sha256 --clobber
+          gh release create "piercloud-$TAG" pi-napkin-*-piercloud.tar.gz pi-napkin-*-piercloud.tar.gz.sha256 \
+            --target "$(git rev-list -n1 "$TAG")" --prerelease --latest=false \
+            --title "piercloud halves of $TAG" \
+            --notes "piercloud.json, durable/ and bb/ of $TAG, packed by scripts/piercloud-pack.sh (reproducible)."
 
   publish:
     needs: release
