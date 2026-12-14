@@ -1,0 +1,16 @@
+{
+  "name": "napkin",
+  "version": "0.7.3",
+  "durable": "durable/index.js",
+  "tools": ["kb_search", "kb_read"],
+  "sections": ["napkin"],
+  "bb": "bb",
+  "bbPluginId": "napkin",
+  "ops": [],
+  "authority": {
+    "network": "none",
+    "filesystem": "home",
+    "secrets": "none"
+  },
+  "disclosure": "Your agent reads your knowledge base before it answers and writes down what it learns there; the Memory page shows what it remembers."
+}
