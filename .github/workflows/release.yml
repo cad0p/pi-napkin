@@ -35,28 +35,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      # The archive, its sha256 and a detached Ed25519 signature over it (the
-      # extensions decision's "signed"; same shape as bb-plugin-pc-agentd's
-      # release). pc-tenant pins the public half (pc-release.pub here,
-      # committed) and verifies the archive before it unpacks it. No key, no
-      # release: an unsigned archive is not one a slice will take.
+      # The archive and its sha256. No signature and no secret (Pier,
+      # 2026-12-15: "A GitHub secret should not be required for any of this"):
+      # the archive is reproducible from the tag, and pc-tenant pins its exact
+      # sha256 in image/pins.env.
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.release.outputs.version }}
-          RELEASE_KEY: ${{ secrets.PC_RELEASE_KEY }}
         run: |
           set -euo pipefail
           git fetch --tags --force
           scripts/pc-pack.sh "$TAG" .
           out="$(ls pi-napkin-*-pc.tar.gz)"
-          [ -n "${RELEASE_KEY:-}" ] || { echo "::error::PC_RELEASE_KEY is not set"; exit 1; }
-          umask 077
-          printf '%s\n' "$RELEASE_KEY" >"$RUNNER_TEMP/key.pem"
-          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in "$out" -out "$out.sig"
-          rm -f "$RUNNER_TEMP/key.pem"
-          openssl pkeyutl -verify -pubin -inkey pc-release.pub -rawin -in "$out" -sigfile "$out.sig" \
-            || { echo "::error::the signature does not verify against the committed pc-release.pub"; exit 1; }
-          gh release create "pc-$TAG" "$out" "$out.sha256" "$out.sig" \
+          gh release create "pc-$TAG" "$out" "$out.sha256" \
             --target "$(git rev-list -n1 "$TAG")" --prerelease --latest=false \
             --title "pc halves of $TAG" \
             --notes "pc.json, durable/ and bb/ of $TAG, packed by scripts/pc-pack.sh (reproducible)."
