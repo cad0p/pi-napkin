@@ -41,6 +41,7 @@ All notable changes to this project will be documented in this file.
 - *(piercloud)* The release signs the archive (Ed25519 .sig, public half in docs/piercloud.pub.pem) (closes #217)
 - *(piercloud)* The release public key lives at the root (piercloud-release.pub), so this merge cuts the first signed archive (closes #219)
 - *(pc)* The slice halves' names say pc: pc.json, release pc-v<version>, key PC_RELEASE_KEY / pc-release.pub (closes #221)
+- *(pc)* The pc release is the reproducible archive and its sha256, with no signature and no secret (closes #225)
 
 ### 💼 Other
 
