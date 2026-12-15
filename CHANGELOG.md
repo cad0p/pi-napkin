@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - *(napkin-context)* Kb_search runs napkin's async search, napkin 0.14.0-20261208.2 (closes #187) ([#190](https://github.com/cad0p/pi-napkin/pull/190))
 - *(distill)* Refuse auto-distill in a session that records a subagents:role entry (closes #186) ([#191](https://github.com/cad0p/pi-napkin/pull/191))
 - *(piercloud)* Durable/ and bb/ halves for a piercloud slice (closes #213)
+- *(pc)* The Memory page gets an Edit your notes tab that frames the knowledge base editor at docs.<alias> (closes #229)
 
 ### 🐛 Bug Fixes
 
