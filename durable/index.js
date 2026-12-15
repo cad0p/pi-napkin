@@ -1,6 +1,6 @@
 // pi-napkin's durable half: napkin for a piercloud slice's agent (pi-durable,
 // run by pc-agentd). The knowledge base is the SilverBullet space, which the
-// slice mounts at <home>/personal/kb for the person, for SilverBullet and in the
+// slice mounts at <home>/docs for the person, for SilverBullet and in the
 // agent's dev zone. This half gives the agent pi-napkin's two read tools over it
 // (kb_search, kb_read) and pi-napkin's context section (the space's NAPKIN.md
 // plus the "consult it first" rule). Writing notes stays the agent's ordinary
@@ -26,7 +26,7 @@ const CONTEXT_TTL_MS = 60_000;
 
 /** The space as the zone sees it. */
 export function kbRoot(home) {
-  return String(home).replace(/\/+$/, "") + "/personal/kb";
+  return String(home).replace(/\/+$/, "") + "/docs";
 }
 
 /** One POSIX single-quoted shell word. */
@@ -131,7 +131,7 @@ export function pagePath(file) {
     .replace(/^\[\[|\]\]$/g, "")
     .replace(/\|.*$/, "")
     .replace(/#.*$/, "");
-  rel = rel.replace(/^\/+/, "").replace(/^personal\/kb\//, "");
+  rel = rel.replace(/^~\/docs\//, "").replace(/^\/+/, "");
   if (
     rel === "" ||
     rel
