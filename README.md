@@ -232,7 +232,7 @@ When enabled, on session start the extension:
 
 1. Runs `ensureVaultReadyForDistill` on the vault (see below) — git-inits if needed and scaffolds `.gitignore`.
 2. Sweeps stale distill worktrees left by crashed pi instances (`cleanupStaleWorktrees`). The same conservative sweep also runs immediately before each new distill spawn, so long-lived sessions do not accumulate debris between restarts. A worktree is removed only when its run is finished, its checkout has no uncommitted or untracked output, and its branch head is an ancestor of the default branch; anything else is kept and reported.
-3. Arms a timer (`intervalMinutes`) that spawns a detached `pi -p` subprocess on tick.
+3. Arms a timer (`intervalMinutes`) that spawns a detached `pi -p` subprocess on tick. When the session has a name (`/name`), the subprocess is spawned with `--name <name>-distill`, so it is not listed as a second copy of your session in `ListAgents` and the session list — the fork it resumes carries your session's own name entry. An unnamed session passes no `--name`, exactly as before.
 4. On shutdown (unless `distill.onShutdown` is false or the session file is already captured), spawns one final distill.
 
 Two decisions gate a spawn, both off pi's main thread requirements:

@@ -982,3 +982,54 @@ describe("distill-wrapper.sh child-fence env exports (#111 S4)", () => {
     }
   });
 });
+
+describe("distill-wrapper.sh child session name (#223)", () => {
+  // The fork pi spawns carries the parent's session_info entry, so the child
+  // is listed under the parent's name unless the wrapper passes `--name`.
+  // Mode A (this file) pins the positional half; ops-pipeline.test.ts pins
+  // the production mode-B half (helper emit-env -> wrapper -> child argv).
+
+  test("the wrapper hands the child --name <parent>-distill when a name is given", () => {
+    const s = makeWrapperScaffold("napkin-distill-session-name-");
+    try {
+      const argvDump = path.join(s.root, "argv.txt");
+      writePiStub(s, `printf '%s\\n' "$@" > ${JSON.stringify(argvDump)}`);
+      const pathHandle = withNapkinOnPath();
+      try {
+        runWrapperWithStub(s, {
+          distillSessionName: "tenant-day-mode-distill",
+        });
+        const argv = fs.readFileSync(argvDump, "utf-8").split("\n");
+        const at = argv.indexOf("--name");
+        expect(at).toBeGreaterThan(-1);
+        expect(argv[at + 1]).toBe("tenant-day-mode-distill");
+        // It rides the same invocation as the session flag it renames.
+        expect(argv).toContain("--session");
+        // The name is not the prompt's business.
+        expect(argv[argv.length - 2]).toContain("test prompt");
+      } finally {
+        pathHandle.restore();
+      }
+    } finally {
+      fs.rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  test("an unnamed parent's child argv carries no --name", () => {
+    const s = makeWrapperScaffold("napkin-distill-session-name-none-");
+    try {
+      const argvDump = path.join(s.root, "argv.txt");
+      writePiStub(s, `printf '%s\\n' "$@" > ${JSON.stringify(argvDump)}`);
+      const pathHandle = withNapkinOnPath();
+      try {
+        runWrapperWithStub(s);
+        const argv = fs.readFileSync(argvDump, "utf-8");
+        expect(argv).not.toContain("--name");
+      } finally {
+        pathHandle.restore();
+      }
+    } finally {
+      fs.rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+});

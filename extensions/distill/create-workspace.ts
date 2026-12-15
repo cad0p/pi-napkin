@@ -847,6 +847,10 @@ function emitEnv(stateFile: string): void {
     ["PARENT_CWD", req.parentCwd],
     ["MAX_DURATION_SECS", String(req.maxDurationSecs)],
     ["EXPECTED_CACHE_ROOT", req.cacheRoot],
+    // #223: the child's own session name, empty when the parent is unnamed.
+    // The wrapper turns it into `pi --name` so a named parent's run is not
+    // listed as a second copy of the interactive session.
+    ["DISTILL_SESSION_NAME", req.distillSessionName ?? ""],
     // #176: the pipeline and what the ops child is pinned to. Worktree
     // runs emit them empty, so the wrapper's `set -u` reads stay defined.
     ["PIPELINE", req.pipeline === "ops" ? "ops" : "worktree"],

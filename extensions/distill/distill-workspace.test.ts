@@ -1833,6 +1833,24 @@ describe("run-state liveness and validation (#173)", () => {
     }
   });
 
+  test("validation refuses a child session name that cannot ride argv (#223)", () => {
+    // The name reaches `pi --name` (argv) and emit-env (a shell variable),
+    // so a record must not carry a blank or multi-line value: a NUL would
+    // make the spawn throw, the rest is a display defect passed through.
+    for (const bad of ["", "   ", "a\nb", "a\u0000b", "a\u009fb"]) {
+      expect(
+        validateRunState(state({ distillSessionName: bad })).join(" "),
+      ).toMatch(/distillSessionName/);
+    }
+    // Absent and well-formed values are fine (the rest of this synthetic
+    // record's violations are the path mismatches the tests above pin).
+    for (const good of [undefined, "tenant-day-mode-distill"]) {
+      expect(
+        validateRunState(state({ distillSessionName: good })).join(" "),
+      ).not.toMatch(/distillSessionName/);
+    }
+  });
+
   test("validation rejects a zero or absurd agent budget", () => {
     expect(validateRunState(state({ maxDurationSecs: 0 })).join(" ")).toMatch(
       /maxDurationSecs/,

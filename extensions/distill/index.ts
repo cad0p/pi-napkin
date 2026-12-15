@@ -27,6 +27,7 @@ import {
 } from "./child-guard";
 import { resolveMaxParallel } from "./distill-limits";
 import { contenderIsLive, queueTimeoutFor } from "./distill-queue";
+import { distillSessionName } from "./distill-session-name";
 import {
   type ActiveDistill,
   cleanupDistillWorkspace,
@@ -603,8 +604,27 @@ stand alone.
 
 Be selective. Only capture knowledge useful to someone working on this project later. Skip meta-discussion, tool output, and chatter.`;
 
+/**
+ * The parent pi session's display name, or undefined.
+ *
+ * `pi.getSessionName()` asserts the extension runtime is still active: a
+ * tick or shutdown handler that outlived its session would THROW, turning
+ * "no name" into a failed spawn (and, on the shutdown path, into no distill
+ * at all). A name is decoration; a distill is not.
+ */
+export function readParentSessionName(
+  pi: Pick<ExtensionAPI, "getSessionName">,
+): string | undefined {
+  try {
+    const name = pi.getSessionName();
+    return typeof name === "string" ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Inline bash script template for the tmpdir (git-optional) manual
-// /distill path. Tainted values flow through positional `$1..$5` argv;
+// /distill path. Tainted values flow through positional `$1..$6` argv;
 // the template itself is a fixed literal, never interpolated from user
 // input. Same trust boundary as the worktree wrapper, without a
 // separate file.
@@ -612,11 +632,18 @@ Be selective. Only capture knowledge useful to someone working on this project l
 // Bash (not sh) because we use arrays for optional --model splicing;
 // Ubuntu's /bin/sh is dash which parse-errors on `pi_args=(...)`.
 const TMPDIR_SPAWN_SCRIPT = `set -u
-PI_BIN="$1"; SESSION="$2"; TMPDIR_ARG="$3"; PROMPT="$4"; MODEL="$5"
-pi_args=(--session "$SESSION" -p "$PROMPT")
-if [ -n "$MODEL" ]; then
-  pi_args=(--session "$SESSION" --model "$MODEL" -p "$PROMPT")
+PI_BIN="$1"; SESSION="$2"; TMPDIR_ARG="$3"; PROMPT="$4"; MODEL="$5"; NAME="$6"
+pi_args=(--session "$SESSION")
+# #223: the fork inherits the parent's session_info entry, so a named
+# parent's run is otherwise listed as a second copy of the interactive
+# session. Empty NAME (an unnamed parent) passes no --name.
+if [ -n "$NAME" ]; then
+  pi_args+=(--name "$NAME")
 fi
+if [ -n "$MODEL" ]; then
+  pi_args+=(--model "$MODEL")
+fi
+pi_args+=(-p "$PROMPT")
 "$PI_BIN" "\${pi_args[@]}" > /dev/null 2>&1 || true
 rm -rf -- "$TMPDIR_ARG"
 `;
@@ -630,12 +657,19 @@ rm -rf -- "$TMPDIR_ARG"
  * Used only by manual `/distill` on git-less or disabled vaults. Manual
  * `/distill` with git + enabled takes the worktree path. Auto-distill
  * requires git unconditionally (Phase C1).
+ *
+ * `parentSessionName` (#223): the parent pi session's display name, handed
+ * to the child as `pi --name <name>-distill` so a named parent's run is not
+ * listed as a second copy of the interactive session. The fork carries the
+ * parent's `session_info` entry, so without it the child answers with the
+ * parent's name. Undefined/blank leaves the child unnamed, as before.
  */
 export function spawnDistill(
   sessionFile: string,
   cwd: string,
   config: DistillConfig,
   spawnFn: typeof spawn = spawn,
+  parentSessionName?: string,
 ): string | null {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-distill-"));
 
@@ -651,6 +685,7 @@ export function spawnDistill(
       ? `${config.model.provider}/${config.model.id}`
       : "";
     const piBin = process.env.NAPKIN_DISTILL_PI_BIN ?? "pi";
+    const childSessionName = distillSessionName(parentSessionName) ?? "";
 
     const proc = spawnFn(
       "bash",
@@ -663,6 +698,7 @@ export function spawnDistill(
         tmpDir,
         TMPDIR_DISTILL_PROMPT,
         modelStr,
+        childSessionName,
       ],
       {
         cwd,
@@ -1337,6 +1373,9 @@ export default function (pi: ExtensionAPI) {
               pipeline: resolveDistillPipeline(config.pipeline),
               ...(throughEntryId ? { throughEntryId } : {}),
               maxParallel: getMaxParallel(config),
+              // #223: the child gets its own name so a named parent's run
+              // is not listed as a second copy of the interactive session.
+              parentSessionName: readParentSessionName(pi),
             });
             appendDistillClaim(
               ctx.sessionManager,
@@ -2153,7 +2192,13 @@ export default function (pi: ExtensionAPI) {
     // deliberate direction (one re-read beats a gap), and the reason this
     // manual-only path also sits outside the cap (PR #185 review, F7).
     const throughEntryId = readClaimLeaf(args.ctx.sessionManager);
-    const tmpDir = spawnDistill(sessionFile, vaultContentPath, config);
+    const tmpDir = spawnDistill(
+      sessionFile,
+      vaultContentPath,
+      config,
+      undefined,
+      readParentSessionName(pi),
+    );
     if (!tmpDir) return null;
     appendDistillClaim(
       args.ctx.sessionManager,
@@ -2225,6 +2270,7 @@ export default function (pi: ExtensionAPI) {
         pipeline: resolveDistillPipeline(config.pipeline),
         ...(throughEntryId ? { throughEntryId } : {}),
         maxParallel: getMaxParallel(config),
+        parentSessionName: readParentSessionName(pi),
       });
       appendDistillClaim(
         c.sessionManager,
