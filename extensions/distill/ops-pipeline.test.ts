@@ -146,7 +146,7 @@ describe("ops pipeline end to end (#176)", () => {
     );
   }
 
-  function runDistill(): {
+  function runDistill(over: { parentSessionName?: string } = {}): {
     status: number | null;
     outcome: string;
     runId: string;
@@ -163,6 +163,9 @@ describe("ops pipeline end to end (#176)", () => {
       // record without one (adversarial F5).
       throughEntryId: lastEntryId(sessionFile),
       spawnFn: makeNoopSpawnFn(),
+      ...(over.parentSessionName
+        ? { parentSessionName: over.parentSessionName }
+        : {}),
     });
     const cacheRoot = resolveCacheRoot(vault);
     const stateFile = runStatePath(cacheRoot, result.workspace.branchName);
@@ -786,6 +789,30 @@ exit 3`);
       "not part of this conversation's current branch",
     );
     expect(argv).not.toContain("{{");
+    // #223: an unnamed parent passes no --name, exactly as before.
+    expect(argv).not.toContain("--name");
+  }, 120_000);
+
+  test("a named parent's child is spawned with --name <parent>-distill (#223)", () => {
+    // The whole production chain: the parent writes the child's name into
+    // the run-state, the helper emits it (DISTILL_SESSION_NAME), the wrapper
+    // turns it into `pi --name`. The stub is the only observer of the child
+    // argv, so the assertion reads what pi would actually be handed.
+    const argvDump = path.join(root, "argv.txt");
+    writeStub(`printf '%s\\n' "$@" > ${JSON.stringify(argvDump)}`);
+
+    const run = runDistill({ parentSessionName: "tenant-day-mode" });
+    expect(run.status).toBe(0);
+    expect(run.outcome.split("\n")[0]).toBe("no-content");
+
+    const argv = fs.readFileSync(argvDump, "utf-8").split("\n");
+    const at = argv.indexOf("--name");
+    expect(at).toBeGreaterThan(-1);
+    expect(argv[at + 1]).toBe("tenant-day-mode-distill");
+    // Same invocation as the session it renames; the prompt still rides -p.
+    expect(argv).toContain("--session");
+    expect(argv).toContain("-p");
+    expect(argv.filter((a) => a === "--name")).toHaveLength(1);
   }, 120_000);
 });
 

@@ -402,7 +402,8 @@ export function writePiStub(
  *
  * The wrapper's argv shape (PR #12 A2): vault, worktree, branch,
  * sessionFork, prompt, errorDir, model, defaultBranch, parentCwd,
- * maxDurationSecs.
+ * maxDurationSecs, expectedCacheRoot, and (since #223) the child's own
+ * session name.
  *
  * Returns:
  *   - exitCode / stderr  — the wrapper process's status & stderr
@@ -441,6 +442,12 @@ export function runWrapperWithStub(
      * production pre-spawn handoff.
      */
     sessionTouchedFiles?: readonly string[];
+    /**
+     * The distill child's own session name (#223), passed as the wrapper's
+     * 12th positional and then to the child as `pi --name`. Omitted means
+     * "unnamed parent": the wrapper builds no `--name`.
+     */
+    distillSessionName?: string;
   } = {},
 ): {
   exitCode: number;
@@ -511,6 +518,8 @@ export function runWrapperWithStub(
       // hard-fails at startup if this 11th positional arg is empty;
       // safe_rm_worktree's descendant check requires it.
       path.dirname(workspace.worktreePath),
+      // #223: optional 12th positional — the distill child's own name.
+      opts.distillSessionName ?? "",
     ],
     {
       cwd: scaffold.parentCwd,

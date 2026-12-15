@@ -132,6 +132,19 @@ inode and size). Consequences worth knowing:
   snapshot; the build fails loudly (`failed:workspace-build`) rather than
   forking bytes the decision was not made on.
 
+### The child's own session name (#223)
+
+The fork a run resumes is a copy of the parent's session prefix, its
+`session_info` entry included, so `getSessionName()` in the child answers
+with the *parent's* name: `ListAgents` and the session list show the run as a
+second copy of the interactive session. When the parent is named, the spawn
+records `<name>-distill` in the run-state (`distillSessionName`), the helper
+emits it as `DISTILL_SESSION_NAME`, and the wrapper hands it to the child as
+`pi --name`. An unnamed parent emits an empty value and the child is spawned
+exactly as before. Names that cannot ride argv or a shell variable (blank, or
+carrying a control character) are treated as unnamed rather than mangled
+(`distillSessionName`, `isUsableSessionName`).
+
 ## Setup
 
 Enable distill in your vault config:
