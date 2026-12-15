@@ -1,5 +1,5 @@
 // napkin's bb half, the server artifact: reads the knowledge base (the
-// SilverBullet space at <home>/personal/kb) for the Memory page. bb runs it as
+// SilverBullet space at <home>/docs) for the Memory page. bb runs it as
 // pc-bb, which is in the tenant's group and already a writer of the space; this
 // part only reads. Zero imports beyond node builtins (bb bundles it by itself).
 //
@@ -16,7 +16,7 @@ const RESULTS = 30;
 
 export function kbRoot(env = process.env) {
   const home = env.PC_TENANT_HOME || env.HOME || "/home/pc";
-  return join(home, "personal", "kb");
+  return join(home, "docs");
 }
 
 function schema(validate) {
