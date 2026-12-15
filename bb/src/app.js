@@ -2,9 +2,13 @@
 // knowledge base the agent and the person share (the SilverBullet space):
 //   What your agent remembers  its notebook (NAPKIN.md) and the pages most
 //                              recently written;
-//   Knowledge base             search and read any page.
-// Reading only: editing is bb's Docs, over the same folder (the "Knowledge
-// base" vault), so there is one editor and one store.
+//   Knowledge base             search and read any page;
+//   Edit your notes            the knowledge base's own editor (SilverBullet at
+//                              docs.<alias>, its own origin behind its own
+//                              sign-in), framed here; only home.<alias> may
+//                              frame it.
+// The first two only read. One store: the same folder is bb's Docs "Knowledge
+// base" vault and the editor's space.
 // Tenant copy: "your agent", never a path, a service or a product name.
 
 import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
@@ -16,6 +20,11 @@ export const MEMORY_COPY = {
     "Your agent's memory is your knowledge base: the notes you and your agent keep together. It reads them before it answers and writes down what it learns.",
   tabRemembers: "What your agent remembers",
   tabKb: "Knowledge base",
+  tabEdit: "Edit your notes",
+  editSignIn:
+    "If this asks you to sign in, open it in a new tab once, sign in with your passkey, then come back.",
+  editOpen: "Open in a new tab",
+  editUnavailable: "Your notes editor is not set up on this computer yet.",
   notebookTitle: "Its notebook",
   notebookEmpty:
     "Your agent has not written its notebook yet. It starts one as it learns about you and your work.",
@@ -428,6 +437,67 @@ function KnowledgeBase({ open }) {
   );
 }
 
+function EditNotes() {
+  const rpc = useRpc();
+  const [docs, setDocs] = useState(null);
+  useEffect(() => {
+    let live = true;
+    rpc.call("napkin.docs", {}).then(
+      (answer) => {
+        if (live) setDocs(answer);
+      },
+      () => {
+        if (live) setDocs({ url: null });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  if (docs === null)
+    return h(
+      "p",
+      { className: "text-sm text-muted-foreground" },
+      MEMORY_COPY.loading,
+    );
+  if (!docs.url)
+    return h("p", { className: "text-sm" }, MEMORY_COPY.editUnavailable);
+  return h(
+    "div",
+    { className: "flex flex-col gap-2" },
+    h(
+      "div",
+      { className: "flex flex-wrap items-baseline justify-between gap-2" },
+      h(
+        "p",
+        { className: "text-xs text-muted-foreground" },
+        MEMORY_COPY.editSignIn,
+      ),
+      h(
+        "a",
+        {
+          href: docs.url,
+          target: "_blank",
+          rel: "noopener",
+          className: "text-sm underline",
+        },
+        MEMORY_COPY.editOpen,
+      ),
+    ),
+    h("iframe", {
+      src: docs.url,
+      title: MEMORY_COPY.tabEdit,
+      // The editor runs its own scripts on its own origin; allow-same-origin is
+      // ITS origin, never bb's (a different host, so it cannot script this page).
+      sandbox:
+        "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals",
+      referrerPolicy: "no-referrer",
+      className: "w-full rounded-lg border",
+      style: { height: "calc(100dvh - 15rem)", minHeight: "28rem" },
+    }),
+  );
+}
+
 function MemoryPage() {
   const [tab, setTab] = useState("remembers");
   const [path, setPath] = useState(null);
@@ -460,12 +530,15 @@ function MemoryPage() {
         { className: "flex flex-wrap gap-1", role: "tablist" },
         tabButton("remembers", MEMORY_COPY.tabRemembers),
         tabButton("kb", MEMORY_COPY.tabKb),
+        tabButton("edit", MEMORY_COPY.tabEdit),
       ),
       path !== null
         ? h(NoteView, { path, open: setPath, back: () => setPath(null) })
         : tab === "remembers"
           ? h(Remembers, { open: setPath })
-          : h(KnowledgeBase, { open: setPath }),
+          : tab === "kb"
+            ? h(KnowledgeBase, { open: setPath })
+            : h(EditNotes),
     ),
   );
 }

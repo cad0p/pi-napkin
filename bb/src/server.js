@@ -3,9 +3,11 @@
 // pc-bb, which is in the tenant's group and already a writer of the space; this
 // part only reads. Zero imports beyond node builtins (bb bundles it by itself).
 //
-// Three reads and nothing else: napkin.overview (NAPKIN.md and the pages most
-// recently changed), napkin.search and napkin.read. Every path is resolved
-// inside the space, dot-folders are skipped and symlinks are never followed.
+// Four reads and nothing else: napkin.overview (NAPKIN.md and the pages most
+// recently changed), napkin.search, napkin.read, and napkin.docs (where the
+// knowledge base's own editor is served: docs.<alias>, a public fact the slice
+// converge writes). Every path is resolved inside the space, dot-folders are
+// skipped and symlinks are never followed.
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 
@@ -13,6 +15,34 @@ const MAX_FILES = 5000;
 const MAX_BYTES = 512 * 1024;
 const RECENT = 12;
 const RESULTS = 30;
+
+// The slice converge (pc-tenant slice_gates, the docs gate) writes {"url": ...}
+// here: the origin the tenant opens. A public fact, no credential.
+export const DOCS_FACT = "/usr/local/share/pc-tenant/docs.json";
+
+/** The knowledge base editor's origin, or null. Only an https origin (or a
+ * loopback http one, for a local bb) is ever handed to the app's frame. */
+export function docsUrl(file = process.env.PC_DOCS_FACT || DOCS_FACT) {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null || typeof raw.url !== "string")
+    return null;
+  let url;
+  try {
+    url = new URL(raw.url);
+  } catch {
+    return null;
+  }
+  const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
+    return null;
+  if (url.username || url.password) return null;
+  return url.origin + "/";
+}
 
 export function kbRoot(env = process.env) {
   const home = env.PC_TENANT_HOME || env.HOME || "/home/pc";
@@ -224,6 +254,7 @@ export function handlers(root) {
           .map(({ path, title, snippet }) => ({ path, title, snippet })),
       };
     },
+    "napkin.docs": async () => ({ url: docsUrl() }),
     "napkin.read": async (input) => {
       const text = readPage(root, input.path);
       if (text === null)
@@ -242,6 +273,7 @@ const contract = {
   "napkin.overview": { input: emptyInput, output: anyObject },
   "napkin.search": { input: queryInput, output: anyObject },
   "napkin.read": { input: pathInput, output: anyObject },
+  "napkin.docs": { input: emptyInput, output: anyObject },
 };
 
 export default function plugin(bb) {
