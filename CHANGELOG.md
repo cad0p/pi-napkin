@@ -43,6 +43,7 @@ All notable changes to this project will be documented in this file.
 - *(pc)* The slice halves' names say pc: pc.json, release pc-v<version>, key PC_RELEASE_KEY / pc-release.pub (closes #221)
 - *(pc)* The pc release is the reproducible archive and its sha256, with no signature and no secret (closes #225)
 - *(distill)* Name the child session <name>-distill when the parent is named (closes #223)
+- *(pc)* The knowledge base in a slice is <home>/docs (closes #227)
 
 ### 💼 Other
 
