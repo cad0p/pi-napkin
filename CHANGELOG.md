@@ -61,6 +61,7 @@ All notable changes to this project will be documented in this file.
 - Bump @cad0p/napkin to 0.14.0-20261208.9 (per-directory freshness walk, napkin #148) (closes #204)
 - Bump @cad0p/napkin to 0.14.0-20261208.10 (FTS build lock published with its owner, napkin #159) (closes #206)
 - Bump @cad0p/napkin to 0.14.0-20261214.0 (closes #211)
+- Bump @cad0p/napkin to 0.14.0-20261223.0, the FTS5-by-default release (closes #231)
 
 ### ⚡ Performance
 
