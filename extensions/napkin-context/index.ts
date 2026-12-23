@@ -183,6 +183,21 @@ function kbRenderTimedResult(
 const SEARCH_FRESHNESS_MS = 5000;
 
 /**
+ * Answer a session's FIRST search from the published index and walk the vault
+ * in the background afterwards (napkin #188).
+ *
+ * The freshness window above only helps REpeat searches: a fresh process has
+ * no window yet, so the whole-vault stat walk landed on the first kb_search —
+ * measured 5.4 s of a 6.8 s first search at load 13, 14.1 s of 17.2 s at load
+ * 32, on a 48,844-note vault, against a 1.0-1.4 s query. With this the first
+ * search is 0.5 s and napkin walks in a detached child it does not wait for.
+ * The cost is bounded: a note changed by ANOTHER process (distill, another
+ * session) since the last completed walk is missing from a session's first
+ * search and shows up from the next one.
+ */
+const SEARCH_BACKGROUND_REFRESH = true;
+
+/**
  * Bound for a stuck overview child (pi-napkin #139). A 29.5k-note cold build
  * takes about 25–35 s on a loaded machine and a typical miss a few seconds,
  * but a heavily loaded machine (load average 40–60 on 10 CPUs) stretched one
@@ -228,7 +243,10 @@ function overviewChildTimeoutMs(): number {
 function getNapkin(cwd: string): Napkin {
   // The SDK is loaded here, on first use, not at extension load (#149).
   const { Napkin } = loadNapkinSdk();
-  return new Napkin(cwd, { searchFreshnessMs: SEARCH_FRESHNESS_MS });
+  return new Napkin(cwd, {
+    searchFreshnessMs: SEARCH_FRESHNESS_MS,
+    backgroundRefresh: SEARCH_BACKGROUND_REFRESH,
+  });
 }
 
 interface OverviewPayload {
