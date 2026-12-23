@@ -227,30 +227,28 @@ describe("kb_search uses napkin's async search", () => {
     expect(textOf(asyncRes)).toContain("…");
   });
 
-  test("a probe timer keeps firing during a kb_search; the sync path blocks it", async () => {
-    // ~32 MB across 8000 notes: every note matches, so the query scans them
-    // all. The index is built here (cold) BEFORE probing — the cold build is
-    // napkin's remaining synchronous block (#96), not this change's.
+  test("a probe timer keeps firing during a kb_search's cold index build", async () => {
+    // This case probed a WARM query until @cad0p/napkin 0.14.0-20261223.0:
+    // with the scan engine every note was read per query, so a 200 ms probe
+    // window always landed a tick. The FTS5 index answers the same query in
+    // milliseconds now — too fast for the probe to see anything — so the
+    // heavy work left on the async path is the COLD build, and that is what
+    // this probes. The property is unchanged: the loop stays free, because
+    // napkin spawns the builder in a child instead of building in this
+    // thread. It fails the same way it used to if that build moves back in.
     const vault = makeLargeVault(8000, 4000);
     const tool = loadTool("kb_search");
-    await tool.execute("t", { query: "warmup" }, null, null, { cwd: vault });
-
-    const asyncSample = await probeDuring(() =>
+    const coldSample = await probeDuring(() =>
       tool.execute("t", { query: "needle" }, null, null, { cwd: vault }),
     );
-    useSyncTwin();
-    const syncSample = await probeDuring(() =>
+    expect(coldSample.ticks).toBeGreaterThanOrEqual(1);
+    expect(coldSample.maxGapMs).toBeLessThanOrEqual(200);
+
+    // A warm repeat is fast by design, so the probe no longer asserts a tick
+    // landed inside it — only that nothing in it holds the loop either.
+    const warmSample = await probeDuring(() =>
       tool.execute("t", { query: "needle" }, null, null, { cwd: vault }),
     );
-
-    // The async query leaves the loop free: timers keep ticking, and no gap
-    // between them exceeds the 200 ms budget in the issue.
-    expect(asyncSample.ticks).toBeGreaterThanOrEqual(1);
-    expect(asyncSample.maxGapMs).toBeLessThanOrEqual(200);
-    // Sensitivity of this fixture: the sync path raises the probe's gap to
-    // its own duration and lets no tick land inside the call window (a
-    // microtask finishes the call before the next timer macrotask can run).
-    expect(syncSample.ticks).toBe(0);
-    expect(syncSample.wallMs).toBeGreaterThan(20);
+    expect(warmSample.maxGapMs).toBeLessThanOrEqual(200);
   }, 180_000);
 });
