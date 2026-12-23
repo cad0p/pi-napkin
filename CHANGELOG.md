@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Refuse auto-distill in a session that records a subagents:role entry (closes #186) ([#191](https://github.com/cad0p/pi-napkin/pull/191))
 - *(piercloud)* Durable/ and bb/ halves for a piercloud slice (closes #213)
 - *(pc)* The Memory page gets an Edit your notes tab that frames the knowledge base editor at docs.<alias> (closes #229)
+- *(steering)* Refuse a write or edit that would leave a vault note with invalid frontmatter (closes #105)
 
 ### 🐛 Bug Fixes
 
