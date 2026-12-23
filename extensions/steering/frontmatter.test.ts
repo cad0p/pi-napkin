@@ -84,10 +84,7 @@ describe("targetsVaultNote", () => {
       ),
     ).toBe(true);
     expect(
-      targetsVaultNote(
-        true,
-        ctx({ input: { path: "@../" + path.basename(vault) + "/notes/a.md" } }),
-      ),
+      targetsVaultNote(true, ctx({ input: { path: "@vault/notes/a.md" } })),
     ).toBe(true);
   });
 
