@@ -63,6 +63,7 @@ All notable changes to this project will be documented in this file.
 - Bump @cad0p/napkin to 0.14.0-20261214.0 (closes #211)
 - Bump @cad0p/napkin to 0.14.0-20261223.0, the FTS5-by-default release (closes #231)
 - Bump @cad0p/napkin to 0.14.0-20261223.1, the fused word/name list release (closes #233)
+- The first search of a session answers from the index and refreshes in the background (closes #235)
 
 ### ⚡ Performance
 
