@@ -24,13 +24,15 @@ export type DocsPlaces = {
   readonly links: Readonly<Record<string, string>>;
 };
 
-/** `text` as those facts, or nothing: an address that is no plain https origin opens no frame. */
+/** `text` as those facts, or nothing. Only a plain https origin opens a frame, or http on this very machine. */
 export function docsPlaces(text: string): DocsPlaces | undefined {
   try {
     const { url, root, links } = JSON.parse(text);
     const origin = new URL(url);
-    if (origin.protocol !== "https:" || origin.username || origin.password)
+    const here = ["localhost", "127.0.0.1"].includes(origin.hostname);
+    if (origin.protocol !== "https:" && !(origin.protocol === "http:" && here))
       return undefined;
+    if (origin.username || origin.password) return undefined;
     if (typeof root !== "string" || !root.startsWith("/")) return undefined;
     const kept = Object.entries(links ?? {}).filter(
       (one): one is [string, string] =>
