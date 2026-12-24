@@ -68,7 +68,11 @@ export default defineFacet((host) => {
         const open = harness.value;
         if (open === undefined || byHand === undefined)
           throw new Error("The chat is still starting. Try again in a moment.");
-        const chat = conversationId(conversation);
+        const chat = await open.durable.conversation(
+          conversationId(conversation),
+          ctx,
+        );
+        if (chat === undefined) throw new Error("This chat is gone.");
         const act = byHand[what];
         return open.durable.commit((tx) => act(tx, chat), ctx);
       };

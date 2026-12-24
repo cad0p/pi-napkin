@@ -431,6 +431,9 @@ export function distillExtension(app: App) {
         const look = await run(env, [...app.land(), "--check"], context);
         const check = landed(look.out, look.err);
         if (check.outcome !== "on") {
+          const chat = asked
+            ? await runtime.conversation(id, context)
+            : undefined;
           app.log(
             "notes: chat " +
               String(id) +
@@ -443,7 +446,7 @@ export function distillExtension(app: App) {
             if (asked)
               await say(
                 tx,
-                id,
+                chat,
                 "Distill can't run here: " +
                   String(check.say ?? check.outcome) +
                   ".",
@@ -822,28 +825,31 @@ export function distillExtension(app: App) {
       (one) => (one.state?.checkpoint?.phase ?? "wait") !== "wait",
     );
   /** A line in the chat that no agent reads. */
-  const say = (tx: Any, id: unknown, said: string) =>
-    tx.appendEntry(id, { kind: app.name + ":saved", data: { said } });
+  const say = (tx: Any, chat: Any, said: string) =>
+    chat?.admit(tx, {
+      type: "write",
+      entry: { kind: app.name + ":saved", data: { said } },
+    });
   const start = (tx: Any, id: unknown, input: object) =>
     tx.createTask(Distill, input, {
       ownership: { kind: "conversation" },
       conversationId: id,
       background: true,
     });
-  /** What a person may do by hand; each in a commit of the host's. */
+  /** What a person may do by hand; each in a commit of the host's, with the chat's own handle. */
   const byHand = {
     /** /distill: a run now, unless one is under way. */
-    async run(tx: Any, id: unknown): Promise<boolean> {
-      if (await underWay(tx, id)) {
-        await say(tx, id, "Distill already running.");
+    async run(tx: Any, chat: Any): Promise<boolean> {
+      if (await underWay(tx, chat.id)) {
+        await say(tx, chat, "Distill already running.");
         return false;
       }
-      await start(tx, id, { now: true });
+      await start(tx, chat.id, { now: true });
       return true;
     },
     /** /distill-auto-this-session: off, or on again with a full interval before the next run. */
-    async toggle(tx: Any, id: unknown): Promise<boolean> {
-      const kept = await tx.doc(KeptDoc, id);
+    async toggle(tx: Any, chat: Any): Promise<boolean> {
+      const kept = await tx.doc(KeptDoc, chat.id);
       const on = kept.off === true;
       if (on) {
         delete kept.off;
@@ -851,7 +857,7 @@ export function distillExtension(app: App) {
       } else kept.off = true;
       await say(
         tx,
-        id,
+        chat,
         "Auto-distill is " + (on ? "on" : "off") + " for this chat.",
       );
       return on;
