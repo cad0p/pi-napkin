@@ -29,6 +29,12 @@ test("a folder on disk and the same folder in the vault read the same notes", ()
   put("work/repo-fix/.git", `gitdir: ${top}/work/repo/.git/worktrees/fix\n`);
   put("work/repo-fix/src/x");
   expect(from("work/repo-fix/src")).toEqual(wanted);
+  // A submodule in it is a folder of that repository.
+  put(
+    "work/repo-fix/lib/.git",
+    "gitdir: ../../repo/.git/worktrees/fix/modules/lib\n",
+  );
+  expect(from("work/repo-fix/lib").at(-1)).toBe("work/repo/lib.md");
   // A folder outside home has only NAPKIN.md.
   expect(notePaths("/", path.join(top, "vault"), top)).toEqual(["NAPKIN.md"]);
 });

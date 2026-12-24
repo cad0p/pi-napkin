@@ -567,9 +567,10 @@ describe("vault overview (session context)", () => {
 
     expect(calls).toBe(1);
     // NAPKIN.md-only vault: no listing, so no second message.
-    expect(injected).toEqual([
+    expect(injected).toHaveLength(1);
+    expect(injected[0]).toContain(
       '<napkin-note path="NAPKIN.md">\n# My vault\n\n## What is this?\nfixture context\n</napkin-note>',
-    ]);
+    );
   });
 
   test("the notes go first, the folder listing follows", async () => {

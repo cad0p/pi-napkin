@@ -39,10 +39,13 @@ function mainCheckout(dir: string): string {
     try {
       // A worktree's .git is a file: "gitdir: <main>/.git/worktrees/<name>".
       const link = fs.readFileSync(path.join(at, ".git"), "utf-8");
-      const main = /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/.exec(link)?.[1];
-      return main === undefined
-        ? dir
-        : path.join(path.resolve(at, main), path.relative(at, dir));
+      // Another one is a submodule's: its repository is further up.
+      const main = /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/.exec(
+        link.trim(),
+      )?.[1];
+      if (main !== undefined) {
+        return path.join(real(path.resolve(at, main)), path.relative(at, dir));
+      }
     } catch (err) {
       // A directory: this is the main checkout.
       if ((err as NodeJS.ErrnoException).code === "EISDIR") return dir;

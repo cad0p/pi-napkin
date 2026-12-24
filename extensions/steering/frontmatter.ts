@@ -7,7 +7,9 @@ import * as path from "node:path";
 import {
   findAncestorVault,
   formatIssue,
+  NAPKIN_MAX_CHARS,
   type NoteIssue,
+  noteSize,
   noteTooLong,
   validateNote,
 } from "@cad0p/napkin/validate";
@@ -171,11 +173,19 @@ function sizeProblem(
   } catch {
     // A new note.
   }
-  return noteTooLong(
-    path.relative(vault, target).split(path.sep).join("/"),
-    content,
-    before,
-  );
+  const file = path.relative(vault, target).split(path.sep).join("/");
+  const { length, limit } = noteSize(file, content);
+  // A folder's note without max_chars is read up to the same limit. One that
+  // was an ordinary long note before folder notes existed stays editable.
+  if (
+    limit === undefined &&
+    length > NAPKIN_MAX_CHARS &&
+    fs.existsSync(target.replace(/\.md$/i, "")) &&
+    (before === undefined || noteSize(file, before).length <= NAPKIN_MAX_CHARS)
+  ) {
+    return `${file} is the note of the folder beside it: it would be ${length} characters, and agents get only the first ${NAPKIN_MAX_CHARS}`;
+  }
+  return noteTooLong(file, content, before);
 }
 
 /**

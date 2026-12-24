@@ -1,12 +1,12 @@
 import { expect, test } from "vitest";
-import { refresh } from "./context-refresh";
+import { refresh, renderNotes } from "./context-refresh";
 import { renderNote } from "./folder-notes";
 
 const overview = (...rows: [folder: string, words: string, notes: number][]) =>
   `<napkin-overview>\n${rows.map(([folder, words, notes]) => `${folder}/\n  keywords: ${words}\n  notes: ${notes}`).join("\n")}\n</napkin-overview>`;
 const root = (text: string) => ({ path: "NAPKIN.md", text });
 const shown = [
-  { id: "n", text: renderNote(root("blue")) },
+  { id: "n", text: renderNotes([root("blue")]) },
   { id: "o", text: overview(["a", "x", 1], ["b", "y", 1]) },
 ];
 
@@ -29,7 +29,7 @@ test("one message with the changed note and folders, once", () => {
   // In place: the originals carry it, the message goes.
   expect(refresh(after, [root("red")], now, true)).toEqual({
     edits: [
-      { id: "n", content: renderNote(root("red")) },
+      { id: "n", content: renderNotes([root("red")]) },
       { id: "o", content: now },
       { id: "p" },
     ],
