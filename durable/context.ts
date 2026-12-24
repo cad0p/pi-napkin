@@ -136,24 +136,26 @@ export function contextExtension(app: App) {
     },
   };
   const asked = new Set<string>();
+  /** The same inside a commit that is open already: the one that makes the chat, where the host has it (bb). */
+  const start = async (tx: Any, id: unknown): Promise<void> => {
+    const doc = await tx.doc(GivenDoc, id);
+    if (doc.given) return;
+    doc.given = true;
+    await tx.createTask(
+      Bring,
+      {},
+      {
+        ownership: { kind: "conversation" },
+        conversationId: id,
+        background: true,
+      },
+    );
+  };
   /** Has the overview brought to a chat that has none: when it opens, else before its first request. */
   const bring = async (id: unknown, context: Any): Promise<void> => {
     const key = String(id);
     if (asked.has(key)) return;
-    const done = app.commit(async (tx: Any) => {
-      const doc = await tx.doc(GivenDoc, id);
-      if (doc.given) return;
-      doc.given = true;
-      await tx.createTask(
-        Bring,
-        {},
-        {
-          ownership: { kind: "conversation" },
-          conversationId: id,
-          background: true,
-        },
-      );
-    }, context);
+    const done = app.commit((tx: Any) => start(tx, id), context);
     if (done === undefined) return;
     asked.add(key);
     await done;
@@ -163,6 +165,7 @@ export function contextExtension(app: App) {
   return {
     name: app.name,
     bring,
+    start,
     tasks: [Bring],
     tools: app.tools.map(({ name, description, parameters }) => ({
       name,

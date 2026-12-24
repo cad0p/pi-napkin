@@ -1,4 +1,4 @@
-// Builds the plugin folder a slice lays for Pi Roam, with the one file bb's durable half loads too (context.js).
+// Builds the plugin folder a slice lays for Pi Roam and bb: one context.js, an adapter for each.
 // Run scripts/build-helper.mjs first: the tools' declarations are asked of the extension itself.
 //
 //   node scripts/build-context.mjs [folder]     default dist/pc-napkin
@@ -39,6 +39,8 @@ await build({
 });
 for (const file of ["plugin.ts", "worker.ts", "web.tsx", "web.module.css"])
   copyFileSync(join("roam/context", file), join(folder, file));
+mkdirSync(join(folder, "durable"));
+copyFileSync("bb/context/index.ts", join(folder, "durable/index.ts"));
 const json = (file, value) =>
   writeFileSync(join(folder, file), `${JSON.stringify(value, null, 2)}\n`);
 json("plugin.json", {
