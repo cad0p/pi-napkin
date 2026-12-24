@@ -815,6 +815,8 @@ export function distillExtension(app: App) {
             await tell(tx, chat, runtime, "saved", { ...saved, fork, spent });
           else if (failed !== undefined && failed !== before?.failed)
             await tell(tx, chat, runtime, "failed", { failed, fork });
+          else if (failed === undefined && task.input?.now === true)
+            await say(tx, chat, "Distill found nothing to save.");
           const kept = await tx.doc(KeptDoc, id);
           if (keep) kept.through = at;
           if (saved !== null && saved.sha !== "")
