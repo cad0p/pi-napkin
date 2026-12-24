@@ -91,7 +91,8 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   // The notes don't wait for the overview, which can take long to build.
   expect((await run(phases.notes)).checkpoint.phase).toBe("message");
   expect(wrote).toEqual([entry("notes", "The notes.")]);
-  expect((await run(phases.message)).status).toBe("terminal");
+  expect((await run(phases.message)).checkpoint.phase).toBe("fold");
+  expect((await run(phases.fold)).status).toBe("terminal");
   const both = [entry("notes", "The notes."), entry("message", "The map.")];
   expect(wrote).toEqual(both);
 
@@ -110,6 +111,67 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   await run(phases.notes);
   await run(phases.message);
   expect(wrote.length).toBe(3);
+});
+
+it("moves the notes in front of the chat's first words, so a copy begins as its first request did", async () => {
+  const { tx } = store();
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  await napkin.start(tx, 7);
+  const wrote: any[] = [];
+  const note = { role: "user", content: "The notes.", timestamp: 1 };
+  const hello = { role: "user", content: "Hello", timestamp: 2 };
+  const answer = { role: "assistant", content: [], timestamp: 3 };
+  const person = { id: 1, kind: "pi.user", model: [hello] };
+  const said = { id: 2, kind: "pi.assistant", model: [answer] };
+  const notes = {
+    id: 3,
+    kind: "pc.napkin:overview",
+    data: { op: "notes" },
+    model: [note],
+  };
+  const run = (inChat: any[]) =>
+    (napkin.tasks[0] as any).definition.phases.fold(
+      { state: { checkpoint: { phase: "fold", fold: 0 } } },
+      {
+        conversationId: 7,
+        entries: async () => ({ items: inChat }),
+        conversation: async () => ({
+          admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
+        }),
+        commit: async (change: (tx: unknown) => unknown) => change(tx),
+        now: () => 4,
+      },
+      {},
+    );
+  // The entry with the notes is placed behind the answer, so it is not in the chat yet: the fold waits.
+  expect((await run([person, said])).status).toBe("sleeping");
+  expect(wrote).toEqual([]);
+  // Behind the answer it is: the notes move in front of the person's first words, out of their own place.
+  expect((await run([person, said, notes])).status).toBe("terminal");
+  expect(wrote).toEqual([
+    {
+      type: "write",
+      entry: {
+        kind: "pc.napkin:order",
+        data: { op: "notes" },
+        edits: [
+          { target: 3, action: "omit" },
+          { target: 1, action: "replace", messages: [note, hello] },
+        ],
+      },
+    },
+  ]);
+  // A chat whose notes are already in front of its first words needs nothing, and neither does one with no words.
+  wrote.length = 0;
+  expect((await run([notes, person])).status).toBe("terminal");
+  expect((await run([said, notes])).status).toBe("terminal");
+  expect(wrote).toEqual([]);
 });
 
 it("lets a new chat's first request wait for the folders' notes, and no later one", async () => {
