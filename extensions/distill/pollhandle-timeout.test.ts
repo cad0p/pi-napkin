@@ -310,6 +310,12 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       /* intervalMinutes */ 1,
       /* maxDurationMinutes */ 100 / 60_000,
     );
+    // No least time between two runs: this test spawns two.
+    fs.mkdirSync(path.join(vault, ".pi"));
+    fs.writeFileSync(
+      path.join(vault, ".pi", "background-work.json"),
+      '{"maxBackgroundWait":0.0001}',
+    );
     // The parent's pre-agent watchdog is derived from the helper's own queue
     // bound plus the whole agent budget (PR #185 review, F4). Pin both to
     // zero here so the 100 ms budget below is what fires, not a real wait.
