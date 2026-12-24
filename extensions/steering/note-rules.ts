@@ -113,21 +113,22 @@ export function opsProblems(doc: unknown): string[] {
 
 const SUMMARY_REASON =
   "it looks like it holds a password or a key. It becomes a commit's title: say what the note is about, without the value";
-const NAMES =
-  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase)|pin)\b/iu;
+const BESIDE =
+  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))(?: \p{L}{1,20})? ["'`]?([^\s"'`*,;]{4,200})/giu;
 
 /**
  * A summary is a title that stays in the history when the note is corrected, and it is written short: "wifi password X",
- * with nothing between the name and the value. So here one made-up looking word beside such a name is enough.
+ * with nothing between the name and the value. So here a made-up looking word right after such a name is enough.
  */
 function summaryHoldsSecret(summary: string): boolean {
   return (
     secretsIn(summary).length > 0 ||
-    (NAMES.test(summary) &&
-      summary
-        .split(/[\s"'`*,;()]+/u)
-        .map((word) => word.replace(/[.:!?]+$/u, ""))
-        .some((word) => looksMadeUp(word) && !STAND_IN.test(word)))
+    [...summary.matchAll(BESIDE)]
+      .map((match) => (match[1] ?? "").replace(/[.:!?)\]]+$/u, ""))
+      .some(
+        (word) =>
+          looksMadeUp(word) && !word.includes("#") && !STAND_IN.test(word),
+      )
   );
 }
 
