@@ -7,3 +7,4 @@ dist/
 
 # Generated distill build helper bundle (scripts/build-helper.mjs)
 extensions/distill/create-workspace.mjs
+extensions/napkin-context/context-tool.mjs

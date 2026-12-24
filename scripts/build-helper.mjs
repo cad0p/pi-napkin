@@ -54,3 +54,42 @@ await build({
   },
 });
 console.log("built extensions/distill/create-workspace.mjs");
+
+/**
+ * `extensions/napkin-context/context-tool.mjs`: the napkin-context extension
+ * for one call in plain node (see context-tool.ts). It sits beside the
+ * sources for the same reason: overview-child.mjs is found there.
+ *
+ * pi's own two packages are not resolvable here either (see above), and what
+ * the extension takes from them only draws in pi's terminal, which nothing
+ * calls in this process. So they are replaced by empty ones; a new import from
+ * them that isn't listed fails this build.
+ */
+await build({
+  entryPoints: ["extensions/napkin-context/context-tool-main.ts"],
+  outfile: "extensions/napkin-context/context-tool.mjs",
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  external: ["@cad0p/napkin", "@cad0p/napkin/*"],
+  plugins: [
+    {
+      name: "no-terminal",
+      setup(built) {
+        built.onResolve({ filter: /^@earendil-works\/pi-/ }, ({ path }) => ({
+          path,
+          namespace: "no-terminal",
+        }));
+        built.onLoad({ filter: /.*/, namespace: "no-terminal" }, () => ({
+          contents:
+            "export const keyHint = () => ''; export class Text {} export class Markdown {}",
+        }));
+      },
+    },
+  ],
+  banner: {
+    js: "// GENERATED FILE — built by scripts/build-helper.mjs from extensions/napkin-context/context-tool-main.ts. Do not edit.",
+  },
+});
+console.log("built extensions/napkin-context/context-tool.mjs");
