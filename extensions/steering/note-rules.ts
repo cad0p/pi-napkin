@@ -15,30 +15,39 @@ const KEYS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{16,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{16,}/g,
   /\bglpat-[A-Za-z0-9_-]{16,}/g,
-  /\bsk-[A-Za-z0-9_-]{16,}/g,
+  /\bsk-(?:[a-z0-9]+-)*[0-9a-f]{32,}\b/g,
+  /\bsk-(?=[\w-]*\d)(?=[\w-]*[A-Z])(?=[\w-]*[a-z])[\w-]{20,}/g,
   /\b[rs]k_(?:live|test)_[A-Za-z0-9]{12,}/g,
-  /\bAKIA[0-9A-Z]{12,}/g,
   /\bAIza[A-Za-z0-9_-]{20,}/g,
   /\bxox[a-z]-[A-Za-z0-9-]{10,}/g,
   /\btskey-[A-Za-z0-9-]{10,}/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
-  /-----BEGIN [A-Z ]*PRIVATE KEY/g,
-  /\botpauth(?:-migration)?:\/\//gi,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{40,}/g,
+  /\botpauth:\/\/[^\s"'\u0060]*secret=[A-Z2-7]{16,}/gi,
 ];
 
-/** "the wifi password is X", "PIN: X", "token = X". */
+/** "the wifi password is X", "Password for the router: X": at most four plain words between the name and the value. */
 const NAMED =
-  /\b(?:pass(?:word|wort|phrase|code)|pwd|pin(?: code)?|secret|token|api[ _-]?key|access key|recovery (?:code|key|phrase))\b[^\n.;]{0,60}?(?:\bis\b|\bwas\b|\bè\b|:|=)\s*["'\u0060*]*([^\s"'\u0060*,;]{4,})/giu;
+  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))[*_\u0060"]*(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]*:|[*_]*\s?=)\s*["'\u0060*]*([^\s"'\u0060*,;]{4,})/giu;
 /** What stands there and is none: an address, a path, a variable's name, a placeholder, a date, a time, a version. */
 const NO_VALUE =
   /^(?:[a-z][a-z0-9+.-]*:\/\/|[~./<$({[]|[A-Z][A-Z0-9]*_[A-Z0-9_]*$|\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|v?\d+(?:\.\d+)+$|[*x.…]+$)/;
 
-/** Letters and digits mixed, and none of what code, a package or an address holds. */
+/** What tests and docs write where a secret goes: ABC-SECRET-1, base64, UInt64, 32-byte. */
+const STAND_IN =
+  /0123456789|1234567890|JBSWY3DPEHPK3PXP|EXAMPLE|SECRET|CANARY|^base(?:32|64)|^U?Int\d+$|^\d+-[a-z]+$|^[A-Z-]+\d*$|^(?=.*[A-Z]{5})[A-Z0-9_-]+$/;
+
+/** Letters and digits mixed as a made-up value has them, and nothing that code, a package or an address holds. */
 function looksMadeUp(value: string): boolean {
+  const digits = value.match(/\d/g)?.length ?? 0;
   return (
     value.length >= 6 &&
-    /\d/.test(value) &&
     /\p{L}/u.test(value) &&
+    (digits > 1 ||
+      (digits === 1 &&
+        value.length >= 12 &&
+        /\p{Lu}/u.test(value) &&
+        /\p{Ll}/u.test(value))) &&
     !NO_VALUE.test(value) &&
     !/[(){}[\]|=<>&$/\\:…]|\.\p{L}|@\d/u.test(value)
   );
@@ -51,15 +60,29 @@ export function secretsIn(text: string): string[] {
     ...[...text.matchAll(NAMED)]
       .map((match) => (match[1] ?? "").replace(/[.:!?)\]]+$/u, ""))
       .filter(looksMadeUp),
-  ];
+  ].filter((value) => !STAND_IN.test(value));
 }
 
 /** A file that gives agents their orders: changed by a person or at a person's word, never by a distill. */
 export const isAgentFile = (path: string): boolean =>
   /(?:^|\/)(?:AGENTS|CLAUDE|NAPKIN)\.md$/i.test(path);
 
-export const SECRET_REASON =
-  "it holds something that looks like a password or a key. Leave the value out; saying where it is kept is fine";
+/** Where text holds a password or a key that before did not, by line, and what to write there; never the value. */
+export function secretProblem(text: string, before = ""): string | undefined {
+  const fresh = secretsIn(text).filter((value) => !before.includes(value));
+  if (fresh.length === 0) return undefined;
+  const lines = [
+    ...new Set(
+      fresh.map((value) => text.slice(0, text.indexOf(value)).split("\n").length),
+    ),
+  ].sort((a, b) => a - b);
+  return (
+    (lines.length > 1 ? "lines " : "line ") +
+    lines.join(", ") +
+    ' looks like a password or a key. Write where it is kept instead of the value, like "the wifi password is in Bitwarden"'
+  );
+}
+
 export const AGENT_FILE_REASON =
   "that file tells agents what to do, and a distill does not change it";
 
@@ -68,19 +91,18 @@ export function opsProblems(doc: unknown): string[] {
   const { ops, summary } = (doc ?? {}) as { ops?: unknown; summary?: unknown };
   if (!Array.isArray(ops)) return [];
   const problems = ops.flatMap((op, at) => {
-    const path = String(op?.path ?? "");
-    // What a replace takes away may hold one: that is how it goes.
-    const { old: _old, ...written } = (op ?? {}) as Record<string, unknown>;
+    const { old, ...written } = (op ?? {}) as Record<string, unknown>;
+    // Taking one out of a note is fine, and so is leaving one where it was.
+    const secret = strings(written)
+      .map((text) => secretProblem(text, String(old ?? "")))
+      .find((one) => one !== undefined);
     return [
-      ...(isAgentFile(path) ? [AGENT_FILE_REASON] : []),
-      ...(strings(written).some((text) => secretsIn(text).length > 0)
-        ? [SECRET_REASON]
-        : []),
-    ].map((why) => "ops[" + at + "]: " + why);
+      ...(isAgentFile(String(written.path ?? "")) ? [AGENT_FILE_REASON] : []),
+      ...(secret === undefined ? [] : [secret]),
+    ].map((why) => `ops[${at}]: ${why}`);
   });
-  return secretsIn(String(summary ?? "")).length > 0
-    ? [...problems, "summary: " + SECRET_REASON]
-    : problems;
+  const secret = secretProblem(String(summary ?? ""));
+  return secret === undefined ? problems : [...problems, `summary: ${secret}`];
 }
 
 /** Every text in a value, a frontmatter's "key: value" as one. */

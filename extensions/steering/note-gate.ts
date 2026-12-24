@@ -4,7 +4,7 @@
 import * as fs from "node:fs";
 import type { PredicateContext } from "@cad0p/pi-steering";
 import { resultingContent, targetPathOf } from "./frontmatter.ts";
-import { opsProblems, SECRET_REASON, secretsIn } from "./note-rules.ts";
+import { opsProblems, secretProblem } from "./note-rules.ts";
 
 /**
  * The steering side of ./note-rules.ts: what a write or an edit would put
@@ -14,33 +14,40 @@ import { opsProblems, SECRET_REASON, secretsIn } from "./note-rules.ts";
  * distill wrapper lands <scratch>/ops.json by itself when the child did not.
  */
 
-/** What this call puts into the file: its whole content, or an edit's new texts. */
-function addedText(ctx: PredicateContext): string {
-  if (ctx.tool === "write")
-    return typeof ctx.input.content === "string" ? ctx.input.content : "";
-  if (ctx.tool !== "edit") return "";
-  return (ctx.input.edits ?? []).map((edit) => edit.newText).join("\n");
+/** What this call adds: a new file's text, or each of an edit's new texts, with the name the refusal gives it. */
+function added(ctx: PredicateContext): { text: string; name: string }[] {
+  if (ctx.tool === "write") {
+    const { content } = ctx.input;
+    return typeof content === "string" ? [{ text: content, name: "" }] : [];
+  }
+  if (ctx.tool !== "edit") return [];
+  return (ctx.input.edits ?? []).map((edit, at) => ({
+    text: edit.newText,
+    name: `edits[${at}].newText, `,
+  }));
 }
 
-/**
- * when.addsSecret - the call puts a password or a key into the file that was
- * not in it. One that was there already never stops other work on the note.
- */
-export function addsSecret(args: unknown, ctx: PredicateContext): boolean {
-  if (args !== true) return false;
-  const added = secretsIn(addedText(ctx));
-  if (added.length === 0) return false;
+/** What is wrong with the text this call adds. A secret that was in the note already never stops other work on it. */
+function secretsAdded(ctx: PredicateContext): string[] {
   let before = "";
   try {
     before = fs.readFileSync(targetPathOf(ctx) ?? "", "utf-8");
   } catch {
     // A new note: all of it is new.
   }
-  return added.some((one) => !before.includes(one));
+  return added(ctx).flatMap(({ text, name }) => {
+    const problem = secretProblem(text, before);
+    return problem === undefined ? [] : [name + problem];
+  });
+}
+
+/** when.addsSecret - the call puts a password or a key into the file that was not in it. */
+export function addsSecret(args: unknown, ctx: PredicateContext): boolean {
+  return args === true && secretsAdded(ctx).length > 0;
 }
 
 export const addsSecretReason = (ctx: PredicateContext): string =>
-  "this " + ctx.tool + " was refused, " + SECRET_REASON + ".";
+  `this ${ctx.tool} was refused: ${secretsAdded(ctx).join("; ")}.`;
 
 function problemsOf(ctx: PredicateContext): string[] {
   try {

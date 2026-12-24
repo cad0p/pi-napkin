@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { isAgentFile, opsProblems, secretsIn } from "./note-rules.ts";
+import { isAgentFile, opsProblems, secretProblem, secretsIn } from "./note-rules.ts";
 
 // Every value here is made up.
 const KEY = "ghp_" + "a1B2".repeat(6);
@@ -27,9 +27,22 @@ describe("secretsIn", () => {
       "the token was 0.14.0",
       "token = secrets.a1.b2",
       "password: https://vault.example/x1",
+      "GET /login?token=ABCSECRET1",
+      "each secret is base64",
+      "cancelWait(token: UInt64)",
+      "the pin is d534a16b",
+      "Scheduled pwd report (id: a1b2c3d4)",
+      "a PKCS#8 PEM (-----BEGIN PRIVATE KEY-----)",
     ])
       expect(secretsIn(text), text).toEqual([]);
   });
+});
+
+test("secretProblem names the line, not the value, and only what is new", () => {
+  const text = "one\ntwo\npassword: hunter22x";
+  expect(secretProblem(text)).toMatch(/^line 3 /);
+  expect(secretProblem(text)).not.toMatch(/hunter/);
+  expect(secretProblem(text, "password: hunter22x")).toBeUndefined();
 });
 
 test("isAgentFile", () => {
