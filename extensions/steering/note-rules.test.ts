@@ -87,6 +87,14 @@ describe("opsProblems", () => {
     expect(of({ op: "daily", text: "x" }, KEY)).toHaveLength(1);
   });
 
+  test("a summary with a value beside the word password, however short", () => {
+    const op = { op: "daily", text: "x" };
+    const [why] = of(op, "wifi password hunter22x and the router");
+    expect(why).toMatch(/^summary: /);
+    expect(why).not.toContain("hunter");
+    expect(of(op, "the wifi password is in Bitwarden, PR 6246")).toEqual([]);
+  });
+
   test("taking one out is fine", () => {
     expect(
       of({ op: "replace", path: "a.md", old: KEY, new: "in Bitwarden" }),

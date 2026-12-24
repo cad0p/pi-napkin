@@ -106,8 +106,29 @@ export function opsProblems(doc: unknown): string[] {
       ...(secret === undefined ? [] : [secret]),
     ].map((why) => `ops[${at}]: ${why}`);
   });
-  const secret = secretProblem(String(summary ?? ""));
-  return secret === undefined ? problems : [...problems, `summary: ${secret}`];
+  return summaryHoldsSecret(String(summary ?? ""))
+    ? [...problems, `summary: ${SUMMARY_REASON}`]
+    : problems;
+}
+
+const SUMMARY_REASON =
+  "it looks like it holds a password or a key. It becomes a commit's title: say what the note is about, without the value";
+const NAMES =
+  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase)|pin)\b/iu;
+
+/**
+ * A summary is a title that stays in the history when the note is corrected, and it is written short: "wifi password X",
+ * with nothing between the name and the value. So here one made-up looking word beside such a name is enough.
+ */
+function summaryHoldsSecret(summary: string): boolean {
+  return (
+    secretsIn(summary).length > 0 ||
+    (NAMES.test(summary) &&
+      summary
+        .split(/[\s"'`*,;()]+/u)
+        .map((word) => word.replace(/[.:!?]+$/u, ""))
+        .some((word) => looksMadeUp(word) && !STAND_IN.test(word)))
+  );
 }
 
 /** Every text in a value, a frontmatter's "key: value" as one. */
