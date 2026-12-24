@@ -8,7 +8,10 @@
 // change with the vault, and the provider would read the whole chat again. A fork keeps the copy of its chat, if it has one.
 //
 // THE FOLDERS' NOTES ARE IN THE FIRST REQUEST, as in the CLI. An app may make a chat together with its first message, and
-// what is written into a chat at work lands behind the answer: the first request waits for them and takes them along.
+// what is written into a chat at work lands behind the answer: the first request waits for them and takes them along,
+// and a second entry moves them in front of the person's first words in every request that reads the chat after that.
+// Without it a copy's first request began with the person's words where the chat's began with the notes, and the provider
+// read the whole prompt again (roam-memory-c, the reader of #6638).
 //
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-context.mjs), and the half has no node_modules to import from.
@@ -41,6 +44,8 @@ const DONE = {
 // The time limits of env.exec are SECONDS.
 const OVERVIEW_S = 330;
 const CALL_S = 180;
+/** How long a chat is looked at for the entry that carries its notes, a second apart, after its run went idle. */
+const FOLD_TRIES = 5;
 /** A request of the chat waits for its sentence no longer than this. */
 const PROMPT_S = 10;
 /** The hooks around a request belong to this task of pi-durable. */
@@ -151,6 +156,83 @@ export function contextExtension(app: App) {
     } while (cursor !== undefined);
     return false;
   };
+  /**
+   * The folders' notes in front of the chat's first words in every request that reads the chat, as the CLI has them.
+   * The entry that carries them lands behind the answer (a chat is busy while it works) while the first request puts
+   * them in front of what the person wrote: an edit moves them where that request has them, and leaves the carrying
+   * entry itself out of the context, as the edit holds its text. A copy of the chat, and the chat's own next turns,
+   * read the same messages, so the provider's cache still fits them.
+   */
+  const fold = async (
+    runtime: Any,
+    context: Any,
+  ): Promise<"done" | "waiting"> => {
+    let person = 0;
+    let carrying = 0;
+    let done = false;
+    let notes: readonly Any[] = [];
+    let said: readonly Any[] = [];
+    let cursor: Any;
+    do {
+      const page: Any = await runtime.entries(
+        { order: "ascending" },
+        500,
+        cursor,
+        context,
+      );
+      for (const entry of page.items) {
+        // A fork's history holds entries of the chat it comes from: an edit of those is no business of this chat's.
+        if (String(entry.conversationId) !== String(runtime.conversationId))
+          continue;
+        const mine =
+          entry.kind === app.name + ":overview" ||
+          entry.kind === app.name + ":order";
+        if (entry.kind === app.name + ":order" && entry.data?.op === "notes")
+          done = true;
+        if (
+          entry.kind === app.name + ":overview" &&
+          entry.data?.op === "notes"
+        ) {
+          carrying = Number(entry.id);
+          notes = entry.model ?? [];
+        }
+        if (person === 0 && !mine) {
+          const word = (entry.model ?? []).find(
+            (one: Any) => one.role === "user",
+          );
+          if (word !== undefined) {
+            person = Number(entry.id);
+            said = entry.model ?? [];
+          }
+        }
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    // Done, or nothing to move: the notes are already in front of the first words, or no words were written yet.
+    if (done || person === 0 || (carrying > 0 && person > carrying))
+      return "done";
+    // The notes' entry is placed behind the answer (a chat is busy while it works), so it may not be in the chat yet.
+    if (carrying === 0) return "waiting";
+    const chat = await runtime.conversation(runtime.conversationId, context);
+    await runtime.commit(async (tx: Any) => {
+      await chat?.admit(tx, {
+        type: "write",
+        entry: {
+          kind: app.name + ":order",
+          data: { op: "notes" },
+          edits: [
+            { target: carrying, action: "omit" },
+            {
+              target: person,
+              action: "replace",
+              messages: [...notes, ...said],
+            },
+          ],
+        },
+      });
+    }, context);
+    return "done";
+  };
   /** One of the two texts: asked for, written into the chat, and tried again when it fails. */
   const phase =
     (op: "notes" | "message") =>
@@ -209,7 +291,10 @@ export function contextExtension(app: App) {
               status: "running",
               checkpoint: { phase: "message", failed: 0 },
             }
-          : DONE;
+          : {
+              status: "running",
+              checkpoint: { phase: "fold", failed: 0, fold: 0 },
+            };
       }, context);
       if (op === "notes") first.get(String(id))?.came(model);
     };
@@ -222,6 +307,27 @@ export function contextExtension(app: App) {
       phases: {
         notes: phase("notes"),
         message: phase("message"),
+        // After both, so that the chat's own next turns and a copy of it begin as its first request did.
+        fold: async (task: Any, runtime: Any, context: Any) => {
+          if ((await fold(runtime, context)) === "done") return DONE;
+          // The entry that carries the notes is placed at the end of a run, because a write that changes what the model
+          // sees waits while the chat works. A run can take an hour: the wait is the chat going idle, not a clock.
+          const chat = await runtime.conversation(
+            runtime.conversationId,
+            context,
+          );
+          await chat?.waitForIdle(context);
+          if ((await fold(runtime, context)) === "done") return DONE;
+          // The placement is a commit of its own at that boundary: a second more, and then the chat keeps the order it
+          // had, as an app that refused the write never places it.
+          const tried: number = task.state.checkpoint.fold ?? 0;
+          if (tried >= FOLD_TRIES) return DONE;
+          return {
+            status: "sleeping",
+            until: runtime.now() + 1000,
+            checkpoint: { phase: "fold", failed: 0, fold: tried + 1 },
+          };
+        },
         // A task of an older version, from before the notes had a step of their own.
         bring: phase("notes"),
       },
