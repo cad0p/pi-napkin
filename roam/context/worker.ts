@@ -14,7 +14,7 @@ export default defineFacet((host) => {
       name: "pc.napkin",
       // In the chat's zone, as its other tools: the vault's index is written by whoever may write the vault.
       command: () => [
-          process.env.PC_NAPKIN_CONTEXT ||
+        process.env.PC_NAPKIN_CONTEXT ||
           "/usr/local/lib/pc-distill/pc-napkin-context",
       ],
       commit: (change, context) =>
