@@ -1,5 +1,5 @@
 /**
- * One call of this extension without a pi session (context-tool.ts): what
+ * One call of this extension without a pi session (one-call.ts): what
  * Pi Roam and bb run. It must say what a pi session is told, word for word.
  */
 import * as fs from "node:fs";
@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MARKER } from "@cad0p/napkin/vault";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { answer } from "./context-tool";
+import { answer } from "./one-call";
 
 let vault: string;
 let bare: string;

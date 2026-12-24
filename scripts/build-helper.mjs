@@ -57,7 +57,7 @@ console.log("built extensions/distill/create-workspace.mjs");
 
 /**
  * `extensions/napkin-context/context-tool.mjs`: the napkin-context extension
- * for one call in plain node (see context-tool.ts). It sits beside the
+ * for one call in plain node (see one-call.ts). It sits beside the
  * sources for the same reason: overview-child.mjs is found there.
  *
  * pi's own two packages are not resolvable here either (see above), and what
