@@ -72,6 +72,15 @@ export async function ask(
   try {
     return JSON.parse(out.trim().split("\n").at(-1) ?? "");
   } catch {
+    // The vault and its command are on the slice; a chat may run on another machine, over ssh.
+    if (
+      got?.value?.exitCode === 127 ||
+      /ENOENT|not[ _]found/i.test(String(got?.error?.message ?? ""))
+    )
+      return {
+        error:
+          "This chat runs on a machine that doesn't hold the notes. A chat on the slice itself can read them.",
+      };
     return {
       error:
         err.trim().split("\n").at(-1) ||
