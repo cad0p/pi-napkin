@@ -1,17 +1,67 @@
 import { describe, expect, it } from "vitest";
-import { dueAt, landed, modelOf } from "./distill";
+import {
+  firstRequestAt,
+  labelOf,
+  landed,
+  lastRequestAt,
+  lateMs,
+  mayRun,
+  modelOf,
+  runName,
+} from "./distill";
 
 describe("when a chat is distilled", () => {
   const min = 60_000;
-  it("waits for three quiet minutes, and for the vault's own interval", () => {
-    expect(dueAt({ ranAt: 100 * min, doneAt: 0 }, 30 * min)).toBe(103 * min);
-    expect(dueAt({ ranAt: 100 * min, doneAt: 95 * min }, 30 * min)).toBe(
-      125 * min,
-    );
-    expect(dueAt({ ranAt: 124 * min, doneAt: 95 * min }, 30 * min)).toBe(
-      127 * min,
-    );
+  it("counts the quiet time from the start of the last request, where the prompt cache counts from", () => {
+    const entries = [
+      { model: [] },
+      { kind: "pc.distill:saved" },
+      {
+        model: [
+          { role: "assistant", timestamp: 100 * min },
+          { role: "toolResult", timestamp: 104 * min },
+        ],
+      },
+      { model: [{ role: "assistant", timestamp: 90 * min }] },
+    ];
+    expect(lastRequestAt(entries, 110 * min)).toBe(100 * min);
+    expect(lastRequestAt([{ model: [] }], 110 * min)).toBe(110 * min);
+    expect(lastRequestAt(entries, 95 * min)).toBe(95 * min);
   });
+
+  it("counts the vault's interval from the first request that no run has read", () => {
+    const at = (timestamp: number) => ({
+      model: [{ role: "user" }, { role: "assistant", timestamp }],
+    });
+    expect(firstRequestAt([{ model: [] }, {}, at(90), at(100)])).toBe(90);
+    expect(firstRequestAt([{ model: [] }])).toBe(0);
+  });
+
+  it("tries a save that failed again, never more than an hour apart", () => {
+    expect([0, 1, 4, 20].map((late) => lateMs(late) / min)).toEqual([
+      5, 10, 60, 60,
+    ]);
+  });
+});
+
+it("waits for the person's next message after three failures in a row", () => {
+  expect(mayRun({}, 0)).toBe(false);
+  expect(mayRun({}, 8)).toBe(true);
+  expect(mayRun({ failures: { count: 2, heard: 8 } }, 8)).toBe(true);
+  expect(mayRun({ failures: { count: 3, heard: 8 } }, 8)).toBe(false);
+  expect(mayRun({ failures: { count: 3, heard: 8 } }, 9)).toBe(true);
+});
+
+it("names a run by its session too: two sessions count from 1 alike", () => {
+  expect(runName("01a2-b", 1, 7)).toBe("chat-01a2b-1-7");
+  expect(runName("01a2-c", 1, 7)).not.toBe(runName("01a2-b", 1, 7));
+});
+
+it("names the commit by the chat's name, in what napkin takes as a label", () => {
+  expect(labelOf("a/b: `c`\n  d..e", "7")).toBe("a b: c d.e");
+  expect(labelOf("--x", "7")).toBe("x");
+  expect(labelOf("", "7")).toBe("chat 7");
+  expect(labelOf("home wifi hunter22x", "7")).toBe("chat 7");
 });
 
 it("uses the vault's own distill model, else the chat's", () => {
@@ -39,5 +89,6 @@ describe("the landing step's line", () => {
 
   it("calls silence a failure", () => {
     expect(landed("").outcome).toBe("failed");
+    expect(landed("", "noise\nno such file\n").say).toContain("no such file");
   });
 });

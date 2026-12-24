@@ -26,12 +26,20 @@ const KEYS: readonly RegExp[] = [
   /\botpauth:\/\/[^\s"'\u0060]*secret=[A-Z2-7]{16,}/gi,
 ];
 
+/** The names people give a secret. */
+const SECRET_NAME =
+  "pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase)";
+
 /**
  * "the wifi password is X", "Password for the router: X", "**Password:** X": at most four plain words between the name
  * and the value. Every repeat has a limit, so that one long odd line can't hold up a session.
  */
-const NAMED =
-  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))[*_\u0060"]{0,4}(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]{0,4}:[*_]{0,4}|[*_]{0,4}\s?=)\s{0,4}["'\u0060*]{0,4}([^\s"'\u0060*,;]{4,200})/giu;
+const NAMED = new RegExp(
+  `\\b(?:${SECRET_NAME})` +
+    /[*_\u0060"]{0,4}(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]{0,4}:[*_]{0,4}|[*_]{0,4}\s?=)\s{0,4}["'\u0060*]{0,4}([^\s"'\u0060*,;]{4,200})/u
+      .source,
+  "giu",
+);
 /** What stands there and is none: an address, a path, a variable's name, a placeholder, a date, a time, a version. */
 const NO_VALUE =
   /^(?:[a-z][a-z0-9+.-]*:\/\/|[~./<$({[]|[A-Z][A-Z0-9]*_[A-Z0-9_]*$|\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|v?\d+(?:\.\d+)+$|[*x.…]+$)/;
@@ -104,11 +112,53 @@ export function opsProblems(doc: unknown): string[] {
     return [
       ...(isAgentFile(String(written.path ?? "")) ? [AGENT_FILE_REASON] : []),
       ...(secret === undefined ? [] : [secret]),
+      ...(op?.op === "create" && nameHoldsSecret(String(written.path ?? ""))
+        ? [NAME_REASON]
+        : []),
     ].map((why) => `ops[${at}]: ${why}`);
   });
-  const secret = secretProblem(String(summary ?? ""));
-  return secret === undefined ? problems : [...problems, `summary: ${secret}`];
+  return titleHoldsSecret(String(summary ?? ""))
+    ? [...problems, `summary: ${TITLE_REASON}`]
+    : problems;
 }
+
+export const TITLE_REASON =
+  "it looks like it holds a password or a key. It becomes a commit's title: say what the note is about, without the value";
+const TITLE_NAME = new RegExp(
+  `\\b(?:${SECRET_NAME}|passcode|wi[ -]?fi)\\b`,
+  "iu",
+);
+/** A commit's id, issue123, PR123. */
+const REFERENCE = /^(?:[0-9a-f]{7,40}|(?:issue|pr)\d+)$/i;
+
+/**
+ * Whether a commit's title would hold a secret: a run's summary, or a chat's name. A title stays in the history when
+ * the note is corrected, and it is written short, in any order: "home wifi X", "password for the router X". So a
+ * secret's name anywhere and a made-up looking word anywhere are enough; a title refused for nothing is written again.
+ */
+export function titleHoldsSecret(title: string): boolean {
+  return (
+    secretsIn(title).length > 0 ||
+    (TITLE_NAME.test(title) &&
+      title
+        // "wifi:X", but not the time 10:15Z-11:20Z.
+        .split(/[\s"'`*,;()]+|(?<=\p{L})[:=]+/u)
+        .map((word) => word.replace(/[.:!?)\]]+$/u, ""))
+        .some(
+          (word) =>
+            looksMadeUp(word) &&
+            !word.includes("#") &&
+            !REFERENCE.test(word) &&
+            !STAND_IN.test(word),
+        ))
+  );
+}
+
+const NAME_REASON =
+  "the note's file name looks like it holds a password or a key. Name the note after what it is about, without the value";
+/** The same for a new note's path, whose words stand between dashes. */
+const nameHoldsSecret = (path: string): boolean =>
+  titleHoldsSecret(path.replace(/\.md$/i, "").replace(/[/_-]+/g, " "));
 
 /** Every text in a value, a frontmatter's "key: value" as one. */
 function strings(value: unknown): string[] {

@@ -1,0 +1,39 @@
+// Distill in bb: what durable/distill.ts asks of an app, spelled for pc-agentd, bb's agent service on a slice.
+// Laid as durable/index.ts of the folder scripts/build-durable.mjs builds, beside the same distill.js Pi Roam loads.
+// The fork is pc-agentd's own copy of the subagent engine's task (src/chatfork.ts there).
+import { distill } from "../distill.js";
+
+type Host = {
+  log(message: string): void;
+  notice(message: string, level?: "info" | "warning" | "error"): void;
+  readonly home: string;
+  readonly conversation: { name(conversationId: string): string | undefined };
+};
+
+/** The entries bb writes for what somebody typed (pc-agentd src/inputs.ts): a turn, one in a shared space, a steer. */
+const TYPED = ["pi.user", "pc.memberframe.input", "pc.steer"];
+
+export default function factory(host: Host) {
+  const docs =
+    process.env.PC_VAULT_DIR ||
+    `${process.env.PC_PERSON_HOME || host.home}/docs`;
+  const { byHand: _byHand, ...extension } = distill({
+    name: "pc.distill",
+    vaultPath: docs,
+    land: () => [
+      process.env.PC_DISTILL_LAND ||
+        "/usr/local/lib/pc-distill/pc-distill-land",
+      "--docs",
+      docs,
+    ],
+    quietMs: Number(process.env.PC_NOTES_QUIET_MS) || undefined,
+    person: (entry: { kind?: unknown }) => TYPED.includes(String(entry?.kind)),
+    // One store holds every chat of this bb, so a conversation's number is a name of its own.
+    chat: (conversation: unknown) => ({
+      name: host.conversation.name(String(conversation)) ?? "",
+      id: "bb",
+    }),
+    log: (message: string) => host.log(`pc.distill: ${message}`),
+  });
+  return extension;
+}

@@ -24,17 +24,30 @@ await build({
   format: "esm",
   target: "es2023",
   charset: "utf8",
+  external: ["node:*"],
   loader: { ".md": "text" },
   banner: {
     js: "// GENERATED: cad0p/pi-napkin scripts/build-durable.mjs, from durable/distill.ts. Do not edit.",
   },
 });
-for (const file of ["plugin.ts", "worker.ts", "web.tsx", "web.module.css"])
-  copyFileSync(join("roam", file), join(folder, file));
+for (const file of [
+  "plugin.ts",
+  "contract.ts",
+  "worker.ts",
+  "web.tsx",
+  "commands.tsx",
+  "web.module.css",
+])
+  copyFileSync(join("roam/distill", file), join(folder, file));
+// bb's half: pc-agentd loads durable/index.ts of the same folder.
+mkdirSync(join(folder, "durable"));
+copyFileSync("bb/distill/index.ts", join(folder, "durable/index.ts"));
+// What the plugins here share is laid into each: a plugin's folder stands alone on a slice.
+copyFileSync("roam/docs-address.ts", join(folder, "docs-address.ts"));
 const json = (file, value) =>
   writeFileSync(join(folder, file), `${JSON.stringify(value, null, 2)}\n`);
 json("plugin.json", {
-  ...JSON.parse(readFileSync("roam/plugin.json", "utf8")),
+  ...JSON.parse(readFileSync("roam/distill/plugin.json", "utf8")),
   version,
 });
 json("package.json", {

@@ -4,6 +4,7 @@ import {
   opsProblems,
   secretProblem,
   secretsIn,
+  titleHoldsSecret,
 } from "./note-rules.ts";
 
 // Every value here is made up.
@@ -16,6 +17,7 @@ describe("secretsIn", () => {
       "The wifi password is Zebra-lamp-42.",
       "password: \u0060hunter22x\u0060",
       "la password è Zebra-lamp-42",
+      "Password for the router: Zebra-lamp-42",
       "- **Password:** \u0060hunter22x\u0060",
     ])
       expect(secretsIn(text), text).toHaveLength(1);
@@ -70,6 +72,38 @@ test("isAgentFile", () => {
     expect(isAgentFile(path), path).toBe(false);
 });
 
+test("titleHoldsSecret: a secret's name and a made-up word, in any order", () => {
+  for (const title of [
+    "wifi password hunter22x",
+    "wifi: hunter22x",
+    "wifi:hunter22x",
+    "wifi=hunter22x",
+    "home wifi hunter22x",
+    "password for the router hunter22x",
+    "password for the router in the hall upstairs: hunter22x",
+    "new wifi password (hunter22x)",
+    "hunter22x is the new Wi-Fi password",
+    "router password -> hunter22x",
+    "la password del wifi hunter22x",
+    "passcode of the safe 88b12c",
+    "notes about " + KEY,
+  ])
+    expect(titleHoldsSecret(title), title).toBe(true);
+  for (const title of [
+    "password manager decision",
+    "wifi password moved to Bitwarden",
+    "home wifi: new router, 5 GHz off",
+    "token budget of 200k for PR #6246",
+    "secret scan fixed in 1b04971a",
+    "API key rotation on 2026-12-24 at 10:30",
+    "token refresh in pi 0.14.0",
+    "secrets moved to ~/keys/a1b2",
+    "hunter22x, the new cat",
+    "10:15A-11:20A quiet, Wi-Fi stable",
+  ])
+    expect(titleHoldsSecret(title), title).toBe(false);
+});
+
 describe("opsProblems", () => {
   const of = (op: object, summary?: string) =>
     opsProblems({ version: 1, summary, ops: [op] });
@@ -85,6 +119,33 @@ describe("opsProblems", () => {
       expect(of(op).join()).not.toMatch(/ghp_|hunter/);
     }
     expect(of({ op: "daily", text: "x" }, KEY)).toHaveLength(1);
+  });
+
+  test("a summary with a value beside the word password, however short", () => {
+    const op = { op: "daily", text: "x" };
+    const [why] = of(op, "wifi password hunter22x and the router");
+    expect(why).toMatch(/^summary: /);
+    expect(why).not.toContain("hunter");
+    expect(of(op, "the wifi password is in Bitwarden, PR 6246")).toEqual([]);
+  });
+
+  test("a new note's file name with a password in it", () => {
+    const made = (path: string) => of({ op: "create", path, body: "x" });
+    for (const path of [
+      "home/wifi-password-hunter22x.md",
+      "home/wi-fi_hunter22x.md",
+    ]) {
+      expect(made(path), path).toHaveLength(1);
+      expect(made(path).join()).not.toContain("hunter");
+    }
+    for (const path of [
+      "home/2026-12-24-wifi-password-moved.md",
+      "home/2026-12-24-issue123-token-trim.md",
+    ])
+      expect(made(path), path).toEqual([]);
+    expect(
+      of({ op: "append", path: "home/wifi-hunter22x.md", text: "x" }),
+    ).toEqual([]);
   });
 
   test("taking one out is fine", () => {
