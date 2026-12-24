@@ -7,6 +7,11 @@ import {
 import { napkinContext } from "./context.js";
 import { contextPlugin } from "./plugin.ts";
 
+const env = (name: string): string => process.env[name] ?? "";
+/** Where a slice looks for the vault when the chat's folder is in none, as for the distill. */
+const docs =
+  env("PC_VAULT_DIR") || `${env("PC_PERSON_HOME") || env("HOME")}/docs`;
+
 export default defineFacet((host) => {
   contribute(host, contextPlugin.id("vault"), (self) => {
     const harness = self.registry(SessionHarness);
@@ -14,8 +19,10 @@ export default defineFacet((host) => {
       name: "pc.napkin",
       // In the chat's zone, as its other tools: the vault's index is written by whoever may write the vault.
       command: () => [
-        process.env.PC_NAPKIN_CONTEXT ||
+        env("PC_NAPKIN_CONTEXT") ||
           "/usr/local/lib/pc-distill/pc-napkin-context",
+        "--docs",
+        docs,
       ],
       commit: (change, context) =>
         harness.value?.durable.commit(change as never, context),
