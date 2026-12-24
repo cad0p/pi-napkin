@@ -57,7 +57,7 @@ jobs:
           git config --global init.defaultBranch main
       - run: pnpm install --frozen-lockfile
       - name: Lint
-        run: ./node_modules/.bin/biome check extensions/ shared/ durable/ roam/
+        run: ./node_modules/.bin/biome check --diagnostic-level=error extensions/ shared/ durable/ roam/
       - name: Type check
         run: ./node_modules/.bin/tsc --noEmit
       # The detached workspace-build helper ships as a prebuilt ESM bundle

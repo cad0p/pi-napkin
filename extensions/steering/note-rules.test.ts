@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import { isAgentFile, opsProblems, secretProblem, secretsIn } from "./note-rules.ts";
+import {
+  isAgentFile,
+  opsProblems,
+  secretProblem,
+  secretsIn,
+} from "./note-rules.ts";
 
 // Every value here is made up.
 const KEY = "ghp_" + "a1B2".repeat(6);
@@ -76,7 +81,9 @@ describe("opsProblems", () => {
   });
 
   test("a file agents obey", () => {
-    expect(of({ op: "append", path: "x/AGENTS.md", text: "x" })).toHaveLength(1);
+    expect(of({ op: "append", path: "x/AGENTS.md", text: "x" })).toHaveLength(
+      1,
+    );
   });
 
   test("anything else is no ops", () => {
