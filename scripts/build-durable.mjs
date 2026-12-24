@@ -39,6 +39,9 @@ for (const file of [
   "web.module.css",
 ])
   copyFileSync(join("roam/distill", file), join(folder, file));
+// bb's half: pc-agentd loads durable/index.ts of the same folder.
+mkdirSync(join(folder, "durable"));
+copyFileSync("bb/distill/index.ts", join(folder, "durable/index.ts"));
 // What the plugins here share is laid into each: a plugin's folder stands alone on a slice.
 copyFileSync("roam/docs-address.ts", join(folder, "docs-address.ts"));
 const json = (file, value) =>
