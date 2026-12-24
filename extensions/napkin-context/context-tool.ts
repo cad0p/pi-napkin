@@ -69,13 +69,15 @@ export async function answer(
     );
   if (request.op === "tools")
     return {
-      tools: tools.map(({ name, label, description, promptSnippet, parameters }) => ({
-        name,
-        label,
-        description,
-        promptSnippet,
-        parameters,
-      })),
+      tools: tools.map(
+        ({ name, label, description, promptSnippet, parameters }) => ({
+          name,
+          label,
+          description,
+          promptSnippet,
+          parameters,
+        }),
+      ),
     };
   if (request.op === "prompt") {
     await start(true);

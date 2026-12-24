@@ -13,7 +13,10 @@ export default defineFacet((host) => {
     const extension = napkinContext({
       name: "pc.napkin",
       // In the chat's zone, as its other tools: the vault's index is written by whoever may write the vault.
-      command: () => [process.env.PC_NAPKIN_CONTEXT || "pc-napkin-context"],
+      command: () => [
+          process.env.PC_NAPKIN_CONTEXT ||
+          "/usr/local/lib/pc-distill/pc-napkin-context",
+      ],
       commit: (change, context) =>
         harness.value?.durable.commit(change as never, context),
       log: (message: string) => console.log("pc.napkin: " + message),
