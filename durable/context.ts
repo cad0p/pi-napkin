@@ -7,6 +7,9 @@
 // THE OVERVIEW IS A MESSAGE, ONCE PER CHAT, placed as soon as it is built, as in the CLI: in the system prompt it would
 // change with the vault, and the provider would read the whole chat again. A fork keeps the copy of its chat, if it has one.
 //
+// THE FOLDERS' NOTES ARE IN THE FIRST REQUEST, as in the CLI. An app may make a chat together with its first message, and
+// what is written into a chat at work lands behind the answer: the first request waits for them and takes them along.
+//
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-context.mjs), and the half has no node_modules to import from.
 type Any = any;
@@ -40,6 +43,10 @@ const OVERVIEW_S = 330;
 const CALL_S = 180;
 /** A request of the chat waits for its sentence no longer than this. */
 const PROMPT_S = 10;
+/** The hooks around a request belong to this task of pi-durable. */
+const GENERATION = "pi.generation";
+/** So many chats' first notes are kept for a request that is sent again. */
+const FIRST_KEPT = 50;
 /** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
 const RETRY_MS = [1, 5, 15, 60].map((minutes) => minutes * 60_000);
 
@@ -105,6 +112,27 @@ export function contextExtension(app: App) {
       checkpointWhen: () => true,
     },
   };
+  /** The notes on their way into a new chat, by chat: none when there are none, or when they failed. */
+  const first = new Map<
+    string,
+    { notes: Promise<Any[]>; came(notes: Any[]): void }
+  >();
+  const expectNotes = (id: unknown) => {
+    const key = String(id);
+    const known = first.get(key);
+    if (known !== undefined) return known;
+    let came: (notes: Any[]) => void = () => {};
+    const notes = new Promise<Any[]>((resolve) => {
+      came = resolve;
+    });
+    const made = { notes, came };
+    first.set(key, made);
+    for (const old of first.keys()) {
+      if (first.size <= FIRST_KEPT) break;
+      first.delete(old);
+    }
+    return made;
+  };
   /** Whether the chat holds this text: a fork has those of before its point. */
   const holds = async (op: string, runtime: Any, context: Any) => {
     let cursor: Any;
@@ -147,6 +175,11 @@ export function contextExtension(app: App) {
       const chat = await runtime.conversation(id, context);
       if (got.error !== undefined)
         app.log(op + " of chat " + String(id) + ": " + got.error);
+      const model = ((got.messages ?? []) as string[]).map((content) => ({
+        role: "user",
+        content,
+        timestamp: runtime.now(),
+      }));
       await runtime.commit(async (tx: Any) => {
         if (got.error !== undefined) {
           const failed: number = task.state.checkpoint.failed;
@@ -161,19 +194,14 @@ export function contextExtension(app: App) {
           delete (await tx.doc(ByDoc, id)).by;
           return DONE;
         }
-        const texts: string[] = got.messages ?? [];
         // One entry for all of them: a commit can admit only one.
-        if (texts.length > 0)
+        if (model.length > 0)
           await chat?.admit(tx, {
             type: "write",
             entry: {
               kind: app.name + ":overview",
               data: { op },
-              model: texts.map((content) => ({
-                role: "user",
-                content,
-                timestamp: runtime.now(),
-              })),
+              model,
             },
           });
         return op === "notes"
@@ -183,6 +211,7 @@ export function contextExtension(app: App) {
             }
           : DONE;
       }, context);
+      if (op === "notes") first.get(String(id))?.came(model);
     };
   const Bring: Any = {
     definition: {
@@ -207,8 +236,9 @@ export function contextExtension(app: App) {
   /** The same inside a commit that is open already: the one that makes the chat, where the host has it (bb). */
   const start = async (tx: Any, id: unknown): Promise<void> => {
     const doc = await tx.doc(ByDoc, id);
-    if (doc.by === String(id)) return;
+    if (doc.by === String(id)) return first.get(String(id))?.came([]);
     doc.by = String(id);
+    expectNotes(id);
     await tx.createTask(
       Bring,
       {},
@@ -226,6 +256,7 @@ export function contextExtension(app: App) {
     const done = app.commit((tx: Any) => start(tx, id), context);
     if (done === undefined) return;
     asked.add(key);
+    expectNotes(id);
     await done;
   };
   const sentences = new Map<string, string>();
@@ -235,6 +266,45 @@ export function contextExtension(app: App) {
     bring,
     start,
     tasks: [Bring],
+    hooks: [
+      {
+        task: GENERATION,
+        handlers: {
+          async beforeRequest({ messages }: Any, api: Any, context: Any) {
+            const key = String(api.conversationId);
+            const coming = first.get(key);
+            if (coming === undefined) return;
+            // Later ones have them from the chat.
+            if (messages.some((message: Any) => message.role === "assistant")) {
+              first.delete(key);
+              return;
+            }
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const signal: AbortSignal | undefined = context?.abortSignal;
+            const notes = await Promise.race([
+              coming.notes,
+              new Promise<Any[]>((resolve) => {
+                timer = setTimeout(resolve, PROMPT_S * 1000, []);
+                signal?.addEventListener("abort", () => resolve([]), {
+                  once: true,
+                });
+              }),
+            ]);
+            clearTimeout(timer);
+            const has = (note: Any) =>
+              messages.some((message: Any) => message.content === note.content);
+            const missing = notes.filter((note) => !has(note));
+            if (missing.length === 0) return;
+            const at = messages.findIndex(
+              (message: Any) => message.role === "user",
+            );
+            return {
+              messages: messages.toSpliced(Math.max(at, 0), 0, ...missing),
+            };
+          },
+        },
+      },
+    ],
     tools: app.tools.map(({ name, description, parameters }) => ({
       name,
       description,

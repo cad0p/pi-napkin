@@ -7,11 +7,33 @@ type Host = {
   log(message: string): void;
   notice(message: string, level?: "info" | "warning" | "error"): void;
   readonly home: string;
-  readonly conversation: { name(conversationId: string): string | undefined };
+  readonly conversation: {
+    (
+      conversationId: string,
+    ): { notice(line: { text: string }): Promise<void> } | undefined;
+    name(conversationId: string): string | undefined;
+  };
 };
 
 /** The entries bb writes for what somebody typed (pc-agentd src/inputs.ts): a turn, one in a shared space, a steer. */
 const TYPED = ["pi.user", "pc.memberframe.input", "pc.steer"];
+
+/** What Pi Roam's own line says (roam/distill/web.tsx), as words. */
+function words(line: { paths?: string[]; failed?: string; again?: boolean }) {
+  if (line.failed !== undefined)
+    return (
+      "Not saved to your notes: " +
+      line.failed +
+      "." +
+      (line.again === true ? " It is tried again by itself." : "")
+    );
+  const names = (line.paths ?? []).map((path) =>
+    path.endsWith("/daily")
+      ? "today's note"
+      : path.replace(/\.md$/, "").split("/").at(-1),
+  );
+  return "Saved to your notes: " + names.join(", ");
+}
 
 export default function factory(host: Host) {
   const docs =
@@ -33,6 +55,13 @@ export default function factory(host: Host) {
       name: host.conversation.name(String(conversation)) ?? "",
       id: "bb",
     }),
+    // bb draws no entry of a plugin: the line is said once more, as bb's own quiet line.
+    told: (conversation: unknown, line: Parameters<typeof words>[0]) => {
+      host
+        .conversation(String(conversation))
+        ?.notice({ text: words(line) })
+        .catch((error) => host.log("pc.distill: line: " + String(error)));
+    },
     log: (message: string) => host.log(`pc.distill: ${message}`),
   });
   return extension;

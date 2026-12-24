@@ -51,6 +51,8 @@ export type App = {
   person(entry: Any): boolean;
   /** The chat's name and address, for the notes. */
   chat(conversationId: unknown): { readonly name: string; readonly id: string };
+  /** After a line about the notes is in the chat, for an app that shows its lines in a way of its own (bb). */
+  told?(conversationId: unknown, line: Any): void;
   log(message: string): void;
 };
 
@@ -820,7 +822,9 @@ export function distillExtension(app: App) {
           id,
           context,
         );
+        let line: Any;
         await runtime.commit(async (tx: Any) => {
+          line = undefined;
           const again = (more: object, waitMs: number) => ({
             status: "sleeping",
             until: runtime.now() + waitMs,
@@ -887,11 +891,13 @@ export function distillExtension(app: App) {
               failed: say,
             });
           if (late === 0 && kept?.failed !== say) {
-            await tell(tx, chat, runtime, "late", { failed: say, again: true });
+            line = { failed: say, again: true };
+            await tell(tx, chat, runtime, "late", line);
             (await tx.doc(KeptDoc, id)).failed = say;
           }
           return again({ tries: 0, late: late + 1 }, lateMs(late));
         }, context);
+        if (line !== undefined) app.told?.(id, line);
       },
       end: async (task: Any, runtime: Any, context: Any) => {
         const { fork, at, heard, startedAt, miss, saved, keep, failed } =
@@ -921,15 +927,23 @@ export function distillExtension(app: App) {
           context,
         );
         const cut = keep ? await cutAt(runtime, at, context) : 0;
+        const line =
+          saved !== null
+            ? { ...saved, fork, spent }
+            : failed !== undefined &&
+                (task.input?.now === true || failed !== before?.failed)
+              ? { failed, fork }
+              : undefined;
         await runtime.commit(async (tx: Any) => {
           // The line first: a submission can't be made after a table was written in the same commit.
-          if (saved !== null)
-            await tell(tx, chat, runtime, "saved", { ...saved, fork, spent });
-          else if (
-            failed !== undefined &&
-            (task.input?.now === true || failed !== before?.failed)
-          )
-            await tell(tx, chat, runtime, "failed", { failed, fork });
+          if (line !== undefined)
+            await tell(
+              tx,
+              chat,
+              runtime,
+              saved !== null ? "saved" : "failed",
+              line,
+            );
           else if (failed === undefined && task.input?.now === true)
             await say(tx, chat, "Distill found nothing to save.");
           const kept = await tx.doc(KeptDoc, id);
@@ -978,6 +992,7 @@ export function distillExtension(app: App) {
             );
           return DONE;
         }, context);
+        if (line !== undefined) app.told?.(id, line);
       },
     },
     abort: (_task: Any, runtime: Any, context: Any) =>
