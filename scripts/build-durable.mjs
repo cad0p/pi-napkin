@@ -24,6 +24,7 @@ await build({
   format: "esm",
   target: "es2023",
   charset: "utf8",
+  external: ["node:*"],
   loader: { ".md": "text" },
   banner: {
     js: "// GENERATED: cad0p/pi-napkin scripts/build-durable.mjs, from durable/distill.ts. Do not edit.",

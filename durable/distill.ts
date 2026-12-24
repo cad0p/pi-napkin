@@ -9,7 +9,7 @@
 // ONE TASK PER CHAT, stored: a restart resumes it. It runs only after a person said something new, and
 // never in a subagent's chat or in one only agents wrote in.
 //
-// PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
+// PLAIN OBJECTS, NO PACKAGE LEFT TO IMPORT: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-durable.mjs), and the half has no node_modules to import from. What differs per app comes in as App.
 import { opsProblems } from "../extensions/steering/note-rules.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
@@ -19,6 +19,11 @@ import {
   type PreviousDistill,
   promptFor,
 } from "../shared/distill/prompt.ts";
+import {
+  type DistillWait,
+  distillWait,
+  dueAt,
+} from "../shared/distill/when.ts";
 
 type Any = any;
 
@@ -28,7 +33,7 @@ export type App = {
   readonly name: string;
   /** The landing step in the zone, and how it finds the vault: ["/usr/.../pc-distill-land", "--docs", "/home/x/docs"]. */
   land(): readonly string[];
-  /** How long a chat must be quiet (QUIET_MS; a sandbox says less). */
+  /** How long a chat must be quiet; only a sandbox says it, the rest take the model's cache time (shared/distill/when.ts). */
   readonly quietMs?: number;
   /** The prompt every host shares, as text. */
   readonly template: string;
@@ -48,8 +53,11 @@ export type App = {
 /** What a chat remembers of its notes. A chat a person forks takes it along: what was saved is saved. */
 type Kept = {
   through: number;
+  /** When the last run of the distill ended. */
   doneAt: number;
+  /** When the agent last answered, and when its last request started: from there the prompt cache counts. */
   ranAt: number;
+  activeAt: number;
   landed?: { commit: string; through: number };
   /** Whether a person turned the automatic distill off in this chat; one asked for by hand still runs. */
   off?: boolean;
@@ -109,11 +117,6 @@ const ChatFork = {
 /** The fork's name in the chat's list of subagents. */
 export const FORK_NAME = "distill";
 
-/**
- * How long a chat must be quiet: just under the five minutes an Anthropic model keeps a chat in its prompt cache, so the
- * fork still reads it from there. A setting per model comes with @cad0p/pi-background-work/policy.
- */
-export const QUIET_MS = 255_000;
 /** After so many runs in a row that failed, a chat waits for the person's next message: each costs a model's work. */
 const FAILURES = 3;
 const BUSY_MS = 60_000;
@@ -202,13 +205,13 @@ export function landed(out: string, err = ""): Record<string, string> {
   return fields;
 }
 
-/** When the fork may start: quiet for so long, and not more often than the vault's own setting. */
-export function dueAt(
-  kept: { ranAt: number; doneAt: number },
-  everyMs: number,
-  quietMs = QUIET_MS,
-): number {
-  return Math.max(kept.ranAt + quietMs, kept.doneAt + everyMs);
+/** When the last request of these entries (newest first) started; `now` when none of them says. */
+export function lastRequestAt(entries: readonly Any[], now: number): number {
+  for (const entry of entries)
+    for (const one of [...(entry.model ?? [])].reverse())
+      if (one.role === "assistant" && one.timestamp > 0)
+        return Math.min(Number(one.timestamp), now);
+  return now;
 }
 
 /**
@@ -343,7 +346,7 @@ export function distillExtension(app: App) {
       scope: "conversation",
       history: "latest",
       fork: "current",
-      initial: (): Kept => ({ through: 0, doneAt: 0, ranAt: 0 }),
+      initial: (): Kept => ({ through: 0, doneAt: 0, ranAt: 0, activeAt: 0 }),
       checkpointWhen: () => true,
     },
   };
@@ -374,6 +377,18 @@ export function distillExtension(app: App) {
         ...(merge === undefined ? {} : { merge }),
       },
     };
+  };
+  /** How long this chat must be quiet, by its own model, and the least time between two runs. */
+  const waitOf = async (runtime: Any, context: Any): Promise<DistillWait> => {
+    let model: Any;
+    try {
+      const named = (await runtime.agent(context))?.model;
+      model = runtime.models?.getModel?.(named?.provider, named?.modelId);
+    } catch (error) {
+      app.log("notes: this chat's model is not known: " + String(error));
+    }
+    const wait = distillWait({ cwd: "/", model });
+    return app.quietMs === undefined ? wait : { ...wait, quietMs: app.quietMs };
   };
   /** The run's own name: its place among the runs that may go at once, and its trailer in the commit. */
   const idOf = (runtime: Any): string =>
@@ -408,6 +423,7 @@ export function distillExtension(app: App) {
           through: 0,
           doneAt: 0,
           ranAt: 0,
+          activeAt: 0,
         };
         const now = runtime.now();
         const sleep = (until: number) =>
@@ -419,13 +435,16 @@ export function distillExtension(app: App) {
             }),
             context,
           );
-        const quiet = app.quietMs ?? QUIET_MS;
+        const wait = await waitOf(runtime, context);
+        const due = dueAt(
+          { activeAt: kept.activeAt, ranAt: kept.doneAt },
+          wait,
+        );
         // Asked for by hand: at once, whatever was said and by whom, as /distill does in the pi CLI.
         const asked = task.input?.now === true;
         if (kept.off === true && !asked)
           return runtime.commit(() => DONE, context);
-        if (!asked && now < kept.ranAt + quiet)
-          return sleep(kept.ranAt + quiet);
+        if (!asked && now < due) return sleep(due);
         const env = await runtime.env(context);
         if (env === undefined) return runtime.commit(() => DONE, context);
         const look = await run(env, [...app.land(), "--check"], context);
@@ -454,8 +473,6 @@ export function distillExtension(app: App) {
             return DONE;
           }, context);
         }
-        const due = dueAt(kept, Number(check.every ?? 60) * 60_000, quiet);
-        if (!asked && now < due) return sleep(due);
         const fresh = await read(runtime, kept.through + 1, context);
         const heard = Number(fresh.filter(app.person).at(-1)?.id ?? 0);
         if (!asked && !mayRun(kept, heard))
@@ -952,7 +969,13 @@ export function distillExtension(app: App) {
             // A subagent's chat, and the forks made here, have an owner.
             if ((await tx.conversation(id))?.owner !== undefined) return DONE;
             const kept = await tx.doc(KeptDoc, id);
-            kept.ranAt = runtime.now();
+            const now = runtime.now();
+            const newest = await tx.scanEntries(
+              { conversationId: id, order: "descending" },
+              50,
+            );
+            kept.ranAt = now;
+            kept.activeAt = lastRequestAt(newest.items, now);
             if ((await alive(tx, id)).length === 0) await start(tx, id, {});
             return DONE;
           }, context),

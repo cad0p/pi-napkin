@@ -44,8 +44,8 @@ copy:
   builds the folder a slice lays.
 
 **What differs, on purpose:** a chat never closes, so instead of a run at shutdown it
-runs once the chat has been quiet for three minutes, at most every
-`distill.intervalMinutes`; and the chat shows one line, "Saved to your notes", with a
+runs only when the chat has been quiet (`shared/distill/when.ts`, the same wait as
+the CLI's); and the chat shows one line, "Saved to your notes", with a
 link to each note.
 
 ## Progress claims and the cap

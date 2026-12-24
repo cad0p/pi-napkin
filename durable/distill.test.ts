@@ -1,32 +1,31 @@
 import { describe, expect, it } from "vitest";
 import {
-  dueAt,
   labelOf,
   landed,
+  lastRequestAt,
   lateMs,
   mayRun,
   modelOf,
-  QUIET_MS,
   runName,
 } from "./distill";
 
 describe("when a chat is distilled", () => {
   const min = 60_000;
-  it("waits until the chat was quiet for so long, and for the vault's own interval", () => {
-    const quiet = 3 * min;
-    expect(dueAt({ ranAt: 100 * min, doneAt: 0 }, 30 * min, quiet)).toBe(
-      103 * min,
-    );
-    expect(dueAt({ ranAt: 100 * min, doneAt: 95 * min }, 30 * min, quiet)).toBe(
-      125 * min,
-    );
-    expect(dueAt({ ranAt: 124 * min, doneAt: 95 * min }, 30 * min, quiet)).toBe(
-      127 * min,
-    );
-  });
-
-  it("starts while the prompt cache still holds the chat", () => {
-    expect(QUIET_MS).toBeLessThan(5 * min);
+  it("counts the quiet time from the start of the last request, where the prompt cache counts from", () => {
+    const entries = [
+      { model: [] },
+      { kind: "pc.distill:saved" },
+      {
+        model: [
+          { role: "assistant", timestamp: 100 * min },
+          { role: "toolResult", timestamp: 104 * min },
+        ],
+      },
+      { model: [{ role: "assistant", timestamp: 90 * min }] },
+    ];
+    expect(lastRequestAt(entries, 110 * min)).toBe(100 * min);
+    expect(lastRequestAt([{ model: [] }], 110 * min)).toBe(110 * min);
+    expect(lastRequestAt(entries, 95 * min)).toBe(95 * min);
   });
 
   it("tries a save that failed again, never more than an hour apart", () => {
