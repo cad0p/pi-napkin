@@ -127,14 +127,22 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
   const note = { role: "user", content: "The notes.", timestamp: 1 };
   const hello = { role: "user", content: "Hello", timestamp: 2 };
   const answer = { role: "assistant", content: [], timestamp: 3 };
-  const person = { id: 1, kind: "pi.user", model: [hello] };
-  const said = { id: 2, kind: "pi.assistant", model: [answer] };
+  const person = { id: 1, conversationId: 7, kind: "pi.user", model: [hello] };
+  const said = {
+    id: 2,
+    conversationId: 7,
+    kind: "pi.assistant",
+    model: [answer],
+  };
   const notes = {
     id: 3,
+    conversationId: 7,
     kind: "pc.napkin:overview",
     data: { op: "notes" },
     model: [note],
   };
+  // A chat this one is a copy of: its entries are not this chat's to edit.
+  const inherited = { ...person, id: 9, conversationId: 6 };
   const run = (inChat: any[]) =>
     (napkin.tasks[0] as any).definition.phases.fold(
       { state: { checkpoint: { phase: "fold", fold: 0 } } },
@@ -169,7 +177,9 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
   ]);
   // A chat whose notes are already in front of its first words needs nothing, and neither does one with no words.
   wrote.length = 0;
-  expect((await run([notes, person])).status).toBe("terminal");
+  expect((await run([inherited, notes])).status).toBe("terminal");
+  // The notes are already in front of the words (a chat opened before the person wrote).
+  expect((await run([notes, { ...person, id: 4 }])).status).toBe("terminal");
   expect((await run([said, notes])).status).toBe("terminal");
   expect(wrote).toEqual([]);
 });

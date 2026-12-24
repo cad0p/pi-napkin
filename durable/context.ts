@@ -181,6 +181,9 @@ export function contextExtension(app: App) {
         context,
       );
       for (const entry of page.items) {
+        // A fork's history holds entries of the chat it comes from: an edit of those is no business of this chat's.
+        if (String(entry.conversationId) !== String(runtime.conversationId))
+          continue;
         const mine =
           entry.kind === app.name + ":overview" ||
           entry.kind === app.name + ":order";
