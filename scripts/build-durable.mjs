@@ -1,0 +1,41 @@
+// Builds the plugin folder a slice lays for Pi Roam, with the one file bb's durable half loads too (distill.js):
+// neither host can resolve this package's folders where a slice lays them.
+//
+//   node scripts/build-durable.mjs [folder]     default dist/pc-distill
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { build } from "esbuild";
+
+const folder = process.argv[2] ?? "dist/pc-distill";
+const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+rmSync(folder, { recursive: true, force: true });
+mkdirSync(folder, { recursive: true });
+await build({
+  entryPoints: ["durable/distill-bundle.ts"],
+  outfile: join(folder, "distill.js"),
+  bundle: true,
+  platform: "neutral",
+  format: "esm",
+  target: "es2023",
+  charset: "utf8",
+  loader: { ".md": "text" },
+  banner: {
+    js: "// GENERATED: cad0p/pi-napkin scripts/build-durable.mjs, from durable/distill.ts. Do not edit.",
+  },
+});
+for (const file of ["plugin.ts", "worker.ts", "web.tsx", "web.module.css"])
+  copyFileSync(join("roam", file), join(folder, file));
+const json = (file, value) =>
+  writeFileSync(join(folder, file), `${JSON.stringify(value, null, 2)}\n`);
+json("plugin.json", {
+  ...JSON.parse(readFileSync("roam/plugin.json", "utf8")),
+  version,
+});
+json("package.json", {
+  name: "pc-distill",
+  version,
+  private: true,
+  type: "module",
+  peerDependencies: { "@earendil-works/pi-roam": "^1.11.0" },
+});
+console.log(`built ${folder}`);

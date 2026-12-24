@@ -35,6 +35,8 @@
   },
   "files": [
     "extensions/**/*.ts",
+    "shared/**/*.ts",
+    "!shared/**/*.test.ts",
     "extensions/**/*.mjs",
     "!extensions/**/*.test.ts",
     "!extensions/**/_test-helpers.ts",
