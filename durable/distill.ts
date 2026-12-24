@@ -532,7 +532,11 @@ export function distillExtension(app: App) {
           ["{{tools}}", app.tools],
           ["{{vaultPath}}", app.vaultPath],
         ]);
-        return runtime.commit(async (tx: Any) => {
+        let late = false;
+        await runtime.commit(async (tx: Any) => {
+          // Two that were due at once both came this far: the first one here has the chat.
+          late = await underWay(tx, id);
+          if (late) return undefined;
           const every = Number(check.every);
           if (every > 0) (await tx.doc(KeptDoc, id)).every = every;
           // While the chat is working the engine waits with the fork, and says where it started.
@@ -553,6 +557,9 @@ export function distillExtension(app: App) {
             round: 1,
           });
         }, context);
+        if (!late) return;
+        await run(env, [...app.land(), "--release", idOf(runtime)], context);
+        return sleep(now + BUSY_MS);
       },
       ask: async (task: Any, runtime: Any, context: Any) => {
         const { problems, ...one } = task.state.checkpoint;
@@ -748,7 +755,8 @@ export function distillExtension(app: App) {
                 keep: false,
                 failed:
                   got.outcome === "ops"
-                    ? "a change did not fit its note: " + say
+                    ? // Not why: napkin quotes the note's text there.
+                      "a change did not fit its note"
                     : "a note changed in two places and the two could not be put together",
               });
             return got.outcome === "ops"

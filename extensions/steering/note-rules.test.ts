@@ -76,6 +76,8 @@ test("titleHoldsSecret: a secret's name and a made-up word, in any order", () =>
   for (const title of [
     "wifi password hunter22x",
     "wifi: hunter22x",
+    "wifi:hunter22x",
+    "wifi=hunter22x",
     "home wifi hunter22x",
     "password for the router hunter22x",
     "password for the router in the hall upstairs: hunter22x",
@@ -97,6 +99,7 @@ test("titleHoldsSecret: a secret's name and a made-up word, in any order", () =>
     "token refresh in pi 0.14.0",
     "secrets moved to ~/keys/a1b2",
     "hunter22x, the new cat",
+    "10:15A-11:20A quiet, Wi-Fi stable",
   ])
     expect(titleHoldsSecret(title), title).toBe(false);
 });
@@ -124,6 +127,25 @@ describe("opsProblems", () => {
     expect(why).toMatch(/^summary: /);
     expect(why).not.toContain("hunter");
     expect(of(op, "the wifi password is in Bitwarden, PR 6246")).toEqual([]);
+  });
+
+  test("a new note's file name with a password in it", () => {
+    const made = (path: string) => of({ op: "create", path, body: "x" });
+    for (const path of [
+      "home/wifi-password-hunter22x.md",
+      "home/wi-fi_hunter22x.md",
+    ]) {
+      expect(made(path), path).toHaveLength(1);
+      expect(made(path).join()).not.toContain("hunter");
+    }
+    for (const path of [
+      "home/2026-12-24-wifi-password-moved.md",
+      "home/2026-12-24-issue123-token-trim.md",
+    ])
+      expect(made(path), path).toEqual([]);
+    expect(
+      of({ op: "append", path: "home/wifi-hunter22x.md", text: "x" }),
+    ).toEqual([]);
   });
 
   test("taking one out is fine", () => {

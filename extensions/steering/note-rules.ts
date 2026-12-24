@@ -112,6 +112,9 @@ export function opsProblems(doc: unknown): string[] {
     return [
       ...(isAgentFile(String(written.path ?? "")) ? [AGENT_FILE_REASON] : []),
       ...(secret === undefined ? [] : [secret]),
+      ...(op?.op === "create" && nameHoldsSecret(String(written.path ?? ""))
+        ? [NAME_REASON]
+        : []),
     ].map((why) => `ops[${at}]: ${why}`);
   });
   return titleHoldsSecret(String(summary ?? ""))
@@ -121,8 +124,12 @@ export function opsProblems(doc: unknown): string[] {
 
 export const TITLE_REASON =
   "it looks like it holds a password or a key. It becomes a commit's title: say what the note is about, without the value";
-const TITLE_NAME = new RegExp(`\\b(?:${SECRET_NAME}|passcode|wi-?fi)\\b`, "iu");
-const COMMIT_ID = /^[0-9a-f]{7,40}$/;
+const TITLE_NAME = new RegExp(
+  `\\b(?:${SECRET_NAME}|passcode|wi[ -]?fi)\\b`,
+  "iu",
+);
+/** A commit's id, issue123, PR123. */
+const REFERENCE = /^(?:[0-9a-f]{7,40}|(?:issue|pr)\d+)$/i;
 
 /**
  * Whether a commit's title would hold a secret: a run's summary, or a chat's name. A title stays in the history when
@@ -134,17 +141,24 @@ export function titleHoldsSecret(title: string): boolean {
     secretsIn(title).length > 0 ||
     (TITLE_NAME.test(title) &&
       title
-        .split(/[\s"'`*,;()]+/u)
+        // "wifi:X", but not the time 10:15Z-11:20Z.
+        .split(/[\s"'`*,;()]+|(?<=\p{L})[:=]+/u)
         .map((word) => word.replace(/[.:!?)\]]+$/u, ""))
         .some(
           (word) =>
             looksMadeUp(word) &&
             !word.includes("#") &&
-            !COMMIT_ID.test(word) &&
+            !REFERENCE.test(word) &&
             !STAND_IN.test(word),
         ))
   );
 }
+
+const NAME_REASON =
+  "the note's file name looks like it holds a password or a key. Name the note after what it is about, without the value";
+/** The same for a new note's path, whose words stand between dashes. */
+const nameHoldsSecret = (path: string): boolean =>
+  titleHoldsSecret(path.replace(/\.md$/i, "").replace(/[/_-]+/g, " "));
 
 /** Every text in a value, a frontmatter's "key: value" as one. */
 function strings(value: unknown): string[] {
