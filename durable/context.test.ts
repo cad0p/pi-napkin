@@ -151,6 +151,7 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
         entries: async () => ({ items: inChat }),
         conversation: async () => ({
           admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
+          waitForIdle: async () => {},
         }),
         commit: async (change: (tx: unknown) => unknown) => change(tx),
         now: () => 4,
