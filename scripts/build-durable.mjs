@@ -29,7 +29,14 @@ await build({
     js: "// GENERATED: cad0p/pi-napkin scripts/build-durable.mjs, from durable/distill.ts. Do not edit.",
   },
 });
-for (const file of ["plugin.ts", "worker.ts", "web.tsx", "web.module.css"])
+for (const file of [
+  "plugin.ts",
+  "contract.ts",
+  "worker.ts",
+  "web.tsx",
+  "commands.tsx",
+  "web.module.css",
+])
   copyFileSync(join("roam/distill", file), join(folder, file));
 // What the plugins here share is laid into each: a plugin's folder stands alone on a slice.
 copyFileSync("roam/docs-address.ts", join(folder, "docs-address.ts"));

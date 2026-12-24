@@ -51,6 +51,8 @@ type Kept = {
   doneAt: number;
   ranAt: number;
   landed?: { commit: string; through: number };
+  /** Whether a person turned the automatic distill off in this chat; one asked for by hand still runs. */
+  off?: boolean;
   /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
   failed?: string;
 };
@@ -379,7 +381,12 @@ export function distillExtension(app: App) {
             context,
           );
         const quiet = app.quietMs ?? QUIET_MS;
-        if (now < kept.ranAt + quiet) return sleep(kept.ranAt + quiet);
+        // Asked for by hand: at once, whatever was said and by whom, as /distill does in the pi CLI.
+        const asked = task.input?.now === true;
+        if (kept.off === true && !asked)
+          return runtime.commit(() => DONE, context);
+        if (!asked && now < kept.ranAt + quiet)
+          return sleep(kept.ranAt + quiet);
         const env = await runtime.env(context);
         if (env === undefined) return runtime.commit(() => DONE, context);
         const look = await run(env, [...app.land(), "--check"], context);
@@ -393,12 +400,30 @@ export function distillExtension(app: App) {
               " " +
               String(check.say ?? ""),
           );
-          return runtime.commit(() => DONE, context);
+          return runtime.commit(async (tx: Any) => {
+            if (asked)
+              await say(
+                tx,
+                id,
+                "Distill can't run here: " +
+                  String(check.say ?? check.outcome) +
+                  ".",
+              );
+            return DONE;
+          }, context);
         }
         const due = dueAt(kept, Number(check.every ?? 60) * 60_000, quiet);
-        if (now < due) return sleep(due);
+        if (!asked && now < due) return sleep(due);
         const fresh = await read(runtime, kept.through + 1, context);
-        if (!fresh.some(app.person)) return runtime.commit(() => DONE, context);
+        if (!asked && !fresh.some(app.person))
+          return runtime.commit(() => DONE, context);
+        // One run of a chat at a time: one asked for by hand may be under way.
+        let other = false;
+        await runtime.commit(async (tx: Any) => {
+          other = await underWay(tx, id);
+          return undefined;
+        }, context);
+        if (other) return sleep(now + BUSY_MS);
         // At most so many at once in this vault, as in the pi CLI (distill.maxParallel).
         const claim = await run(
           env,
@@ -727,6 +752,62 @@ export function distillExtension(app: App) {
   };
   const Distill = { definition };
 
+  /** This chat's distills that aren't over. */
+  async function alive(tx: Any, id: unknown): Promise<Any[]> {
+    const all: Any[] = [];
+    for (const status of ["pending", "running", "sleeping", "waiting"])
+      all.push(
+        ...(
+          await tx.scanTasks(
+            { conversationId: id, kind: definition.name, status },
+            20,
+          )
+        ).items,
+      );
+    return all;
+  }
+  /** Whether one of them has its fork already. */
+  const underWay = async (tx: Any, id: unknown): Promise<boolean> =>
+    (await alive(tx, id)).some(
+      (one) => (one.state?.checkpoint?.phase ?? "wait") !== "wait",
+    );
+  /** A line in the chat that no agent reads. */
+  const say = (tx: Any, id: unknown, said: string) =>
+    tx.appendEntry(id, { kind: app.name + ":saved", data: { said } });
+  const start = (tx: Any, id: unknown, input: object) =>
+    tx.createTask(Distill, input, {
+      ownership: { kind: "conversation" },
+      conversationId: id,
+      background: true,
+    });
+  /** What a person may do by hand; each in a commit of the host's. */
+  const byHand = {
+    /** /distill: a run now, unless one is under way. */
+    async run(tx: Any, id: unknown): Promise<boolean> {
+      if (await underWay(tx, id)) {
+        await say(tx, id, "Distill already running.");
+        return false;
+      }
+      await start(tx, id, { now: true });
+      return true;
+    },
+    /** /distill-auto-this-session: off, or on again with a full interval before the next run. */
+    async toggle(tx: Any, id: unknown): Promise<boolean> {
+      const kept = await tx.doc(KeptDoc, id);
+      const on = kept.off === true;
+      if (on) {
+        delete kept.off;
+        kept.doneAt = Date.now();
+      } else kept.off = true;
+      await say(
+        tx,
+        id,
+        "Auto-distill is " + (on ? "on" : "off") + " for this chat.",
+      );
+      return on;
+    },
+  };
+
   /** The last run of this chat that landed, by the message its boundary follows (issue #195: ids are not in the text). */
   async function previous(
     runtime: Any,
@@ -816,31 +897,7 @@ export function distillExtension(app: App) {
             if ((await tx.conversation(id))?.owner !== undefined) return DONE;
             const kept = await tx.doc(KeptDoc, id);
             kept.ranAt = runtime.now();
-            for (const status of [
-              "pending",
-              "running",
-              "sleeping",
-              "waiting",
-            ]) {
-              if (
-                (
-                  await tx.scanTasks(
-                    { conversationId: id, kind: definition.name, status },
-                    1,
-                  )
-                ).items.length > 0
-              )
-                return DONE;
-            }
-            await tx.createTask(
-              Distill,
-              {},
-              {
-                ownership: { kind: "conversation" },
-                conversationId: id,
-                background: true,
-              },
-            );
+            if ((await alive(tx, id)).length === 0) await start(tx, id, {});
             return DONE;
           }, context),
       },
@@ -850,6 +907,7 @@ export function distillExtension(app: App) {
 
   return {
     name: app.name + ":distill",
+    byHand,
     tasks: [Distill, Arm],
     hooks: [
       {
