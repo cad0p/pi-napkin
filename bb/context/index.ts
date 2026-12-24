@@ -34,8 +34,11 @@ export default function factory(host: Host) {
     commit: () => undefined,
     log: (message: string) => host.log(`pc.napkin: ${message}`),
   });
+  // The id comes as text, and the store wants its number.
   const off = host.on("session_start", (event, api) =>
-    api.tx === undefined ? undefined : start(api.tx, event.conversationId),
+    api.tx === undefined
+      ? undefined
+      : start(api.tx, Number(event.conversationId)),
   );
   return { ...extension, stop: off };
 }
