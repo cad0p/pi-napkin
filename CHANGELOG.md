@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Limits, retries and failures in chats, like the CLI's (closes #241)
 - *(context)* A short note per folder, first in every chat and current after a rewind (closes #249)
 - *(distill)* Saved to your notes opens the commit beside the chat (closes #257)
+- *(distill)* Long chats are read while they work, /distill typed in Pi Roam, the notes' tools offered to the model (closes #256, closes #259, closes #262)
 
 ### 🐛 Bug Fixes
 
