@@ -1583,6 +1583,16 @@ describe("ops mode — napkin: read subcommands and land only", () => {
     }
   });
 
+  test("a summary that holds a password is refused, without repeating it", () => {
+    for (const flag of ["--summary ", "--summary="]) {
+      const reason = opsBlockReason(
+        `napkin land --ops ${SCRATCH}/ops.json --run r1 ${flag}"home wifi hunter22x"`,
+      );
+      expect(reason).toContain("commit's title");
+      expect(reason).not.toContain("hunter");
+    }
+  });
+
   test("land's remote, branch and recent-write window are the wrapper's, never the child's (#179 A1, A3)", () => {
     for (const command of [
       "napkin land --ops " + SCRATCH + "/ops.json --run r1 --origin upstream",
