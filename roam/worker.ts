@@ -27,9 +27,18 @@ export default defineFacet((host) => {
       ],
       quietMs: Number(env("PC_NOTES_QUIET_MS")) || undefined,
       tools:
-        "Read with kb_search, kb_read and kb_outline, in a codemode script (tools.kb_search({ query })) where they are not offered as tools of their own. Every other tool is refused here, so don't try them.",
+        "Read with kb_search, kb_read, kb_outline, read, grep, find and ls, in a codemode script (tools.kb_search({ query })) where they are not offered as tools of their own. Every other tool is refused here, so don't try them.",
       // A script's own calls are asked for one by one, so code mode opens nothing else.
-      allow: ["codemode", "kb_search", "kb_read", "kb_outline"],
+      allow: [
+        "codemode",
+        "kb_search",
+        "kb_read",
+        "kb_outline",
+        "read",
+        "grep",
+        "find",
+        "ls",
+      ],
       person: (entry: any) => entry?.data?.author?.kind === "person",
       chat: () => {
         const here = harness.value?.objects?.here as

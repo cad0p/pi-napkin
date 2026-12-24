@@ -27,7 +27,7 @@ export type App = {
   readonly name: string;
   /** The landing step in the zone, and how it finds the vault: ["/usr/.../pc-distill-land", "--docs", "/home/x/docs"]. */
   land(): readonly string[];
-  /** How long a chat must be quiet (three minutes; a sandbox says less). */
+  /** How long a chat must be quiet (QUIET_MS; a sandbox says less). */
   readonly quietMs?: number;
   /** The prompt every host shares, as text. */
   readonly template: string;
@@ -44,61 +44,44 @@ export type App = {
   log(message: string): void;
 };
 
-/** What a chat remembers of its notes. */
+/** What a chat remembers of its notes. A chat a person forks takes it along: what was saved is saved. */
 type Kept = {
   through: number;
   doneAt: number;
   ranAt: number;
   landed?: { commit: string; through: number };
+  /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
+  failed?: string;
 };
 
+/** One run: its fork (none yet: ""), the entry it reads up to, and until when it may take. */
+type Run = {
+  fork: string;
+  at: number;
+  startedAt: number;
+  until: number;
+  round: number;
+};
 type State =
   | { phase: "wait" }
-  | {
-      phase: "ask";
-      fork: string;
-      at: number;
-      startedAt: number;
-      round: number;
-      problems: string[];
-    }
-  | {
-      phase: "merge";
-      fork: string;
-      at: number;
-      startedAt: number;
-      round: number;
-      ops: string;
-      run: string;
-      conflicts: string;
-    }
-  | {
+  | (Run & { phase: "ask"; problems: string[] })
+  | (Run & { phase: "merge"; ops: string; id: string; conflicts: string })
+  | (Run & {
       phase: "answer";
       asked: number;
-      at?: number;
-      startedAt: number;
-      round: number;
-      merge?: { ops: string; run: string };
-    }
-  | {
+      merge?: { ops: string; id: string };
+    })
+  | (Run & {
       phase: "land";
-      fork: string;
-      at: number;
-      startedAt: number;
-      round: number;
       ops: string;
-      tries: number;
-      run?: string;
+      /** The land's own id: a settled conflict goes on with the same one, new ops get a new one. */
+      id: string;
       resolved?: string;
-    }
-  | {
-      phase: "end";
-      fork: string;
-      at: number;
-      startedAt: number;
-      saved: Any;
-      keep: boolean;
-    };
+      /** Times somebody was writing, and times it could not be saved at all. */
+      tries: number;
+      late: number;
+    })
+  | (Run & { phase: "end"; saved: Any; keep: boolean; failed?: string });
 
 /** The subagent engine's own task, asked for by name: a chat's extensions share one registry. */
 const ChatFork = {
@@ -117,10 +100,18 @@ const ChatFork = {
 /** The fork's name in the chat's list of subagents. */
 export const FORK_NAME = "distill";
 
-export const QUIET_MS = 3 * 60_000;
+/**
+ * How long a chat must be quiet: just under the five minutes an Anthropic model keeps a chat in its prompt cache, so the
+ * fork still reads it from there. A setting per model comes with @cad0p/pi-background-work/policy.
+ */
+export const QUIET_MS = 255_000;
 const BUSY_MS = 60_000;
 const BUSY_TRIES = 30;
 const ROUNDS = 3;
+/** A save that fails is tried again after 5, 10, 20, 40 and then every 60 minutes, for a day. */
+const LATE_TRIES = 26;
+export const lateMs = (late: number): number =>
+  Math.min(60, 5 * 2 ** late) * 60_000;
 
 const DONE = {
   status: "terminal",
@@ -175,13 +166,16 @@ async function run(
       };
 }
 
-/** The landing step's one line, as its fields. */
-export function landed(out: string): Record<string, string> {
-  const line = out
-    .split("\n")
-    .find((one) => one.startsWith("pc-distill-land "));
-  if (line === undefined)
-    return { outcome: "failed", say: "the landing step said nothing" };
+/** The landing step's one line, as its fields; what it said instead, when there is none. */
+export function landed(out: string, err = ""): Record<string, string> {
+  const line = out.split("\n").find((one) => one.startsWith("pc-distill-land "));
+  if (line === undefined) {
+    const why = err.trim().split("\n").at(-1)?.slice(0, 200) ?? "";
+    return {
+      outcome: "failed",
+      say: "the landing step said nothing" + (why === "" ? "" : ": " + why),
+    };
+  }
   const say = /(?:^| )say=([\s\S]*)$/.exec(line);
   const fields: Record<string, string> = {
     ...(say === null ? {} : { say: (say[1] ?? "").trim() }),
@@ -195,7 +189,7 @@ export function landed(out: string): Record<string, string> {
   return fields;
 }
 
-/** When the fork may start: quiet for three minutes, and not more often than his own setting. */
+/** When the fork may start: quiet for so long, and not more often than the vault's own setting. */
 export function dueAt(
   kept: { ranAt: number; doneAt: number },
   everyMs: number,
@@ -244,12 +238,43 @@ export function modelOf(said: string | undefined): {
       };
 }
 
-/** btoa over UTF-8: neither app's loader promises Buffer. */
-function base64(text: string): string {
-  let bytes = "";
-  for (const byte of new TextEncoder().encode(text))
-    bytes += String.fromCharCode(byte);
-  return btoa(bytes);
+/** The landing step with texts it reads from files: an argument has a size limit that a few notes reach. */
+async function landWith(
+  env: Any,
+  argv: readonly string[],
+  files: Readonly<Record<string, string | undefined>>,
+  context: Any,
+): Promise<Record<string, string>> {
+  const made: string[] = [];
+  try {
+    const more: string[] = [];
+    for (const [flag, text] of Object.entries(files)) {
+      if (text === undefined) continue;
+      const file = await env.createTempFile({ prefix: "pc-distill-" }, context);
+      if (file?.ok !== true)
+        return { outcome: "failed", say: "no room for a file" };
+      made.push(file.value);
+      const wrote = await env.writeFile(file.value, text, context);
+      if (wrote?.ok !== true)
+        return { outcome: "failed", say: "no room for a file" };
+      more.push(flag, file.value);
+    }
+    const { out, err } = await run(env, [...argv, ...more], context);
+    return landed(out, err);
+  } finally {
+    for (const file of made) await env.remove(file, { force: true }, context);
+  }
+}
+
+/** A chat's name as napkin takes a label: one line, no path sign in it, as the pi CLI's session names. */
+export function labelOf(name: string, id: string): string {
+  const plain = name
+    .replace(/[^\p{L}\p{N} .,:()_-]+/gu, " ")
+    .replace(/\.{2,}/g, ".")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s-]+|\s+$/g, "")
+    .slice(0, 80);
+  return plain === "" ? "chat " + id : plain;
 }
 
 /** Every entry the conversation shows from first on, oldest first (bounded). */
@@ -277,7 +302,7 @@ export function distillExtension(app: App) {
       version: 1,
       scope: "conversation",
       history: "latest",
-      fork: "initial",
+      fork: "current",
       initial: (): Kept => ({ through: 0, doneAt: 0, ranAt: 0 }),
       checkpointWhen: () => true,
     },
@@ -287,24 +312,39 @@ export function distillExtension(app: App) {
     tx: Any,
     runtime: Any,
     input: Any,
-    next: {
-      at?: number;
-      startedAt: number;
-      round: number;
-      merge?: { ops: string; run: string };
-    },
+    one: Run,
+    merge?: { ops: string; id: string },
   ) => {
-    const id = await tx.createTask(ChatFork, input, {
-      ownership: { kind: "task", taskId: runtime.taskId },
-      conversationId: runtime.conversationId,
-    });
+    const id = await tx.createTask(
+      ChatFork,
+      { ...input, until: one.until },
+      {
+        ownership: { kind: "task", taskId: runtime.taskId },
+        conversationId: runtime.conversationId,
+      },
+    );
     return {
       status: "waiting",
       on: [id],
       policy: "allSettled",
-      checkpoint: { phase: "answer", asked: Number(id), ...next },
+      checkpoint: {
+        ...one,
+        phase: "answer",
+        asked: Number(id),
+        ...(merge === undefined ? {} : { merge }),
+      },
     };
   };
+  /** The run's own name: its place among the runs that may go at once, and its trailer in the commit. */
+  const idOf = (runtime: Any): string =>
+    "chat-" + String(runtime.conversationId) + "-" + String(runtime.taskId);
+  /** The line in the chat: what was saved, or why nothing was. */
+  const tell = async (tx: Any, chat: Any, runtime: Any, key: string, data: Any) =>
+    chat?.admit(tx, {
+      type: "write",
+      entry: { kind: app.name + ":saved", data },
+      requestId: "pc-notes:" + String(runtime.taskId) + ":" + key,
+    });
 
   const definition: Any = {
     name: app.name + ":distill",
@@ -333,9 +373,8 @@ export function distillExtension(app: App) {
         if (now < kept.ranAt + quiet) return sleep(kept.ranAt + quiet);
         const env = await runtime.env(context);
         if (env === undefined) return runtime.commit(() => DONE, context);
-        const check = landed(
-          (await run(env, [...app.land(), "--check"], context)).out,
-        );
+        const look = await run(env, [...app.land(), "--check"], context);
+        const check = landed(look.out, look.err);
         if (check.outcome !== "on") {
           app.log(
             "notes: chat " +
@@ -351,6 +390,14 @@ export function distillExtension(app: App) {
         if (now < due) return sleep(due);
         const fresh = await read(runtime, kept.through + 1, context);
         if (!fresh.some(app.person)) return runtime.commit(() => DONE, context);
+        // At most so many at once in this vault, as in the pi CLI (distill.maxParallel).
+        const claim = await run(
+          env,
+          [...app.land(), "--claim", idOf(runtime)],
+          context,
+        );
+        if (landed(claim.out, claim.err).outcome === "busy")
+          return sleep(now + BUSY_MS);
         const prompt = fill(promptFor(app.template, "chat"), [
           [
             "{{previousBoundary}}",
@@ -360,7 +407,7 @@ export function distillExtension(app: App) {
           ["{{vaultPath}}", app.vaultPath],
         ]);
         return runtime.commit(async (tx: Any) => {
-          // While a run is under way the engine waits with the fork, and says where it started.
+          // While the chat is working the engine waits with the fork, and says where it started.
           const input = {
             name: FORK_NAME,
             description:
@@ -369,39 +416,45 @@ export function distillExtension(app: App) {
             prompt,
             ...modelOf(check.model),
           };
-          return askFork(tx, runtime, input, { startedAt: now, round: 1 });
+          return askFork(tx, runtime, input, {
+            fork: "",
+            at: 0,
+            startedAt: now,
+            until: now + Number(check.max ?? 10) * 60_000,
+            round: 1,
+          });
         }, context);
       },
       ask: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, startedAt, round, problems } = task.state.checkpoint;
+        const { problems, ...one } = task.state.checkpoint;
         await runtime.commit(
           (tx: Any) =>
             askFork(
               tx,
               runtime,
-              { to: fork, prompt: againPrompt(problems) },
-              { at, startedAt, round },
+              { to: one.fork, prompt: againPrompt(problems) },
+              one,
             ),
           context,
         );
       },
       // A note changed on both sides: the fork settles it, as the CLI's child does.
       merge: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, startedAt, round, ops, run, conflicts } =
-          task.state.checkpoint;
+        const { ops, id, conflicts, ...one } = task.state.checkpoint;
         await runtime.commit(
           (tx: Any) =>
             askFork(
               tx,
               runtime,
-              { to: fork, prompt: mergePrompt(conflicts) },
-              { at, startedAt, round, merge: { ops, run } },
+              { to: one.fork, prompt: mergePrompt(conflicts) },
+              one,
+              { ops, id },
             ),
           context,
         );
       },
       answer: async (task: Any, runtime: Any, context: Any) => {
-        const { asked, startedAt, round, merge } = task.state.checkpoint;
+        const { asked, merge, ...before } = task.state.checkpoint;
         const outcome = (await runtime.outcomes([asked], context))[0];
         const said =
           outcome?.status === "completed"
@@ -411,205 +464,203 @@ export function distillExtension(app: App) {
                 state: "failed",
                 text: String(outcome?.error?.message ?? outcome?.status),
               };
-        const fork = String(said.conversation);
-        const at = Number(task.state.checkpoint.at ?? said.at ?? 0);
+        const one: Run = {
+          ...before,
+          fork: String(said.conversation || before.fork),
+          at: Number(before.at || (said.at ?? 0)),
+        };
         await runtime.commit(() => {
-          if (said.state !== "answered") {
-            app.log(
-              "notes: the fork of chat " +
-                String(runtime.conversationId) +
-                " gave nothing: " +
-                said.state +
-                " " +
-                said.text,
-            );
+          if (said.state !== "answered")
             return go({
+              ...one,
               phase: "end",
-              fork,
-              at,
-              startedAt,
               saved: null,
               keep: false,
+              failed: "the agent that writes them stopped: " + said.text,
             });
-          }
           // No usable answer is no resolution: the land says once more what is open, and the rounds end it.
           if (merge !== undefined)
             return go({
+              ...one,
               phase: "land",
-              fork,
-              at,
-              startedAt,
-              round,
-              ops: merge.ops,
-              tries: 0,
-              run: merge.run,
+              ...merge,
               resolved: JSON.stringify(parseResolved(said.text)),
+              tries: 0,
+              late: 0,
             });
           const doc = parseAnswer(said.text);
-          if (doc === undefined && round < ROUNDS)
-            return go({
-              phase: "ask",
-              fork,
-              at,
-              startedAt,
-              round: round + 1,
-              problems: ["the answer was not the JSON object asked for"],
-            });
-          if (doc === undefined || doc.ops.length === 0)
-            return go({
-              phase: "end",
-              fork,
-              at,
-              startedAt,
-              saved: null,
-              keep: doc !== undefined,
-            });
+          if (doc === undefined)
+            return one.round < ROUNDS
+              ? go({
+                  ...one,
+                  phase: "ask",
+                  round: one.round + 1,
+                  problems: ["the answer was not the JSON object asked for"],
+                })
+              : go({
+                  ...one,
+                  phase: "end",
+                  saved: null,
+                  keep: false,
+                  failed: "the agent that writes them gave no usable answer",
+                });
+          if (doc.ops.length === 0)
+            return go({ ...one, phase: "end", saved: null, keep: true });
           return go({
+            ...one,
             phase: "land",
-            fork,
-            at,
-            startedAt,
-            round,
             ops: JSON.stringify(doc),
+            id: idOf(runtime) + "-" + one.startedAt + "-" + one.round,
             tries: 0,
+            late: 0,
           });
         }, context);
       },
       land: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, startedAt, round, ops, tries, resolved } =
-          task.state.checkpoint;
+        const {
+          ops,
+          id: land,
+          resolved,
+          tries,
+          late,
+          ...one
+        } = task.state.checkpoint;
+        const id = runtime.conversationId;
+        const about = app.chat(id);
         const env = await runtime.env(context);
-        const id =
-          task.state.checkpoint.run ??
-          "chat-" +
-            String(runtime.conversationId) +
-            "-" +
-            String(runtime.taskId) +
-            "-" +
-            round;
         const got =
           env === undefined
-            ? { outcome: "failed", say: "no environment" }
-            : landed(
-                (
-                  await run(
-                    env,
-                    [
-                      ...app.land(),
-                      "--label",
-                      app.name.replace(/[^\w.-]/g, "") +
-                        "-chat-" +
-                        String(runtime.conversationId),
-                      "--run",
-                      id,
-                      "--ops-b64",
-                      base64(ops),
-                      ...(resolved === undefined
-                        ? []
-                        : ["--resolved-b64", base64(resolved)]),
-                    ],
-                    context,
-                  )
-                ).out,
+            ? { outcome: "failed", say: "the machine is not there" }
+            : await landWith(
+                env,
+                [
+                  ...app.land(),
+                  "--label",
+                  labelOf(about.name, String(id)),
+                  "--run",
+                  land,
+                  "--through",
+                  String(id) + "-" + one.at,
+                ],
+                { "--ops-file": ops, "--resolved-file": resolved },
+                context,
               );
-        await runtime.commit(() => {
-          if (got.outcome === "busy" && tries < BUSY_TRIES)
-            return {
-              status: "sleeping",
-              until: runtime.now() + BUSY_MS,
-              checkpoint: {
-                phase: "land",
-                fork,
-                at,
-                startedAt,
-                round,
-                ops,
-                tries: tries + 1,
-                run: id,
-                ...(resolved === undefined ? {} : { resolved }),
-              },
-            };
-          if (got.outcome === "ops" && round < ROUNDS)
-            return go({
-              phase: "ask",
-              fork,
-              at,
-              startedAt,
-              round: round + 1,
-              problems: [String(got.say ?? "an op does not fit the note")],
-            });
-          if (got.outcome === "merge" && round < ROUNDS)
-            return go({
-              phase: "merge",
-              fork,
-              at,
-              startedAt,
-              round: round + 1,
-              ops,
-              run: id,
-              conflicts: text64(String(got.conflicts ?? "")),
-            });
-          const good = got.outcome === "landed";
-          if (!good)
-            app.log(
-              "notes: chat " +
-                String(runtime.conversationId) +
-                " not landed: " +
-                String(got.outcome) +
-                " " +
-                String(got.say ?? ""),
-            );
-          const doc = JSON.parse(ops);
-          const paths = [
-            ...new Set(
-              doc.ops.map((op: Any) => op.path ?? op.namespace + "/daily"),
-            ),
-          ];
-          return go({
-            phase: "end",
-            fork,
-            at,
-            startedAt,
-            keep: good || got.outcome === "nothing",
-            saved: good
-              ? {
-                  paths,
-                  sha: String(got.sha ?? ""),
-                  where: String(got.where ?? "github"),
-                  summary: String(doc.summary ?? ""),
-                }
-              : null,
+        const say = String(got.say ?? got.outcome);
+        const chat = await runtime.conversation(id, context);
+        const kept: Kept | undefined = await runtime.snapshot(
+          KeptDoc,
+          id,
+          context,
+        );
+        await runtime.commit(async (tx: Any) => {
+          const again = (more: object, waitMs: number) => ({
+            status: "sleeping",
+            until: runtime.now() + waitMs,
+            checkpoint: { ...task.state.checkpoint, ...more },
           });
+          if (got.outcome === "landed") {
+            const doc = JSON.parse(ops);
+            const paths = [
+              ...new Set(
+                doc.ops.map((op: Any) => op.path ?? op.namespace + "/daily"),
+              ),
+            ];
+            return go({
+              ...one,
+              phase: "end",
+              keep: true,
+              saved: {
+                paths,
+                sha: String(got.sha ?? ""),
+                where: String(got.where ?? "github"),
+                summary: String(doc.summary ?? ""),
+              },
+            });
+          }
+          if (got.outcome === "nothing")
+            return go({ ...one, phase: "end", saved: null, keep: true });
+          if (got.outcome === "busy" && tries < BUSY_TRIES)
+            return again({ tries: tries + 1 }, BUSY_MS);
+          if (got.outcome === "ops" || got.outcome === "merge") {
+            const round = one.round + 1;
+            if (round > ROUNDS)
+              return go({
+                ...one,
+                phase: "end",
+                saved: null,
+                keep: false,
+                failed:
+                  got.outcome === "ops"
+                    ? "a change did not fit its note: " + say
+                    : "a note changed in two places and the two could not be put together",
+              });
+            return got.outcome === "ops"
+              ? go({ ...one, phase: "ask", round, problems: [say] })
+              : go({
+                  ...one,
+                  phase: "merge",
+                  round,
+                  ops,
+                  id: land,
+                  conflicts: text64(String(got.conflicts ?? "")),
+                });
+          }
+          // The notes are written and only the save failed: they are kept here and tried again.
+          app.log("notes: chat " + String(id) + " not saved: " + say);
+          if (late >= LATE_TRIES)
+            return go({
+              ...one,
+              phase: "end",
+              saved: null,
+              keep: false,
+              failed: say,
+            });
+          if (late === 0 && kept?.failed !== say) {
+            await tell(tx, chat, runtime, "late", { failed: say, again: true });
+            (await tx.doc(KeptDoc, id)).failed = say;
+          }
+          return again({ tries: 0, late: late + 1 }, lateMs(late));
         }, context);
       },
       end: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, startedAt, saved, keep } = task.state.checkpoint;
+        const { fork, at, startedAt, saved, keep, failed } =
+          task.state.checkpoint;
         const id = runtime.conversationId;
+        const env = await runtime.env(context);
+        // Its place goes to the next run; one that is never given back ends by its age.
+        if (env !== undefined)
+          await run(
+            env,
+            [...app.land(), "--release", idOf(runtime)],
+            context,
+          );
         const spent =
           fork === "" ? {} : await spending(runtime, Number(fork), at, context);
         app.log(
           "notes: chat " +
             String(id) +
             " " +
-            JSON.stringify({ saved: saved?.paths ?? [], ...spent }),
+            JSON.stringify({ saved: saved?.paths ?? [], failed, ...spent }),
         );
         const chat = await runtime.conversation(id, context);
+        const before: Kept | undefined = await runtime.snapshot(
+          KeptDoc,
+          id,
+          context,
+        );
         await runtime.commit(async (tx: Any) => {
+          // The line first: a submission can't be made after a table was written in the same commit.
+          if (saved !== null)
+            await tell(tx, chat, runtime, "saved", { ...saved, fork, spent });
+          else if (failed !== undefined && failed !== before?.failed)
+            await tell(tx, chat, runtime, "failed", { failed, fork });
           const kept = await tx.doc(KeptDoc, id);
           if (keep) kept.through = at;
           if (saved !== null && saved.sha !== "")
             kept.landed = { commit: saved.sha, through: at };
+          if (failed !== undefined) kept.failed = failed;
+          else delete kept.failed;
           kept.doneAt = runtime.now();
-          // The line first: a submission can't be made after a task was written in the same commit.
-          if (saved !== null && chat !== undefined)
-            await chat.admit(tx, {
-              type: "write",
-              entry: {
-                kind: app.name + ":saved",
-                data: { ...saved, fork, spent },
-              },
-              requestId: "pc-notes:" + String(runtime.taskId) + ":saved",
-            });
           // Put away, so the list of subagents keeps what is running apart; its name is free for the next run.
           if (fork !== "")
             await tx.createTask(
@@ -621,8 +672,8 @@ export function distillExtension(app: App) {
                 background: true,
               },
             );
-          // More was said while this ran: it has a run of its own coming.
-          if (keep && kept.ranAt > startedAt)
+          // More was said while this ran: it has a run of its own coming, also when this one failed.
+          if (kept.ranAt > startedAt)
             await tx.createTask(
               Distill,
               {},
@@ -657,11 +708,15 @@ export function distillExtension(app: App) {
         (entry) => Number(entry.id) <= landed.through && app.person(entry),
       )
       .at(-1);
+    const at = Number(last?.model?.[0]?.timestamp ?? 0);
     const userMessage = words(last).trim().split("\n")[0] ?? "";
     return {
       commit: landed.commit,
       through: String(landed.through),
-      anchor: { userMessage },
+      anchor: {
+        userMessage,
+        ...(at > 0 ? { at: new Date(at).toISOString() } : {}),
+      },
     };
   }
 

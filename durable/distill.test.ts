@@ -1,17 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { dueAt, landed, modelOf } from "./distill";
+import { dueAt, labelOf, landed, lateMs, modelOf, QUIET_MS } from "./distill";
 
 describe("when a chat is distilled", () => {
   const min = 60_000;
-  it("waits for three quiet minutes, and for the vault's own interval", () => {
-    expect(dueAt({ ranAt: 100 * min, doneAt: 0 }, 30 * min)).toBe(103 * min);
-    expect(dueAt({ ranAt: 100 * min, doneAt: 95 * min }, 30 * min)).toBe(
+  it("waits until the chat was quiet for so long, and for the vault's own interval", () => {
+    const quiet = 3 * min;
+    expect(dueAt({ ranAt: 100 * min, doneAt: 0 }, 30 * min, quiet)).toBe(103 * min);
+    expect(dueAt({ ranAt: 100 * min, doneAt: 95 * min }, 30 * min, quiet)).toBe(
       125 * min,
     );
-    expect(dueAt({ ranAt: 124 * min, doneAt: 95 * min }, 30 * min)).toBe(
+    expect(dueAt({ ranAt: 124 * min, doneAt: 95 * min }, 30 * min, quiet)).toBe(
       127 * min,
     );
   });
+
+  it("starts while the prompt cache still holds the chat", () => {
+    expect(QUIET_MS).toBeLessThan(5 * min);
+  });
+
+  it("tries a save that failed again, never more than an hour apart", () => {
+    expect([0, 1, 4, 20].map((late) => lateMs(late) / min)).toEqual([
+      5, 10, 60, 60,
+    ]);
+  });
+});
+
+it("names the commit by the chat's name, in what napkin takes as a label", () => {
+  expect(labelOf("a/b: `c`\n  d..e", "7")).toBe("a b: c d.e");
+  expect(labelOf("--x", "7")).toBe("x");
+  expect(labelOf("", "7")).toBe("chat 7");
 });
 
 it("uses the vault's own distill model, else the chat's", () => {
@@ -39,5 +56,6 @@ describe("the landing step's line", () => {
 
   it("calls silence a failure", () => {
     expect(landed("").outcome).toBe("failed");
+    expect(landed("", "noise\nno such file\n").say).toContain("no such file");
   });
 });
