@@ -74,9 +74,11 @@ test("searches and reads", async () => {
   expect(JSON.stringify(read.content)).toContain("the zebracorn lives here");
 });
 
-test("says nothing where there is no vault, and refuses an unknown call", async () => {
+test("says what a pi session says without a vault, and refuses an unknown call", async () => {
   expect((await answer({ op: "prompt" }, bare)).section).toBeUndefined();
-  expect((await answer({ op: "message" }, bare)).message).toBeUndefined();
+  expect((await answer({ op: "message" }, bare)).message).toContain(
+    "No napkin vault found",
+  );
   expect(await answer({ op: "call", tool: "bash" }, vault)).toEqual({
     error: "no such call",
   });
