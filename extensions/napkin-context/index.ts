@@ -7,6 +7,7 @@ import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
 import {
   type AgentToolResult,
   type ExtensionAPI,
+  type ExtensionContext,
   keyHint,
   type SessionManager,
   type Theme,
@@ -14,15 +15,17 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
+import { refresh, renderNotes, type Shown } from "../shared/context-refresh";
 import {
   hasCustomMessage,
   sendCustomMessageOnce,
+  sendCustomMessageWithFallback,
 } from "../shared/custom-message";
 import {
   NAPKIN_CONTEXT_CUSTOM_TYPE,
   NAPKIN_NOTES_CUSTOM_TYPE,
 } from "../shared/custom-types";
-import { readNotes, renderNote } from "../shared/folder-notes";
+import { readNotes } from "../shared/folder-notes";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
 
 function loadShowStatus(vaultPath: string): boolean {
@@ -210,6 +213,9 @@ const SEARCH_BACKGROUND_REFRESH = true;
  * bound only gives a slow child more time and still ends a wedged one.
  */
 const OVERVIEW_CHILD_TIMEOUT_MS = 300_000;
+
+/** How long a rewind waits for the overview; a later one follows by itself. */
+const REWIND_OVERVIEW_MS = 2000;
 
 /**
  * Test/debug seams. The env names predate the move from worker_thread to a
@@ -566,7 +572,7 @@ export default function (pi: ExtensionAPI) {
   registerRenderer(
     NAPKIN_NOTES_CUSTOM_TYPE,
     (content) =>
-      `napkin notes: ${[...content.matchAll(/^<napkin-note path="(.+)">$/gm)].map((note) => note[1]).join(", ")}`,
+      `napkin notes: ${[...content.matchAll(/^<napkin-note path="(.+)">$/gm)].map((note) => note[1]).join(", ") || "changed folders"}`,
   );
 
   pi.on("session_start", async (_event, ctx) => {
@@ -658,7 +664,7 @@ export default function (pi: ExtensionAPI) {
         poster: pi,
         sm: ctx.sessionManager as Partial<SessionManager>,
         customType: NAPKIN_NOTES_CUSTOM_TYPE,
-        content: notes.map(renderNote).join("\n\n"),
+        content: renderNotes(notes),
         sendOptions: { triggerTurn: false },
       });
     }
@@ -740,6 +746,99 @@ export default function (pi: ExtensionAPI) {
       // no longer possible.
       console.error("[napkin-context] background overview failed:", err);
     });
+  });
+
+  /** This package's messages as the chat shows them, edits and rewinds applied. */
+  const shown = (sm: Pick<SessionManager, "buildSessionProjection">): Shown[] =>
+    sm
+      .buildSessionProjection()
+      .entries.flatMap(({ sourceEntry: entry, messages }) => {
+        if (entry.type !== "custom_message") return [];
+        const ours =
+          entry.customType === NAPKIN_CONTEXT_CUSTOM_TYPE ||
+          entry.customType === NAPKIN_NOTES_CUSTOM_TYPE;
+        const content = messages.flatMap((one) =>
+          one.role === "custom" ? [one.content] : [],
+        )[0];
+        return ours && typeof content === "string"
+          ? [{ id: entry.id, text: content }]
+          : [];
+      });
+  const typeOf = (text: string) =>
+    text.includes("<napkin-overview>")
+      ? NAPKIN_CONTEXT_CUSTOM_TYPE
+      : NAPKIN_NOTES_CUSTOM_TYPE;
+
+  // Tells the chat what changed in the vault since what it shows; see
+  // ../shared/context-refresh.ts. Written straight into the session: a sent
+  // message would wait behind a rewind's own continuation.
+  async function bringUpToDate(
+    ctx: ExtensionContext,
+    vault: string,
+    inPlace: boolean,
+  ): Promise<void> {
+    const generation = sessionGeneration;
+    // pi hands out the full manager and types it read-only.
+    const sm = ctx.sessionManager as SessionManager;
+
+    // The overview takes 0.3 s when nothing was written since it was last
+    // built, else many: the rewind doesn't wait for that.
+    let overview: string | undefined;
+    if (__overviewBuildsPending.count === 0) {
+      __overviewBuildsPending.count++;
+      let late = false;
+      const build = buildOverview(ctx.cwd, generation)
+        .then((built) => {
+          overview = built.overview?.text;
+          if (!late || generation !== sessionGeneration) return;
+          const { add } = refresh(
+            shown(sm),
+            readNotes(ctx.cwd, vault),
+            overview,
+            false,
+          );
+          if (add === undefined) return;
+          sendCustomMessageWithFallback({
+            poster: pi,
+            sm,
+            customType: typeOf(add),
+            content: add,
+            sendOptions: { triggerTurn: false },
+          });
+        })
+        .catch((err) => {
+          console.error("[napkin-context] overview after a rewind:", err);
+        })
+        .finally(() => __overviewBuildsPending.count--);
+      await Promise.race([
+        build,
+        new Promise((resolve) => setTimeout(resolve, REWIND_OVERVIEW_MS)),
+      ]);
+      late = true;
+    }
+
+    const { edits, add } = refresh(
+      shown(sm),
+      readNotes(ctx.cwd, vault),
+      overview,
+      inPlace,
+    );
+    for (const { id, content } of edits) {
+      sm.appendContextEdit(id, content === undefined ? null : { content });
+    }
+    if (add !== undefined) {
+      sm.appendCustomMessageEntry(typeOf(add), add, true);
+    }
+  }
+
+  // A rewind is pi-tree-navigator's: from an extension, with a summary.
+  pi.on("session_tree", async (event, ctx) => {
+    const { summaryEntry } = event;
+    if (!vaultRoot || !event.fromExtension || !summaryEntry) return;
+    const toStart =
+      summaryEntry.parentId !== null &&
+      ctx.sessionManager.getLabel(summaryEntry.parentId) === "anchor:start";
+    await bringUpToDate(ctx, vaultRoot, toStart);
   });
 
   pi.on("session_shutdown", async () => {

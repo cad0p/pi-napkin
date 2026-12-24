@@ -66,6 +66,14 @@ The [`napkin` skill](skills/napkin/SKILL.md) gives the agent a full CLI referenc
 - `/distill-auto-this-session` — Turn the automatic timer off / on for the current session. Persists across pi restarts.
 - `/distill-status` — Show active background distill processes for the current vault.
 
+## Notes an agent gets by itself
+
+A new chat starts with the vault's `NAPKIN.md` and the note of each folder on the way to the one it works in. A folder's note stands beside it: `work/shop.md` describes `work/shop/`. A chat in `~/work/shop` (or in the vault's own `work/shop/`, or in a git worktree of that repo) gets `NAPKIN.md`, `work.md` and `work/shop.md`, those that exist.
+
+Each may have 1,200 characters, or `max_chars` in its frontmatter; the frontmatter isn't counted and isn't sent.
+
+Nothing already sent changes while a chat runs. After a rewind (pi-tree-navigator) one message brings the notes and overview folders that changed since what the chat still shows; after a rewind to `start` the first messages themselves are the current ones.
+
 ## Auto-distill requires subdir vault layout
 
 Auto-distill (interval + shutdown) uses git worktrees for concurrency safety.
