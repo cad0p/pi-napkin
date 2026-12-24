@@ -79,7 +79,7 @@ export async function ask(
     )
       return {
         error:
-          "This chat runs on a machine that doesn't hold the notes. A chat on the slice itself can read them.",
+          "The program that reads the notes isn't on the machine this chat runs on. A chat on the piercloud itself has it.",
       };
     return {
       error:
