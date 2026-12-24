@@ -28,6 +28,12 @@ export default defineFacet((host) => {
         harness.value?.durable.commit(change as never, context),
       log: (message: string) => console.log("pc.napkin: " + message),
     });
-    self.contribute(HarnessPlugins, [extension as never]);
+    self.contribute(HarnessPlugins, [
+      {
+        ...extension,
+        // Offered to the model itself, as in the CLI; else Pi Roam gives them to code mode's scripts alone.
+        tools: extension.tools.map((tool) => ({ ...tool, direct: true })),
+      } as never,
+    ]);
   });
 });
