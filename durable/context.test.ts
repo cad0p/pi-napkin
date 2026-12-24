@@ -55,7 +55,8 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   let inChat: object[] = [];
   let state: any;
   const run = async (phase: any) => {
-    await phase(
+    // A phase that commits leaves its state in the commit; one that is done says so itself.
+    const said = await phase(
       {},
       {
         conversationId: 7,
@@ -78,7 +79,7 @@ it("brings the overview once per chat, and the sentence once per folder", async 
       },
       {},
     );
-    return state;
+    return said ?? state;
   };
   const entry = (op: string, content: string) => ({
     type: "write",
