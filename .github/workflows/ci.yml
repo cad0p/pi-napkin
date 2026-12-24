@@ -115,8 +115,11 @@ jobs:
           cp extensions/napkin-context/context-tool.mjs extensions/napkin-context/overview-child.mjs "$smoke/"
           echo '{"vault":{"root":".."}}' > "$smoke/vault/.napkin/config.json"
           printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
+          mkdir "$smoke/vault/animals"
+          printf '# Quokka\n\nquokkas live here\n' > "$smoke/vault/animals/quokka.md"
           cd "$smoke/vault"
-          node ../context-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q zebracorn
+          node ../context-tool.mjs '{"op":"notes"}' | tee /dev/stderr | grep -q zebracorn
+          node ../context-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q animals
           node ../context-tool.mjs '{"op":"call","tool":"kb_search","params":{"query":"zebracorn"}}' | tee /dev/stderr | grep -q NAPKIN
           cd "$GITHUB_WORKSPACE"
           node scripts/build-context.mjs "$smoke/pc-napkin"
