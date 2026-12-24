@@ -33,7 +33,12 @@ it("takes five minutes for a model without a known lifetime", () => {
 it("waits for both", () => {
   const due = (activeAt: number, ranAt: number) =>
     dueAt(
-      { activeAt: activeAt * MINUTE, ranAt: ranAt * MINUTE, unsavedAt: 0 },
+      {
+        activeAt: activeAt * MINUTE,
+        ranAt: ranAt * MINUTE,
+        triedAt: ranAt * MINUTE,
+        unsavedAt: 0,
+      },
       { quietMs: 5 * MINUTE, everyMs: 30 * MINUTE, latestMs: 60 * MINUTE },
     ) / MINUTE;
   expect(due(100, 0)).toBe(105);
@@ -58,12 +63,16 @@ it("lets no words wait longer than that", () => {
   const times = {
     activeAt: 128 * MINUTE,
     ranAt: 90 * MINUTE,
+    triedAt: 90 * MINUTE,
     unsavedAt: 100 * MINUTE,
   };
   expect(dueAt(times, thirty)).toBe(130 * MINUTE);
   expect(latestAt(times, thirty)).toBe(130 * MINUTE);
-  // A try that found no place at minute 130 is repeated after the same time.
-  expect(latestAt({ ...times, ranAt: 130 * MINUTE }, thirty)).toBe(
+  // A try that found no place at minute 130 is repeated after the same time,
+  // also when something was asked since.
+  const tried = { ...times, triedAt: 130 * MINUTE, activeAt: 131 * MINUTE };
+  expect(latestAt(tried, thirty)).toBe(160 * MINUTE);
+  expect(dueAt({ ...tried, activeAt: 158 * MINUTE }, thirty)).toBe(
     160 * MINUTE,
   );
   // Nothing asked since the run: nothing is late.

@@ -749,7 +749,7 @@ export default function (pi: ExtensionAPI) {
   /** When the last automatic run was spawned, and when one was last tried (it may find nothing new, or no place). */
   let lastAutoRunAt = 0;
   let lastAutoTryAt = 0;
-  /** The first request since the last automatic run, 0 without one: how long something has been unsaved. */
+  /** The first request that no automatic run has saved, 0 without one: how long something has been unsaved. */
   let unsavedAt = 0;
   /** The vault's `distill.intervalMinutes`, as read at session_start. */
   let intervalMinutes = INTERVAL_MINUTES;
@@ -886,14 +886,13 @@ export default function (pi: ExtensionAPI) {
       intervalMinutes,
     });
     const quiet = process.env.NAPKIN_DISTILL_QUIET_MS;
-    // A try that failed or found no place is repeated, once per wait; for the
-    // quiet rule only if nothing was asked since.
-    const ranAt =
-      rule === latestAt || lastActiveAt <= lastAutoTryAt
-        ? lastAutoTryAt
-        : lastAutoRunAt;
     return rule(
-      { activeAt: lastActiveAt, ranAt, unsavedAt },
+      {
+        activeAt: lastActiveAt,
+        ranAt: lastAutoRunAt,
+        triedAt: lastAutoTryAt,
+        unsavedAt,
+      },
       quiet ? { ...wait, quietMs: Number(quiet) } : wait,
     );
   }
@@ -1281,6 +1280,8 @@ export default function (pi: ExtensionAPI) {
       if (armedGeneration !== sessionGeneration) return; // old-session tick → clean no-op (#93)
       if (autoDistillSuppressed || isRunning) return;
       try {
+        const now = Date.now();
+        if (now < autoDueAt(ctx, dueAt)) return;
         // The explicit role marker is re-read at the spawn (issue #186): the
         // session's entries can grow after session_start, and a session that
         // records itself as a subagent must not distill even if its start was
@@ -1289,8 +1290,6 @@ export default function (pi: ExtensionAPI) {
         // purpose: a stale ctx must reach the #96 lockdown below (disarm +
         // one log) instead of being swallowed as a refusal.
         if (hasSubagentRoleEntry(ctx.sessionManager.getEntries())) return;
-        const now = Date.now();
-        if (now < autoDueAt(ctx, dueAt)) return;
         // A long tool call is not quiet, however old the last request is. Only
         // what has waited for the whole interval is saved in the middle of one.
         if (ctx.isIdle?.() === false && now < autoDueAt(ctx, latestAt)) return;
@@ -1528,6 +1527,8 @@ export default function (pi: ExtensionAPI) {
      * auto paths only: manual /distill is an explicit ask and always runs.
      */
     claimSkip?: boolean;
+    /** Called once when a run that was spawned ends without having saved: failed, abandoned or timed out. */
+    onFailed?: () => void;
     /**
      * Optional pre-flight check. Return `{ ok: false, errorStatus }` to
      * short-circuit with a status-bar message, or `{ ok: true }` to
@@ -1969,6 +1970,7 @@ export default function (pi: ExtensionAPI) {
       isRunning = false;
 
       if (timedOut) {
+        strategy.onFailed?.();
         // #173: only the tmpdir target is ours to delete. The worktree
         // belongs to the detached run — deleting it here would yank the
         // workspace out from under a live agent and destroy the only copy
@@ -2007,6 +2009,7 @@ export default function (pi: ExtensionAPI) {
       // is gone. Surface the failure in the UI so the user can act on it
       // instead of the run silently disappearing.
       if (deadOwnerReason !== null) {
+        strategy.onFailed?.();
         // Abandoned run: the probe already appended the ledger line.
         // Mark it seen because the notify below is the same failure.
         if (strategyErrorDir) {
@@ -2038,6 +2041,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (failureLogPath) {
+        strategy.onFailed?.();
         // The forensic log is the failure signal; the outcome sidecar
         // (when the wrapper got far enough to write one) carries the
         // machine reason and a recovery hint. Surface both instead of a
@@ -2093,6 +2097,8 @@ export default function (pi: ExtensionAPI) {
       // entire dispatch and fall through to the default info
       // notification.
       const outcome: DistillOutcome | null = safeCheckOutcome();
+      const failed = outcome?.outcomeClass.startsWith("failed:");
+      if (failed) strategy.onFailed?.();
 
       if (ctx.hasUI && theme) {
         let level: "info" | "warning" | "error" = "info";
@@ -2120,7 +2126,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(message, level);
       }
 
-      if (outcome?.outcomeClass.startsWith("failed:")) {
+      if (outcome && failed) {
         markDistillFailureLedgerSeen(path.dirname(outcome.outcomePath));
       }
     };
@@ -2193,7 +2199,12 @@ export default function (pi: ExtensionAPI) {
    * own merge resolution rather than colliding on main.
    */
   function runAutoDistill(ctx: RunCtx) {
+    const since = unsavedAt;
     runDistillWith(ctx, {
+      // What it was to save is unsaved again, also if nothing is asked before the next try.
+      onFailed: () => {
+        if (since > 0) unsavedAt = since;
+      },
       // Auto paths honour the claim: nothing new since the last claim means
       // no spawn (Q6 item 2). Manual /distill deliberately does not.
       claimSkip: true,

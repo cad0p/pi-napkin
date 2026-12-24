@@ -54,9 +54,11 @@ export function distillWait(options: {
 export type DistillTimes = {
   /** Its last request to the model: the prompt cache lives from there. */
   readonly activeAt: number;
-  /** Its last run, or the last try of one that failed or found no place. */
+  /** When its last run began. */
   readonly ranAt: number;
-  /** The first request after the last run: since then something is unsaved. */
+  /** When a run was last tried: it may have found nothing new, or no place. */
+  readonly triedAt: number;
+  /** The first request that no run has seen, or that a failed one saw: since then something is unsaved. */
   readonly unsavedAt: number;
 };
 
@@ -64,13 +66,15 @@ export type DistillTimes = {
 export function latestAt(times: DistillTimes, wait: DistillWait): number {
   return times.unsavedAt === 0
     ? Number.POSITIVE_INFINITY
-    : Math.max(times.unsavedAt, times.ranAt) + wait.latestMs;
+    : Math.max(times.unsavedAt, times.triedAt) + wait.latestMs;
 }
 
 /** When the next run may start in a session that does nothing. */
 export function dueAt(times: DistillTimes, wait: DistillWait): number {
+  // A try is repeated once per wait; sooner only if something was asked since.
+  const ranAt = times.activeAt > times.triedAt ? times.ranAt : times.triedAt;
   return Math.min(
-    Math.max(times.activeAt + wait.quietMs, times.ranAt + wait.everyMs),
+    Math.max(times.activeAt + wait.quietMs, ranAt + wait.everyMs),
     latestAt(times, wait),
   );
 }
