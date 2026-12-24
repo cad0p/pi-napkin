@@ -925,8 +925,13 @@ export function distillExtension(app: App) {
           // The line first: a submission can't be made after a table was written in the same commit.
           if (saved !== null)
             await tell(tx, chat, runtime, "saved", { ...saved, fork, spent });
-          else if (failed !== undefined && failed !== before?.failed)
+          else if (
+            failed !== undefined &&
+            (task.input?.now === true || failed !== before?.failed)
+          )
             await tell(tx, chat, runtime, "failed", { failed, fork });
+          else if (failed === undefined && task.input?.now === true)
+            await say(tx, chat, "Distill found nothing to save.");
           const kept = await tx.doc(KeptDoc, id);
           const further = keep && at > kept.through;
           if (keep) {
@@ -1024,14 +1029,24 @@ export function distillExtension(app: App) {
       await start(tx, chat.id, { now: true });
       return true;
     },
-    /** /distill-auto-this-session: off, or on again with a full interval before the next run. */
-    async toggle(tx: Any, chat: Any): Promise<boolean> {
+    /** /distill-auto-this-session [on|off|status]: on again waits a full interval before the next run. */
+    async auto(tx: Any, chat: Any, typed: string): Promise<boolean> {
       const kept = await tx.doc(KeptDoc, chat.id);
-      const on = kept.off === true;
-      if (on) {
+      const was = kept.off !== true;
+      const to = typed.trim().toLowerCase();
+      if (!["", "on", "off", "status"].includes(to)) {
+        await say(
+          tx,
+          chat,
+          "Usage: /distill-auto-this-session [on|off|status]",
+        );
+        return was;
+      }
+      const on = to === "" ? !was : to === "status" ? was : to === "on";
+      if (on && !was) {
         delete kept.off;
         kept.doneAt = Date.now();
-      } else kept.off = true;
+      } else if (!on) kept.off = true;
       await say(
         tx,
         chat,

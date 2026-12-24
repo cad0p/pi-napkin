@@ -5,6 +5,7 @@ import {
   obj,
   Session,
   SessionId,
+  str,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { distillPlugin } from "./plugin.ts";
@@ -17,9 +18,9 @@ export const DistillControl = distillPlugin.remote("control", {
   methods: {
     /** Runs a distill of the chat now; the chat says so when one runs already. */
     run: method(obj({}), obj({ started: bool() })),
-    /** Turns the chat's automatic distill off, or on again; answers what it is now. */
-    toggle: method(obj({}), obj({ on: bool() })),
+    /** Turns the chat's automatic distill "on" or "off", the other way (""), or says its "status"; answers what it is now. */
+    auto: method(obj({ to: str({ max: 200 }) }), obj({ on: bool() })),
   },
   // Named like the agent thing's, so whoever may send to the chat may ask for this.
-  ticks: { send: { gives: ["run", "toggle"] } },
+  ticks: { send: { gives: ["run", "auto"] } },
 });

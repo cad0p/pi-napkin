@@ -19,7 +19,10 @@ const env = (name: string): string => process.env[name] ?? "";
 export default defineFacet((host) => {
   /** The commands by hand, over the extension the harness was given. */
   let byHand:
-    | Record<"run" | "toggle", (tx: unknown, chat: unknown) => Promise<boolean>>
+    | Record<
+        "run" | "auto",
+        (tx: unknown, chat: unknown, typed: string) => Promise<boolean>
+      >
     | undefined;
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
@@ -51,7 +54,7 @@ export default defineFacet((host) => {
     DistillControl,
     ({ conversation }, _principal, _admitted, self) => {
       const harness = self.registry(SessionHarness);
-      const ask = async (what: "run" | "toggle", ctx: any) => {
+      const ask = async (what: "run" | "auto", typed: string, ctx: any) => {
         const open = harness.value;
         if (open === undefined || byHand === undefined)
           throw new Error("The chat is still starting. Try again in a moment.");
@@ -61,11 +64,11 @@ export default defineFacet((host) => {
         );
         if (chat === undefined) throw new Error("This chat is gone.");
         const act = byHand[what];
-        return open.durable.commit((tx) => act(tx, chat), ctx);
+        return open.durable.commit((tx) => act(tx, chat, typed), ctx);
       };
       return {
-        run: async (_args, ctx) => ({ started: await ask("run", ctx) }),
-        toggle: async (_args, ctx) => ({ on: await ask("toggle", ctx) }),
+        run: async (_args, ctx) => ({ started: await ask("run", "", ctx) }),
+        auto: async ({ to }, ctx) => ({ on: await ask("auto", to, ctx) }),
       };
     },
     { admit: admitBySessionAccess(DistillControl) },
