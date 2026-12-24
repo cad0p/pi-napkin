@@ -329,7 +329,9 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // Fire the auto-distill tick → writes the run-state request and
     // spawns the detached wrapper (which registers pollHandle).
-    const autoInterval = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
