@@ -12,11 +12,14 @@ div:has(> .view) {
   flex: none;
   justify-content: flex-end;
 }
+.around {
+  flex: 1;
+  min-block-size: 0;
+}
 .frame {
   display: block;
-  flex: 1;
   inline-size: 100%;
-  min-block-size: 0;
+  block-size: 100%;
   border: 0;
 }
 .out {
