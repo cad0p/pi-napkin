@@ -59,7 +59,7 @@ test("gives the notes and the overview a session starts with, in that order", as
   const { messages } = await answer({ op: "message" }, vault);
   expect(messages).toEqual([
     expect.stringContaining("fixture"),
-    expect.stringMatching(/<napkin-overview>[^]*notes\//),
+    expect.stringMatching(/<napkin-overview>[\s\S]*notes\//),
   ]);
 });
 
