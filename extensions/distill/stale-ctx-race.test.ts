@@ -90,7 +90,7 @@ import {
   withNapkinOnPath,
 } from "./_test-helpers";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 
 interface CapturedAPI {
   // biome-ignore lint/suspicious/noExplicitAny: opaque handlers
@@ -253,7 +253,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
   /**
    * Every `setInterval(cb, ms)` call made during extension registration +
    * session_start + runAutoDistill lands here. The auto-distill tick has
-   * `ms === intervalMinutes*60_000`, the pollHandle has `ms === 2000`.
+   * `ms === AUTO_DISTILL_TICK_MS`, the pollHandle has `ms === 2000`.
    */
   let capturedIntervals: Array<{ cb: () => void; ms: number }> = [];
 
@@ -359,7 +359,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
 
     // pi has now invalidated the captured ctx — its getters throw.
     makeCtxStale(ctx);
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     expect(() => autoInterval!.cb()).not.toThrow();
@@ -383,7 +385,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     // 2000ms pollHandle. (Appends are safe here: the spawn sets
     // lastSpawnedSize = currentSize, so the shutdown distill dedupes via
     // guard 8 and no second subprocess spawns.)
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
@@ -410,7 +414,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     const { ui } = makeFakeUI();
     await startSession(makeUICtx(sm, vault, ui));
 
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
@@ -438,7 +444,7 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     // The LAST registered 60_000ms interval belongs to session #2.
     const rearmedInterval = [...capturedIntervals]
       .reverse()
-      .find((i) => i.ms === 60_000);
+      .find((i) => i.ms === AUTO_DISTILL_TICK_MS);
     expect(rearmedInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     rearmedInterval!.cb();
@@ -459,7 +465,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     const { ui } = makeFakeUI();
     const ctx1 = makeUICtx(sm, vault, ui);
     const { captured } = await startSession(ctx1);
-    const firstSessionInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const firstSessionInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(firstSessionInterval).toBeDefined();
 
     await captured.handlers.session_shutdown({ reason: "new" }, ctx1);
@@ -505,7 +513,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     // 2000ms pollHandle. The shutdown below uses reason "reload", which
     // shouldDistillOnShutdown guard 2 short-circuits (no shutdown spawn);
     // lastSpawnedSize (guard 8) would dedupe it as well for other reasons.
-    const firstSessionInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const firstSessionInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(firstSessionInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     firstSessionInterval!.cb();
@@ -595,7 +605,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
     // the ctx is stale. WITHOUT a shutdown in between (the exact pi-core edge).
     makeCtxStale(ctx);
 
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
 
     const tickErrors: unknown[][] = [];
@@ -673,7 +685,9 @@ describe("auto-distill stale-ctx race after session replacement (issue #84)", ()
       const fake = makeFakeUI();
       await startSession(makeUICtx(sm, vault, fake.ui));
 
-      expect(capturedIntervals.some((i) => i.ms === 60_000)).toBe(true);
+      expect(capturedIntervals.some((i) => i.ms === AUTO_DISTILL_TICK_MS)).toBe(
+        true,
+      );
       expect(capturedIntervals.some((i) => i.ms === 1000)).toBe(true);
       expect(fake.setStatusCalls.length).toBeGreaterThan(0);
     });

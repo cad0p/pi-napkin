@@ -4,7 +4,7 @@ Pi extension that automatically distills knowledge from conversations into your 
 
 ## How it works
 
-1. Runs on a configurable interval (default: 60 minutes)
+1. Runs when the session has been quiet until just before its prompt leaves the model's cache, at most once per `maxBackgroundWait` (30 minutes unless `background-work.json` or the model's cache says otherwise), and in a session that is never quiet once new words have waited for `distill.intervalMinutes` (60)
 2. Checks if the conversation changed since last distill — a claim in the
    session, confirmed by the vault (see [Progress claims and the cap](#progress-claims-and-the-cap))
 3. Sends the new conversation to a model
@@ -196,7 +196,7 @@ All distill settings live in `.napkin/config.json` under the `distill` key:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `distill.enabled` | `false` | Enable automatic distillation |
-| `distill.intervalMinutes` | `60` | How often to check for new content |
+| `distill.intervalMinutes` | `60` | The longest that new words wait while the session keeps working |
 | `distill.model.provider` | `"anthropic"` | LLM provider |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model for distillation |
 | `distill.pipeline` | `"ops"` | `"ops"` (scratch dir + `napkin land`) or `"worktree"` (the one-release fallback) |
@@ -233,7 +233,7 @@ The off/on state is written into the session file as a `CustomEntry` (it does no
 
 On resume, a brief notification reminds you when auto-distill is still off, so you don't lose track of it.
 
-Turning auto-distill back on resets the countdown so the next run respects the full interval instead of firing immediately.
+Turning auto-distill back on starts the quiet time again instead of firing immediately.
 
 Persistent vault-wide opt-out still lives in `.napkin/config.json` (`distill.enabled`).
 

@@ -82,6 +82,7 @@
   },
   "dependencies": {
     "@cad0p/napkin": "0.14.0-20261224.0",
+    "@cad0p/pi-background-work": "0.0.2-20261224.0",
     "@cad0p/unbash-walker": "0.1.0-20260904.0",
     "unbash": "^4.0.11"
   },

@@ -158,7 +158,7 @@ async function run(
   const got = await env.exec(
     argv,
     {
-      timeout: 180_000,
+      timeout: 180, // seconds
       onOutput: (text: string, _context: Any, info: Any) => {
         if (info?.stream === "stderr") err = (err + text).slice(-4000);
         else out = (out + text).slice(-400_000);
