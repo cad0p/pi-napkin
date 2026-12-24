@@ -14,6 +14,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import { distillWait, dueAt } from "../../shared/distill/when";
 import { sendCustomMessageWithFallback } from "../shared/custom-message";
 import { DISTILL_OVERLAP_CUSTOM_TYPE } from "../shared/custom-types";
 import {
@@ -93,7 +94,6 @@ export function applyDistillPromptCacheKey(
 
 export interface DistillConfig {
   enabled: boolean;
-  intervalMinutes: number;
   /**
    * Hard cap on how long to poll for a distill subprocess to complete
    * before declaring it timed out and abandoning the worktree / tmp
@@ -195,6 +195,9 @@ export function getMaxDistillDurationMs(config?: DistillConfig): number {
  * waste cycles on dedupes; coarser cadences make the countdown jumpy.
  */
 const IDLE_STATUS_REPAINT_INTERVAL_MS = 1000;
+
+/** How often the session is looked at for an automatic distill; when one is due is `distillWait`'s to say. */
+export const AUTO_DISTILL_TICK_MS = 15_000;
 
 /**
  * Poll cadence for `runDistillWith`'s completion watcher. Balances UI
@@ -460,7 +463,6 @@ export function evaluateSessionClaimSkip(
 
 export const DEFAULT_DISTILL: DistillConfig = {
   enabled: false,
-  intervalMinutes: 60,
   maxDurationMinutes: 10,
   onShutdown: true,
   maxParallel: 4,
@@ -732,7 +734,11 @@ export default function (pi: ExtensionAPI) {
   let intervalHandle: ReturnType<typeof setInterval> | null = null;
   let countdownHandle: ReturnType<typeof setInterval> | null = null;
   let pollHandle: ReturnType<typeof setInterval> | null = null;
-  let lastDistillTimestamp = Date.now();
+  /** When the session last asked its model something: the prompt cache lives from there. */
+  let lastActiveAt = Date.now();
+  /** When the last automatic run was spawned, and when one was last tried (it may find nothing new, or no place). */
+  let lastAutoRunAt = 0;
+  let lastAutoTryAt = 0;
   let lastSessionSize = 0;
   /**
    * Byte size of the session file at the moment the most recent distill
@@ -786,7 +792,8 @@ export default function (pi: ExtensionAPI) {
     hasUI: boolean;
     ui: ExtensionUIContext;
     showStatus: boolean;
-    intervalMs: number;
+    /** Milliseconds to the next automatic distill, if nothing is asked before. */
+    remaining: () => number;
   };
   let uiRef: DistillUIRef | null = null;
 
@@ -848,6 +855,10 @@ export default function (pi: ExtensionAPI) {
     applyDistillPromptCacheKey(event.payload),
   );
 
+  pi.on("turn_start", () => {
+    lastActiveAt = Date.now();
+  });
+
   function renderIdleStatus(): void {
     if (!uiRef?.hasUI || !uiRef.showStatus) return;
     // While a distill is in flight the poll loop owns the status bar; leave it alone.
@@ -869,10 +880,7 @@ export default function (pi: ExtensionAPI) {
   /** Formatted time until the next scheduled auto-distill, or `"—"` if unknown. */
   function formatRemaining(): string {
     if (!uiRef) return "—";
-    const remaining = Math.max(
-      0,
-      uiRef.intervalMs - (Date.now() - lastDistillTimestamp),
-    );
+    const remaining = Math.max(0, uiRef.remaining());
     const mins = Math.floor(remaining / 60000);
     const secs = Math.floor((remaining % 60000) / 1000);
     return mins > 0
@@ -1129,7 +1137,9 @@ export default function (pi: ExtensionAPI) {
       autoDistillSuppressed = readPersistedSuppressed(ctx.sessionManager);
     }
 
-    lastDistillTimestamp = Date.now();
+    lastActiveAt = Date.now();
+    lastAutoRunAt = 0;
+    lastAutoTryAt = 0;
     // Initialize the per-completion overlap cursor to the current end of
     // the session entries. For a new session this is 0 (empty session);
     // for a resumed session (`reason` in {`resume`,`fork`,`startup`,...})
@@ -1152,9 +1162,25 @@ export default function (pi: ExtensionAPI) {
     // can ever be distilled: arm nothing, paint nothing.
     if (!ctx.sessionManager.getSessionFile()) return;
 
-    const intervalMs = config.intervalMinutes * 60 * 1000;
+    /** Read each time: the model and the policy file can change in a session. Tests set the quiet time. */
+    const nextAutoAt = (): number => {
+      const wait = distillWait({ cwd: ctx.cwd, model: ctx.model });
+      const quiet = process.env.NAPKIN_DISTILL_QUIET_MS;
+      // Asked nothing since the last try: one that failed or found no place is repeated, once per wait.
+      const ranAt =
+        lastActiveAt > lastAutoTryAt ? lastAutoRunAt : lastAutoTryAt;
+      return dueAt(
+        { activeAt: lastActiveAt, ranAt },
+        quiet ? { ...wait, quietMs: Number(quiet) } : wait,
+      );
+    };
 
-    uiRef = { hasUI: ctx.hasUI, ui: ctx.ui, showStatus, intervalMs };
+    uiRef = {
+      hasUI: ctx.hasUI,
+      ui: ctx.ui,
+      showStatus,
+      remaining: () => nextAutoAt() - Date.now(),
+    };
 
     // Paint initial state immediately so a resumed paused session doesn't
     // briefly show the countdown before the first tick.
@@ -1235,7 +1261,14 @@ export default function (pi: ExtensionAPI) {
         // purpose: a stale ctx must reach the #96 lockdown below (disarm +
         // one log) instead of being swallowed as a refusal.
         if (hasSubagentRoleEntry(ctx.sessionManager.getEntries())) return;
+        const now = Date.now();
+        if (now < nextAutoAt()) return;
+        // A long tool call is not quiet, however old the last request is.
+        if (ctx.isIdle?.() === false) return;
+        lastAutoTryAt = now;
+        const spawnedSize = lastSpawnedSize;
         runAutoDistill(ctx);
+        if (lastSpawnedSize !== spawnedSize) lastAutoRunAt = now;
       } catch (err) {
         // A tick must never take down pi: any unexpected error (stale ctx,
         // vault config, spawn) logs and is retried on the next tick. A
@@ -1250,7 +1283,7 @@ export default function (pi: ExtensionAPI) {
           console.error("[napkin-distill] auto-distill tick failed:", err);
         }
       }
-    }, intervalMs);
+    }, AUTO_DISTILL_TICK_MS);
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -1658,7 +1691,7 @@ export default function (pi: ExtensionAPI) {
    *   5. strategy.spawn; on failure paint error status.
    *   6. Bookkeeping: lastSpawnedSize = currentSize, isRunning = true,
    *      start polling for target disappearance.
-   *   7. On completion: update lastSessionSize + lastDistillTimestamp, paint
+   *   7. On completion: update lastSessionSize, paint
    *      success status, notify.
    *   8. On timeout: invoke strategy's cleanup callback and paint error.
    */
@@ -1698,10 +1731,7 @@ export default function (pi: ExtensionAPI) {
     const currentSize = fs.existsSync(sessionFile)
       ? fs.statSync(sessionFile).size
       : 0;
-    if (currentSize > 0 && currentSize === lastSessionSize) {
-      lastDistillTimestamp = Date.now();
-      return;
-    }
+    if (currentSize > 0 && currentSize === lastSessionSize) return;
 
     // Q6 (e): the claim skip. In memory only (getLeafId/getBranch on pi's
     // live tree) — no git, no session-file read — which is what makes a
@@ -1714,10 +1744,7 @@ export default function (pi: ExtensionAPI) {
       const claimSkip = evaluateSessionClaimSkip(ctx.sessionManager, (runId) =>
         readClaimRunOutcome(cacheRoot, runId),
       );
-      if (claimSkip.skip) {
-        lastDistillTimestamp = Date.now();
-        return;
-      }
+      if (claimSkip.skip) return;
     }
 
     const theme = ctx.hasUI ? ctx.ui.theme : null;
@@ -1937,7 +1964,6 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      lastDistillTimestamp = Date.now();
       lastSessionSize = currentSize;
 
       // Wrapper-failure check (R7-SC-3). Mirrors the timeout-surfacing
@@ -2485,10 +2511,10 @@ export default function (pi: ExtensionAPI) {
         persistSuppressed(ctx.sessionManager, nextSuppressed);
       }
 
-      // When re-enabling, reset the timer so the next run respects a full
-      // interval instead of firing immediately if we were already past it.
+      // When re-enabling, the quiet time starts now instead of firing
+      // immediately if we were already past it.
       if (wasSuppressed && !nextSuppressed) {
-        lastDistillTimestamp = Date.now();
+        lastActiveAt = Date.now();
       }
 
       renderIdleStatus();

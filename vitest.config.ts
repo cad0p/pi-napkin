@@ -24,6 +24,9 @@ export default defineConfig({
     // dir) and fails if it writes to the developer's real
     // `~/.cache/napkin-distill`. Files that pin their own temp cache root
     // still win; this is the floor that keeps a forgotten one sandboxed.
+    // An automatic distill is due at once instead of after the quiet time
+    // (shared/distill/when.ts has its own tests for that).
+    env: { NAPKIN_DISTILL_QUIET_MS: "0" },
     setupFiles: ["scripts/test-setup/isolated-cache-root.ts"],
   },
 });

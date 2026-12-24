@@ -89,7 +89,7 @@ describe("loadVaultConfig", () => {
     const cfg = loadVaultConfig(vault);
     expect(cfg.distill.onShutdown).toBe(true);
     expect(cfg.distill.enabled).toBe(false);
-    expect(cfg.distill.intervalMinutes).toBe(60);
+    expect(cfg.distill.maxDurationMinutes).toBe(10);
   });
 
   test("distill.onShutdown=false opts out explicitly", () => {
@@ -186,7 +186,7 @@ describe("loadVaultConfig", () => {
         JSON.stringify({
           distill: {
             enabled: true,
-            intervalMinutes: 30,
+            maxDurationMinutes: 30,
             onShutdown: false,
             model: { provider: "kiro", id: "claude-sonnet-4-6" },
           },
@@ -195,7 +195,7 @@ describe("loadVaultConfig", () => {
     );
     const cfg = loadVaultConfig(vault);
     expect(cfg.distill.enabled).toBe(true);
-    expect(cfg.distill.intervalMinutes).toBe(30);
+    expect(cfg.distill.maxDurationMinutes).toBe(30);
     expect(cfg.distill.onShutdown).toBe(false);
     expect(cfg.distill.model).toEqual({
       provider: "kiro",
