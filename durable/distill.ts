@@ -89,8 +89,6 @@ type Run = {
   startedAt: number;
   leftMs: number;
   round: number;
-  /** Whether the chat was still working when the run began. */
-  working?: boolean;
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
 };
@@ -248,6 +246,52 @@ export function firstRequestAt(entries: readonly Any[]): number {
 }
 
 /**
+ * Whether the chat was still working at the newest of these entries (newest first), and on which message of the person:
+ * its entry id, 0 when it had answered, none when older entries must say (`begun` goes with them). A request cut off is
+ * not an answer.
+ */
+export function workingOn(
+  entries: readonly Any[],
+  person: (entry: Any) => boolean,
+  begun = false,
+): { id?: number; begun: boolean } {
+  let working = begun;
+  for (const entry of entries) {
+    if (person(entry)) return { id: Number(entry.id), begun: true };
+    if (working) continue;
+    for (const one of [...(entry.model ?? [])].reverse()) {
+      if (one.role === "toolResult") working = true;
+      if (one.role !== "assistant") continue;
+      if (one.stopReason === "aborted" || one.stopReason === "error") continue;
+      const calls =
+        Array.isArray(one.content) &&
+        one.content.some((part: Any) => part?.type === "toolCall");
+      if (!calls) return { id: 0, begun: false };
+      working = true;
+    }
+  }
+  return { begun: working };
+}
+
+/** These entries (oldest first) up to the last request, when a tool call of it has no result yet. */
+export function wholeRounds(entries: readonly Any[]): readonly Any[] {
+  const results = new Set<unknown>();
+  for (let at = entries.length - 1; at >= 0; at--)
+    for (const one of entries[at].model ?? []) {
+      if (one.role === "toolResult") results.add(one.toolCallId);
+      if (one.role !== "assistant") continue;
+      if (one.stopReason === "aborted" || one.stopReason === "error") continue;
+      const open =
+        Array.isArray(one.content) &&
+        one.content.some(
+          (part: Any) => part?.type === "toolCall" && !results.has(part.id),
+        );
+      return open ? entries.slice(0, at) : entries;
+    }
+  return entries;
+}
+
+/**
  * Whether there is something to read: a new message of the person (`heard`, 0 for none), and after too many failures
  * in a row one that is newer than the last of them.
  */
@@ -373,6 +417,24 @@ async function read(runtime: Any, first: number, context: Any): Promise<Any[]> {
 }
 
 export function distillExtension(app: App) {
+  /** The person's message whose work was not done at the entry `at`, up to which a run read; 0 when it was. */
+  const cutAt = async (runtime: Any, at: number, context: Any) => {
+    let cursor: Any;
+    let begun = false;
+    do {
+      const page: Any = await runtime.entries(
+        { order: "descending", maxEntryId: at },
+        200,
+        cursor,
+        context,
+      );
+      const on = workingOn(page.items, app.person, begun);
+      if (on.id !== undefined) return on.id;
+      begun = on.begun;
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return 0;
+  };
   /** What a conversation remembers; a fork starts with nothing. */
   const KeptDoc = {
     definition: {
@@ -542,9 +604,13 @@ export function distillExtension(app: App) {
           }, context);
         }
         const fresh = await read(runtime, kept.through + 1, context);
+        // The fork of a working chat starts before its open round, so that round alone is nothing to read yet.
+        const readable = working ? wholeRounds(fresh) : fresh;
         const heard =
-          Number(fresh.filter(app.person).at(-1)?.id ?? 0) ||
-          (firstRequestAt(fresh) > 0 ? (kept.cut ?? 0) : 0);
+          Number(readable.filter(app.person).at(-1)?.id ?? 0) ||
+          (firstRequestAt(readable) > 0 ? (kept.cut ?? 0) : 0);
+        if (!asked && heard === 0 && readable.length < fresh.length)
+          return sleep(now + ARM_MS);
         if (!asked && !mayRun(kept, heard))
           return runtime.commit(() => DONE, context);
         // One run of a chat at a time: one asked for by hand may be under way.
@@ -593,7 +659,6 @@ export function distillExtension(app: App) {
             startedAt: now,
             leftMs: Number(check.max ?? 10) * 60_000,
             round: 1,
-            ...(working ? { working } : {}),
           });
         }, context);
         if (!late) return;
@@ -828,17 +893,8 @@ export function distillExtension(app: App) {
         }, context);
       },
       end: async (task: Any, runtime: Any, context: Any) => {
-        const {
-          fork,
-          at,
-          heard,
-          startedAt,
-          working,
-          miss,
-          saved,
-          keep,
-          failed,
-        } = task.state.checkpoint;
+        const { fork, at, heard, startedAt, miss, saved, keep, failed } =
+          task.state.checkpoint;
         const id = runtime.conversationId;
         const env = await runtime.env(context);
         // Its place goes to the next run; one that is never given back ends by its age.
@@ -863,6 +919,7 @@ export function distillExtension(app: App) {
           id,
           context,
         );
+        const cut = keep ? await cutAt(runtime, at, context) : 0;
         await runtime.commit(async (tx: Any) => {
           // The line first: a submission can't be made after a table was written in the same commit.
           if (saved !== null)
@@ -872,7 +929,7 @@ export function distillExtension(app: App) {
           const kept = await tx.doc(KeptDoc, id);
           if (keep) {
             kept.through = at;
-            if (working === true) kept.cut = heard;
+            if (cut > 0) kept.cut = cut;
             else delete kept.cut;
           }
           if (saved !== null && saved.sha !== "")
@@ -899,8 +956,9 @@ export function distillExtension(app: App) {
                 background: true,
               },
             );
-          // More was said while this ran: it has a run of its own coming, also when this one failed.
-          if (kept.ranAt > startedAt)
+          // More was said while this ran, or the chat was not done yet: that has a run of its own coming, also when this
+          // one failed, and also when the chat's work is stopped, which arms nothing.
+          if (kept.ranAt > startedAt || cut > 0)
             await tx.createTask(
               Distill,
               {},
