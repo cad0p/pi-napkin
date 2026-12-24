@@ -1,11 +1,17 @@
-/* The File pane draws a viewer in a plain block of its scrolling body: the frame fills that body and scrolls itself. */
-div:has(> .view) {
-  block-size: 100%;
-}
+/*
+ * The File pane draws a viewer in a plain block of its scrolling body, whose height no percentage sees: both hand
+ * their height down here, so the frame fills the pane and scrolls itself.
+ */
+div:has(> div > .view),
+div:has(> .view),
 .view {
   display: flex;
   flex-direction: column;
-  block-size: 100%;
+}
+div:has(> .view),
+.view {
+  flex: 1;
+  min-block-size: 0;
 }
 .bar {
   display: flex;
