@@ -1,9 +1,9 @@
-// The server half: the page may frame this slice's own Docs and ask it for one picture, and nothing else is opened.
+// The server half: tells the page where this slice's Docs is and which folder is which page there.
 import { readFileSync } from "node:fs";
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
-import { Http, PageHeadScripts } from "@earendil-works/pi-roam/v1/server";
+import { PageHeadScripts } from "@earendil-works/pi-roam/v1/server";
 import { type DocsPlaces, docsPlaces } from "./docs-address.ts";
-import { docsViewPlugin, PICTURE, PLACES } from "./plugin.ts";
+import { docsViewPlugin, PLACES } from "./plugin.ts";
 
 const FACT = "/usr/local/share/pc-tenant/docs.json";
 
@@ -19,10 +19,7 @@ function read(): DocsPlaces | undefined {
 export default defineFacet((host) => {
   const places = read();
   if (places === undefined) return;
-  contribute(host, docsViewPlugin.id("frame"), (self) => {
-    self.contribute(Http, {
-      csp: { "frame-src": [places.url], "img-src": [places.url + PICTURE] },
-    });
+  contribute(host, docsViewPlugin.id("places"), (self) => {
     // Whoever gets this page is past the slice's own sign-in, and this is a home path and folder names, no secret.
     // Twice in JSON: the text is a string of the script, and no "<" of it can end that script.
     const text = JSON.stringify(JSON.stringify(places)).replace(

@@ -3,6 +3,6 @@
   "name": "pc.docs-view",
   "version": "0.7.3",
   "title": "Notes in Docs",
-  "description": "A note of your vault opens in Docs, beside the chat.",
+  "description": "A note of your vault has a button that opens it in Docs.",
   "requires": ["pi.files"]
 }

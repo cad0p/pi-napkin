@@ -24,7 +24,7 @@ export type DocsPlaces = {
   readonly links: Readonly<Record<string, string>>;
 };
 
-/** `text` as those facts, or nothing. Only a plain https origin opens a frame, or http on this very machine. */
+/** `text` as those facts, or nothing. Only a plain https origin is opened, or http on this very machine. */
 export function docsPlaces(text: string): DocsPlaces | undefined {
   try {
     const { url, root, links } = JSON.parse(text);
