@@ -218,6 +218,26 @@ const OVERVIEW_CHILD_TIMEOUT_MS = 300_000;
 const REWIND_OVERVIEW_MS = 2000;
 
 /**
+ * Added to the prompt cache's lifetime before it counts as cold: pi refreshes an
+ * idle chat's cache for 30 minutes, and a distill child reads the same prefix
+ * (its claim is an entry of the session, and it ends within the margin).
+ */
+const COLD_MARGIN_MS = 60 * 60_000;
+
+/**
+ * Whether the provider can no longer have this chat in its prompt cache:
+ * nothing happened in the session for longer than the longest lifetime the
+ * model offers, and the margin. A model that gives none is never cold.
+ */
+function cacheIsCold(ctx: ExtensionContext): boolean {
+  const last = ctx.sessionManager?.getBranch?.().at(-1);
+  const lifetimes = Object.values(ctx.model?.promptCache ?? {});
+  if (last === undefined || lifetimes.length === 0) return false;
+  const idle = Date.now() - Date.parse(last.timestamp);
+  return idle > Math.max(...lifetimes) * 1000 + COLD_MARGIN_MS;
+}
+
+/**
  * Test/debug seams. The env names predate the move from worker_thread to a
  * forked child process (#139) and are kept unchanged so existing escape
  * hatches keep working:
@@ -864,9 +884,12 @@ export default function (pi: ExtensionAPI) {
   // write, pi's built-in codemode section included. Custom sections render
   // after project_context and skills, so the mandate still outranks a repo's
   // AGENTS.md.
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     if (!hasVault || !vaultRoot) return;
     event.systemPromptOptions.sections.napkin = `A napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.`;
+    // The next request pays for the whole chat again: nothing is lost by
+    // replacing the first messages themselves.
+    if (cacheIsCold(ctx)) await bringUpToDate(ctx, vaultRoot, true);
   });
 
   // ── Tools ───────────────────────────────────────────────────────
