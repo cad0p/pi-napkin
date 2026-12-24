@@ -2,7 +2,10 @@
 // subagent engine's (@cad0p/pi-subagents-tintinweb, pc.subagents), so a chat lists it with its helpers.
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
 import { WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins, SessionHarness } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+  HarnessPlugins,
+  SessionHarness,
+} from "@earendil-works/pi-roam/v1/worker/harness";
 import { distill } from "./distill.js";
 import { distillPlugin } from "./plugin.ts";
 
@@ -12,11 +15,16 @@ export default defineFacet((host) => {
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
     const session = String(self.registry(WorkerRuntime).value.session);
-    const docs = env("PC_VAULT_DIR") || (env("PC_PERSON_HOME") || env("HOME")) + "/docs";
+    const docs =
+      env("PC_VAULT_DIR") || (env("PC_PERSON_HOME") || env("HOME")) + "/docs";
     const extension = distill({
       name: "pc.distill",
       vaultPath: docs,
-      land: () => [env("PC_DISTILL_LAND") || "/usr/local/lib/pc-distill/pc-distill-land", "--docs", docs],
+      land: () => [
+        env("PC_DISTILL_LAND") || "/usr/local/lib/pc-distill/pc-distill-land",
+        "--docs",
+        docs,
+      ],
       quietMs: Number(env("PC_NOTES_QUIET_MS")) || undefined,
       tools:
         "Read with kb_search, kb_read and kb_outline, in a codemode script (tools.kb_search({ query })) where they are not offered as tools of their own. Every other tool is refused here, so don't try them.",
@@ -24,7 +32,9 @@ export default defineFacet((host) => {
       allow: ["codemode", "kb_search", "kb_read", "kb_outline"],
       person: (entry: any) => entry?.data?.author?.kind === "person",
       chat: () => {
-        const here = harness.value?.objects?.here as { info?: { value?: { name?: string } } } | undefined;
+        const here = harness.value?.objects?.here as
+          | { info?: { value?: { name?: string } } }
+          | undefined;
         return { name: String(here?.info?.value?.name ?? ""), id: session };
       },
       log: (message: string) => console.log("pc.distill: " + message),

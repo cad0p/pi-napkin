@@ -2,7 +2,13 @@
 // neither host can resolve this package's folders where a slice lays them.
 //
 //   node scripts/build-durable.mjs [folder]     default dist/pc-distill
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
 

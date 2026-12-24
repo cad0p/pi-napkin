@@ -14,7 +14,10 @@ export type PromptHost = "cli" | "chat";
 export function promptFor(template: string, host: PromptHost): string {
   return template
     .replace(/^(\{\{[#/](?:cli|chat)\}\})\n/gm, "$1")
-    .replace(/\{\{#(cli|chat)\}\}([\s\S]*?)\{\{\/\1\}\}/g, (_all, one: string, text: string) => (one === host ? text : ""));
+    .replace(
+      /\{\{#(cli|chat)\}\}([\s\S]*?)\{\{\/\1\}\}/g,
+      (_all, one: string, text: string) => (one === host ? text : ""),
+    );
 }
 
 /** The conversation-visible facts about one boundary entry (issue #195). */
