@@ -83,8 +83,9 @@ const TYPED_IN = "input, textarea, select, [contenteditable]";
 
 /**
  * Keeps what the person types in Pi Roam out of the note's script: a page in a frame can take the keyboard at any
- * moment, and no sandbox stops it. So the frame is inert while a field of Pi Roam has the keyboard, and a press or a
- * scroll on the note gives it back.
+ * moment, and no sandbox stops it. While a field of Pi Roam has the keyboard the frame is inert, so a press or a scroll
+ * on the note is seen here and hands the keyboard over. A frame that takes it without one gives it back to the field:
+ * inert alone does not stop that (tried in Chromium: hundreds of tries, no key lost).
  */
 function useKeyboardGuard(
   around: RefObject<HTMLElement | null>,
@@ -93,31 +94,51 @@ function useKeyboardGuard(
   useEffect(() => {
     const [pane, note] = [around.current, frame.current];
     if (pane === null || note === null) return;
+    let gave = false;
     const typedIn = (one: EventTarget | null) =>
       one instanceof Element && one.matches(TYPED_IN);
-    const look = () => {
-      note.inert = typedIn(document.activeElement);
-    };
-    const taken = (event: FocusEvent) => {
+    const came = (event: FocusEvent) => {
       note.inert = typedIn(event.target);
+    };
+    const left = ({ target: field }: FocusEvent) => {
+      if (!note.inert || !(field instanceof HTMLElement) || !typedIn(field))
+        return;
+      const look = () => {
+        if (!note.inert) return;
+        if (document.activeElement === note)
+          field.focus({ preventScroll: true });
+        else note.inert = typedIn(document.activeElement);
+      };
+      // The element left is still the active one while it says so.
+      setTimeout(look);
     };
     const give = () => {
       if (!note.inert) return;
-      (document.activeElement as HTMLElement | null)?.blur();
       note.inert = false;
+      (document.activeElement as HTMLElement | null)?.blur();
       note.focus();
+      gave = true;
     };
-    // The element left is still the active one while it says so.
-    const left = () => setTimeout(look);
-    look();
-    document.addEventListener("focusin", taken, true);
+    const pressed = () => {
+      gave = false;
+      give();
+    };
+    // Else the press that woke the note takes the keyboard to the page behind it.
+    const keep = (event: MouseEvent) => {
+      if (gave) event.preventDefault();
+      gave = false;
+    };
+    note.inert = typedIn(document.activeElement);
+    document.addEventListener("focusin", came, true);
     document.addEventListener("focusout", left, true);
-    pane.addEventListener("pointerdown", give);
+    pane.addEventListener("pointerdown", pressed);
+    pane.addEventListener("mousedown", keep);
     pane.addEventListener("wheel", give, { passive: true });
     return () => {
-      document.removeEventListener("focusin", taken, true);
+      document.removeEventListener("focusin", came, true);
       document.removeEventListener("focusout", left, true);
-      pane.removeEventListener("pointerdown", give);
+      pane.removeEventListener("pointerdown", pressed);
+      pane.removeEventListener("mousedown", keep);
       pane.removeEventListener("wheel", give);
     };
   }, [around, frame]);
