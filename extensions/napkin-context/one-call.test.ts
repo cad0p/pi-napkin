@@ -12,12 +12,14 @@ import { answer } from "./one-call";
 let vault: string;
 let bare: string;
 const before = process.env.HOME;
+const config = process.env.XDG_CONFIG_HOME;
 
 beforeAll(() => {
   vault = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-context-tool-"));
   bare = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-context-none-"));
   // The machine's own napkin config may name a real vault; a chat outside of one must find none here.
   process.env.HOME = bare;
+  process.env.XDG_CONFIG_HOME = path.join(bare, ".config");
   fs.mkdirSync(path.join(vault, NAPKIN_MARKER));
   fs.writeFileSync(
     path.join(vault, NAPKIN_MARKER, "config.json"),
@@ -33,6 +35,8 @@ beforeAll(() => {
 
 afterAll(() => {
   process.env.HOME = before;
+  if (config === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = config;
   for (const dir of [vault, bare])
     fs.rmSync(dir, { recursive: true, force: true });
 });
