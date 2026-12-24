@@ -51,6 +51,7 @@ All notable changes to this project will be documented in this file.
 - *(pc)* The pc release is the reproducible archive and its sha256, with no signature and no secret (closes #225)
 - *(distill)* Name the child session <name>-distill when the parent is named (closes #223)
 - *(pc)* The knowledge base in a slice is <home>/docs (closes #227)
+- *(context)* A chat forked before its notes and overview gets them, and the notes don't wait (closes #254)
 
 ### 💼 Other
 
