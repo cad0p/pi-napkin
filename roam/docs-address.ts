@@ -44,7 +44,7 @@ export function docsPlaces(text: string): DocsPlaces | undefined {
   }
 }
 
-/** The note a file of the machine is in Docs ("Goldmine/People/Ada.md"), or nothing: not a note, or not in Docs. */
+/** The note a file of the machine is in Docs ("Notes/People/Ada.md"), or nothing: not a note, or not in Docs. */
 export function docsNote(
   { root, links }: DocsPlaces,
   path: string,
