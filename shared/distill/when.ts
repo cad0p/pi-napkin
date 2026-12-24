@@ -31,7 +31,8 @@ export function distillWait(options: {
   return {
     // "off": the moment pi would refresh the cache at the latest, whether or not it does.
     quietMs: backgroundWaitForLifetime(lifetime, "off") * MINUTE,
-    everyMs: readBackgroundWorkPolicy(options).policy.maxBackgroundWait * MINUTE,
+    everyMs:
+      readBackgroundWorkPolicy(options).policy.maxBackgroundWait * MINUTE,
   };
 }
 
@@ -40,5 +41,8 @@ export function dueAt(
   session: { readonly activeAt: number; readonly ranAt: number },
   wait: DistillWait,
 ): number {
-  return Math.max(session.activeAt + wait.quietMs, session.ranAt + wait.everyMs);
+  return Math.max(
+    session.activeAt + wait.quietMs,
+    session.ranAt + wait.everyMs,
+  );
 }

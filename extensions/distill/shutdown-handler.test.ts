@@ -606,8 +606,10 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    // Locate the auto-distill interval. 
-    const autoInterval = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
+    // Locate the auto-distill interval.
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
 
     // Fire it: `runAutoDistill` spawns worktree A and records
@@ -647,7 +649,9 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    const autoInterval = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
