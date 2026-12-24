@@ -16,8 +16,21 @@ describe("secretsIn", () => {
       "The wifi password is Zebra-lamp-42.",
       "password: \u0060hunter22x\u0060",
       "la password è Zebra-lamp-42",
+      "- **Password:** \u0060hunter22x\u0060",
     ])
       expect(secretsIn(text), text).toHaveLength(1);
+  });
+
+  test("a long odd line does not hold up the session", () => {
+    const start = performance.now();
+    for (const text of [
+      "token" + "*_".repeat(8000),
+      "password: a1b2c3" + ".)".repeat(8000),
+      "secret" + " ".repeat(16000),
+    ])
+      secretsIn(text);
+    // Unbounded repeats took most of a second for each of these.
+    expect(performance.now() - start).toBeLessThan(250);
   });
 
   test("what a note about code or places says is none", () => {

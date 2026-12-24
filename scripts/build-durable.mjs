@@ -44,8 +44,10 @@ function lay(name, from, to, files) {
 
 lay("pc-distill", "roam/distill", folder, [
   "plugin.ts",
+  "contract.ts",
   "worker.ts",
   "web.tsx",
+  "commands.tsx",
   "web.module.css",
 ]);
 lay("pc-docs-view", "roam/docs-view", view, [

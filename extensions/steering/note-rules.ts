@@ -15,7 +15,7 @@ const KEYS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{16,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{16,}/g,
   /\bglpat-[A-Za-z0-9_-]{16,}/g,
-  /\bsk-(?:[a-z0-9]+-)*[0-9a-f]{32,}\b/g,
+  /\bsk-(?:[a-z0-9]{1,40}-){0,6}[0-9a-f]{32,}\b/g,
   /\bsk-(?=[\w-]*\d)(?=[\w-]*[A-Z])(?=[\w-]*[a-z])[\w-]{20,}/g,
   /\b[rs]k_(?:live|test)_[A-Za-z0-9]{12,}/g,
   /\bAIza[A-Za-z0-9_-]{20,}/g,
@@ -26,9 +26,12 @@ const KEYS: readonly RegExp[] = [
   /\botpauth:\/\/[^\s"'\u0060]*secret=[A-Z2-7]{16,}/gi,
 ];
 
-/** "the wifi password is X", "Password for the router: X": at most four plain words between the name and the value. */
+/**
+ * "the wifi password is X", "Password for the router: X", "**Password:** X": at most four plain words between the name
+ * and the value. Every repeat has a limit, so that one long odd line can't hold up a session.
+ */
 const NAMED =
-  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))[*_\u0060"]*(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]*:|[*_]*\s?=)\s*["'\u0060*]*([^\s"'\u0060*,;]{4,})/giu;
+  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))[*_\u0060"]{0,4}(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]{0,4}:[*_]{0,4}|[*_]{0,4}\s?=)\s{0,4}["'\u0060*]{0,4}([^\s"'\u0060*,;]{4,200})/giu;
 /** What stands there and is none: an address, a path, a variable's name, a placeholder, a date, a time, a version. */
 const NO_VALUE =
   /^(?:[a-z][a-z0-9+.-]*:\/\/|[~./<$({[]|[A-Z][A-Z0-9]*_[A-Z0-9_]*$|\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|v?\d+(?:\.\d+)+$|[*x.…]+$)/;

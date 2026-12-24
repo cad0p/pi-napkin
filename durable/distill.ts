@@ -51,16 +51,24 @@ type Kept = {
   doneAt: number;
   ranAt: number;
   landed?: { commit: string; through: number };
+  /** Whether a person turned the automatic distill off in this chat; one asked for by hand still runs. */
+  off?: boolean;
   /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
   failed?: string;
+  /** Runs in a row that saved nothing though they should have, and the person's newest message at the last of them. */
+  failures?: { count: number; heard: number };
 };
 
-/** One run: its fork (none yet: ""), the entry it reads up to, and until when it may take. */
+/**
+ * One run: its fork (none yet: ""), the entry it reads up to, the person's newest message in it, and how much of the
+ * time its fork may take is left.
+ */
 type Run = {
   fork: string;
   at: number;
+  heard: number;
   startedAt: number;
-  until: number;
+  leftMs: number;
   round: number;
 };
 type State =
@@ -106,6 +114,8 @@ export const FORK_NAME = "distill";
  * fork still reads it from there. A setting per model comes with @cad0p/pi-background-work/policy.
  */
 export const QUIET_MS = 255_000;
+/** After so many runs in a row that failed, a chat waits for the person's next message: each costs a model's work. */
+const FAILURES = 3;
 const BUSY_MS = 60_000;
 const BUSY_TRIES = 30;
 const ROUNDS = 3;
@@ -200,6 +210,33 @@ export function dueAt(
 ): number {
   return Math.max(kept.ranAt + quietMs, kept.doneAt + everyMs);
 }
+
+/**
+ * Whether there is something to read: a new message of the person (`heard`, 0 for none), and after too many failures
+ * in a row one that is newer than the last of them.
+ */
+export function mayRun(
+  kept: { failures?: { count: number; heard: number } },
+  heard: number,
+): boolean {
+  if (heard === 0) return false;
+  return (kept.failures?.count ?? 0) < FAILURES
+    ? true
+    : heard > (kept.failures?.heard ?? 0);
+}
+
+/** A run's name in its vault, which several chats of several sessions share: conversation numbers start anew in each. */
+export const runName = (
+  session: string,
+  conversation: unknown,
+  task: unknown,
+): string =>
+  [
+    "chat",
+    session.replace(/[^A-Za-z0-9]+/g, "").slice(-20),
+    conversation,
+    task,
+  ].join("-");
 
 /** Asked again, once per round, with what was wrong and never the secret itself. */
 export function againPrompt(problems: readonly string[]): string {
@@ -320,7 +357,7 @@ export function distillExtension(app: App) {
   ) => {
     const id = await tx.createTask(
       ChatFork,
-      { ...input, until: one.until },
+      { ...input, forMs: one.leftMs },
       {
         ownership: { kind: "task", taskId: runtime.taskId },
         conversationId: runtime.conversationId,
@@ -340,7 +377,11 @@ export function distillExtension(app: App) {
   };
   /** The run's own name: its place among the runs that may go at once, and its trailer in the commit. */
   const idOf = (runtime: Any): string =>
-    "chat-" + String(runtime.conversationId) + "-" + String(runtime.taskId);
+    runName(
+      app.chat(runtime.conversationId).id,
+      runtime.conversationId,
+      runtime.taskId,
+    );
   /** The line in the chat: what was saved, or why nothing was. */
   const tell = async (
     tx: Any,
@@ -379,12 +420,20 @@ export function distillExtension(app: App) {
             context,
           );
         const quiet = app.quietMs ?? QUIET_MS;
-        if (now < kept.ranAt + quiet) return sleep(kept.ranAt + quiet);
+        // Asked for by hand: at once, whatever was said and by whom, as /distill does in the pi CLI.
+        const asked = task.input?.now === true;
+        if (kept.off === true && !asked)
+          return runtime.commit(() => DONE, context);
+        if (!asked && now < kept.ranAt + quiet)
+          return sleep(kept.ranAt + quiet);
         const env = await runtime.env(context);
         if (env === undefined) return runtime.commit(() => DONE, context);
         const look = await run(env, [...app.land(), "--check"], context);
         const check = landed(look.out, look.err);
         if (check.outcome !== "on") {
+          const chat = asked
+            ? await runtime.conversation(id, context)
+            : undefined;
           app.log(
             "notes: chat " +
               String(id) +
@@ -393,12 +442,31 @@ export function distillExtension(app: App) {
               " " +
               String(check.say ?? ""),
           );
-          return runtime.commit(() => DONE, context);
+          return runtime.commit(async (tx: Any) => {
+            if (asked)
+              await say(
+                tx,
+                chat,
+                "Distill can't run here: " +
+                  String(check.say ?? check.outcome) +
+                  ".",
+              );
+            return DONE;
+          }, context);
         }
         const due = dueAt(kept, Number(check.every ?? 60) * 60_000, quiet);
-        if (now < due) return sleep(due);
+        if (!asked && now < due) return sleep(due);
         const fresh = await read(runtime, kept.through + 1, context);
-        if (!fresh.some(app.person)) return runtime.commit(() => DONE, context);
+        const heard = Number(fresh.filter(app.person).at(-1)?.id ?? 0);
+        if (!asked && !mayRun(kept, heard))
+          return runtime.commit(() => DONE, context);
+        // One run of a chat at a time: one asked for by hand may be under way.
+        let other = false;
+        await runtime.commit(async (tx: Any) => {
+          other = await underWay(tx, id);
+          return undefined;
+        }, context);
+        if (other) return sleep(now + BUSY_MS);
         // At most so many at once in this vault, as in the pi CLI (distill.maxParallel).
         const claim = await run(
           env,
@@ -428,8 +496,9 @@ export function distillExtension(app: App) {
           return askFork(tx, runtime, input, {
             fork: "",
             at: 0,
+            heard,
             startedAt: now,
-            until: now + Number(check.max ?? 10) * 60_000,
+            leftMs: Number(check.max ?? 10) * 60_000,
             round: 1,
           });
         }, context);
@@ -477,6 +546,7 @@ export function distillExtension(app: App) {
           ...before,
           fork: String(said.conversation || before.fork),
           at: Number(before.at || (said.at ?? 0)),
+          leftMs: Math.max(1, before.leftMs - Number(said.tookMs ?? 0)),
         };
         await runtime.commit(() => {
           if (said.state !== "answered")
@@ -659,7 +729,7 @@ export function distillExtension(app: App) {
         }, context);
       },
       end: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, startedAt, saved, keep, failed } =
+        const { fork, at, heard, startedAt, saved, keep, failed } =
           task.state.checkpoint;
         const id = runtime.conversationId;
         const env = await runtime.env(context);
@@ -690,8 +760,16 @@ export function distillExtension(app: App) {
           if (keep) kept.through = at;
           if (saved !== null && saved.sha !== "")
             kept.landed = { commit: saved.sha, through: at };
-          if (failed !== undefined) kept.failed = failed;
-          else delete kept.failed;
+          if (failed !== undefined) {
+            kept.failed = failed;
+            kept.failures = {
+              count: (kept.failures?.count ?? 0) + 1,
+              heard: Math.max(heard, kept.failures?.heard ?? 0),
+            };
+          } else {
+            delete kept.failed;
+            delete kept.failures;
+          }
           kept.doneAt = runtime.now();
           // Put away, so the list of subagents keeps what is running apart; its name is free for the next run.
           if (fork !== "")
@@ -726,6 +804,65 @@ export function distillExtension(app: App) {
       ),
   };
   const Distill = { definition };
+
+  /** This chat's distills that aren't over. */
+  async function alive(tx: Any, id: unknown): Promise<Any[]> {
+    const all: Any[] = [];
+    for (const status of ["pending", "running", "sleeping", "waiting"])
+      all.push(
+        ...(
+          await tx.scanTasks(
+            { conversationId: id, kind: definition.name, status },
+            20,
+          )
+        ).items,
+      );
+    return all;
+  }
+  /** Whether one of them has its fork already. */
+  const underWay = async (tx: Any, id: unknown): Promise<boolean> =>
+    (await alive(tx, id)).some(
+      (one) => (one.state?.checkpoint?.phase ?? "wait") !== "wait",
+    );
+  /** A line in the chat that no agent reads. */
+  const say = (tx: Any, chat: Any, said: string) =>
+    chat?.admit(tx, {
+      type: "write",
+      entry: { kind: app.name + ":saved", data: { said } },
+    });
+  const start = (tx: Any, id: unknown, input: object) =>
+    tx.createTask(Distill, input, {
+      ownership: { kind: "conversation" },
+      conversationId: id,
+      background: true,
+    });
+  /** What a person may do by hand; each in a commit of the host's, with the chat's own handle. */
+  const byHand = {
+    /** /distill: a run now, unless one is under way. */
+    async run(tx: Any, chat: Any): Promise<boolean> {
+      if (await underWay(tx, chat.id)) {
+        await say(tx, chat, "Distill already running.");
+        return false;
+      }
+      await start(tx, chat.id, { now: true });
+      return true;
+    },
+    /** /distill-auto-this-session: off, or on again with a full interval before the next run. */
+    async toggle(tx: Any, chat: Any): Promise<boolean> {
+      const kept = await tx.doc(KeptDoc, chat.id);
+      const on = kept.off === true;
+      if (on) {
+        delete kept.off;
+        kept.doneAt = Date.now();
+      } else kept.off = true;
+      await say(
+        tx,
+        chat,
+        "Auto-distill is " + (on ? "on" : "off") + " for this chat.",
+      );
+      return on;
+    },
+  };
 
   /** The last run of this chat that landed, by the message its boundary follows (issue #195: ids are not in the text). */
   async function previous(
@@ -816,31 +953,7 @@ export function distillExtension(app: App) {
             if ((await tx.conversation(id))?.owner !== undefined) return DONE;
             const kept = await tx.doc(KeptDoc, id);
             kept.ranAt = runtime.now();
-            for (const status of [
-              "pending",
-              "running",
-              "sleeping",
-              "waiting",
-            ]) {
-              if (
-                (
-                  await tx.scanTasks(
-                    { conversationId: id, kind: definition.name, status },
-                    1,
-                  )
-                ).items.length > 0
-              )
-                return DONE;
-            }
-            await tx.createTask(
-              Distill,
-              {},
-              {
-                ownership: { kind: "conversation" },
-                conversationId: id,
-                background: true,
-              },
-            );
+            if ((await alive(tx, id)).length === 0) await start(tx, id, {});
             return DONE;
           }, context),
       },
@@ -850,6 +963,7 @@ export function distillExtension(app: App) {
 
   return {
     name: app.name + ":distill",
+    byHand,
     tasks: [Distill, Arm],
     hooks: [
       {
