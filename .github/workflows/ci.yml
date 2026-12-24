@@ -57,7 +57,7 @@ jobs:
           git config --global init.defaultBranch main
       - run: pnpm install --frozen-lockfile
       - name: Lint
-        run: ./node_modules/.bin/biome check extensions/
+        run: ./node_modules/.bin/biome check --diagnostic-level=error extensions/ shared/ durable/ roam/
       - name: Type check
         run: ./node_modules/.bin/tsc --noEmit
       # The detached workspace-build helper ships as a prebuilt ESM bundle
@@ -106,11 +106,15 @@ jobs:
       # The bundle must also be in the published tarball: `files` covers
       # extensions/**/*.mjs, and this pins it so a future files/ignore edit
       # cannot silently ship a package whose helper is missing.
-      - name: Assert the packed tarball contains the build helper
+      # The same for shared/: the CLI's extension imports it by path.
+      - name: Assert the packed tarball contains the build helper and shared/
         run: |
-          npm pack --dry-run --json 2>/dev/null | grep -q "extensions/distill/create-workspace.mjs" || {
-            echo "::error::the packed tarball is missing extensions/distill/create-workspace.mjs"
-            exit 1
-          }
+          packed="$(npm pack --dry-run --json 2>/dev/null)"
+          for file in extensions/distill/create-workspace.mjs shared/distill/prompt.ts; do
+            grep -q "$file" <<< "$packed" || {
+              echo "::error::the packed tarball is missing $file"
+              exit 1
+            }
+          done
       - name: Run tests
         run: ./node_modules/.bin/vitest run

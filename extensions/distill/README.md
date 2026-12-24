@@ -27,6 +27,27 @@ model's context and the child cannot find one (`describePreviousBoundary`,
 `readBoundaryAnchor`). `distill.pipeline: "worktree"` selects the pipeline
 below for one release as the trial fallback.
 
+## The same distill in Pi Roam and bb
+
+A chat there is a conversation in a pi-durable store: there is no session file to
+fork and no second pi to start. What is shared is one text and its rules, not a
+copy:
+
+- `distill-prompt-ops.md` is the prompt of every host. `{{#cli}}…{{/cli}}` and
+  `{{#chat}}…{{/chat}}` hold only what a host cannot share (the CLI's child runs
+  napkin and lands its own ops; a chat's copy reads through `kb_*` and answers with
+  them). `shared/distill/prompt.test.ts` pins the CLI's text byte for byte.
+- `shared/distill/` holds the boundary sentence and the ops format.
+- `durable/distill.ts` is the stored task: a fork of the chat on its own model
+  (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step
+  around `napkin land`. `roam/` spells it for Pi Roam; `scripts/build-durable.mjs`
+  builds the folder a slice lays.
+
+**What differs, on purpose:** a chat never closes, so instead of a run at shutdown it
+runs once the chat has been quiet for three minutes, at most every
+`distill.intervalMinutes`; and the chat shows one line, "Saved to your notes", with a
+link to each note.
+
 ## Progress claims and the cap
 
 A spawn appends a hidden `napkin-distill-claim` CustomEntry

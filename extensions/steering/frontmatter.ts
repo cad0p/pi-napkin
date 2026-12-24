@@ -47,7 +47,7 @@ export function resolveTargetPath(rawPath: string, cwd: string): string | null {
   return path.resolve(cwd, p);
 }
 
-function targetPathOf(ctx: PredicateContext): string | null {
+export function targetPathOf(ctx: PredicateContext): string | null {
   const raw = ctx.input.path;
   if (typeof raw !== "string" || raw.length === 0) return null;
   return resolveTargetPath(raw, ctx.cwd);
