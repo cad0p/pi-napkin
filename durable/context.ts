@@ -132,13 +132,19 @@ export function contextExtension(app: App) {
               return DONE;
             }
             (await tx.doc(GivenDoc, id)).given = true;
-            for (const content of got.messages ?? [])
+            const texts: string[] = got.messages ?? [];
+            // One entry for all of them: a commit can admit only one.
+            if (texts.length > 0)
               await chat?.admit(tx, {
                 type: "write",
                 entry: {
                   kind: app.name + ":overview",
                   data: {},
-                  model: [{ role: "user", content, timestamp: runtime.now() }],
+                  model: texts.map((content) => ({
+                    role: "user",
+                    content,
+                    timestamp: runtime.now(),
+                  })),
                 },
               });
             return DONE;

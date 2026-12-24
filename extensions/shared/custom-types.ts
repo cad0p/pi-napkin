@@ -15,6 +15,9 @@
 /** The vault overview napkin-context injects at session start. */
 export const NAPKIN_CONTEXT_CUSTOM_TYPE = "napkin-context";
 
+/** NAPKIN.md and the notes of the folders a chat works in, at session start. */
+export const NAPKIN_NOTES_CUSTOM_TYPE = "napkin-notes";
+
 /** Hidden CustomEntry: a distill run's claim (r3 §9 Q6 (e)). */
 export const DISTILL_CLAIM_CUSTOM_TYPE = "napkin-distill-claim";
 
@@ -33,6 +36,7 @@ export const NAPKIN_SETUP_NOTICE_CUSTOM_TYPE = "napkin-distill-setup";
  */
 export const NAPKIN_OWN_CUSTOM_TYPES: ReadonlySet<string> = new Set([
   NAPKIN_CONTEXT_CUSTOM_TYPE,
+  NAPKIN_NOTES_CUSTOM_TYPE,
   DISTILL_CLAIM_CUSTOM_TYPE,
   DISTILL_SESSION_STATE_CUSTOM_TYPE,
   DISTILL_OVERLAP_CUSTOM_TYPE,

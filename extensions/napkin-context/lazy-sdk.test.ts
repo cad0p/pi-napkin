@@ -164,7 +164,8 @@ describe("napkin SDK loads lazily, outside jiti (#149)", () => {
 
     expect(__napkinSdkState.loads).toBe(0);
     await sessionStart(handlers, vault, injected);
-    expect(injected.length).toBe(1);
+    // NAPKIN.md, then the overview.
+    expect(injected.length).toBe(2);
     expect(__napkinSdkState.loads).toBe(0);
 
     const ctx = { cwd: vault };
@@ -195,8 +196,8 @@ describe("napkin SDK loads lazily, outside jiti (#149)", () => {
     const { handlers, injected } = load();
     expect(__napkinSdkState.loads).toBe(0);
     await sessionStart(handlers, vault, injected);
-    expect(injected.length).toBe(1);
-    expect(injected[0]).toContain("notes/");
+    expect(injected.length).toBe(2);
+    expect(injected[1]).toContain("notes/");
     expect(__napkinSdkState.loads).toBe(1);
   });
 });
