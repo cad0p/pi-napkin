@@ -112,6 +112,48 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   expect(wrote.length).toBe(3);
 });
 
+it("lets a new chat's first request wait for the folders' notes, and no later one", async () => {
+  const { tx } = store();
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  const before = (napkin.hooks[0] as any).handlers.beforeRequest;
+  const user = { role: "user", content: "Hello" };
+  const messages = [{ role: "system", content: "S" }, user];
+  const api = { conversationId: 7 };
+  // A chat nobody brings notes to doesn't wait.
+  expect(await before({ messages }, api, {})).toBeUndefined();
+
+  await napkin.start(tx, 7);
+  const sent = before({ messages }, api, {});
+  await (napkin.tasks[0] as any).definition.phases.notes(
+    {},
+    {
+      conversationId: 7,
+      entries: async () => ({ items: [] }),
+      env: async () => machine({ notes: { messages: ["The notes."] } }, []),
+      conversation: async () => undefined,
+      commit: (change: (tx: unknown) => unknown) => change(tx),
+      now: () => 1,
+    },
+    {},
+  );
+  const note = { role: "user", content: "The notes.", timestamp: 1 };
+  const first = { messages: [messages[0], note, user] };
+  expect(await sent).toEqual(first);
+  // The same request again, after a failed one.
+  expect(await before({ messages }, api, {})).toEqual(first);
+  // A chat that has them already, and one that has answered.
+  expect(await before(first, api, {})).toBeUndefined();
+  const answered = [...messages, { role: "assistant", content: [] }, user];
+  expect(await before({ messages: answered }, api, {})).toBeUndefined();
+  expect(await before({ messages }, api, {})).toBeUndefined();
+});
+
 it("tries a failed overview again, and gives up after four times", async () => {
   const { tx, doc } = store();
   const napkin = contextExtension({
