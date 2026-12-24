@@ -813,7 +813,10 @@ export function distillExtension(app: App) {
           // The line first: a submission can't be made after a table was written in the same commit.
           if (saved !== null)
             await tell(tx, chat, runtime, "saved", { ...saved, fork, spent });
-          else if (failed !== undefined && failed !== before?.failed)
+          else if (
+            failed !== undefined &&
+            (task.input?.now === true || failed !== before?.failed)
+          )
             await tell(tx, chat, runtime, "failed", { failed, fork });
           else if (failed === undefined && task.input?.now === true)
             await say(tx, chat, "Distill found nothing to save.");

@@ -44,7 +44,9 @@ const typed =
   async (args) => {
     const [act, another] = shown;
     if (act === undefined)
-      throw new Error("The chat is still starting. Try again in a moment.");
+      throw new Error(
+        "Distill is not ready in this chat yet. Try again in a moment.",
+      );
     if (another !== undefined)
       throw new Error("Two chats are open here. Close one and send it again.");
     await act(what, args);
@@ -64,27 +66,28 @@ function Commands({ session, conversation }: SideCommandsProps<undefined>) {
   const hold = useHeld(DistillControl, { session, conversation }, NO_READ);
   const chat = hold.kind === "ready" ? hold.held.can.send : undefined;
   const action = useAction(chat);
-  const { run } = action;
+  const { run, overlap } = action;
   useCommand(RunNow, chat && (() => run((ctx) => chat.run({}, ctx))));
   useCommand(Toggle, chat && (() => run((ctx) => chat.auto({ to: "" }, ctx))));
   useEffect(() => {
     if (chat === undefined) return;
     const act: Act = async (what, to) => {
-      const result = await run((ctx) =>
+      const result = await overlap((ctx) =>
         what === "run" ? chat.run({}, ctx) : chat.auto({ to }, ctx),
       );
       if (result.kind === "failed") throw new Error(result.error);
     };
     shown.add(act);
-    takeNames();
     return () => {
       shown.delete(act);
     };
-  }, [chat, run]);
+  }, [chat, overlap]);
   return null;
 }
 
 export function distillCommands(self: FacetSelf): void {
+  // Before any chat is ready: a name nobody took goes to the model as a message.
+  takeNames();
   command(self, RunNow);
   command(self, Toggle);
   self.contribute(SessionParts, [
