@@ -43,9 +43,10 @@ copy:
   around `napkin land`. `roam/distill/` spells it for Pi Roam; `scripts/build-durable.mjs`
   builds the folder a slice lays.
 
-**What differs, on purpose:** a chat never closes, so instead of a run at shutdown it
-runs only when the chat has been quiet (`shared/distill/when.ts`, the same wait as
-the CLI's); and the chat shows one line, "Saved to your notes", with a
+**What differs, on purpose:** a chat never closes, so there is no run at shutdown, only
+the CLI's two moments (`shared/distill/when.ts`): the chat has been quiet, or new words have
+waited for `distill.intervalMinutes` while it works. In the second case the copy starts behind the
+last round of tool calls that is complete, and what the work comes to has a run of its own. And the chat shows one line, "Saved to your notes", with a
 link to each note.
 
 ## Progress claims and the cap
