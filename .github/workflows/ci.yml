@@ -103,6 +103,24 @@ jobs:
               exit 1
               ;;
           esac
+      # The same for the napkin-context extension's one-call form, which Pi
+      # Roam and bb run with plain node: it must answer in such a tree too.
+      - name: Ask the context tool in a tree without pi, and build its plugin folder
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/node_modules/@cad0p" "$smoke/vault/.napkin"
+          ln -s "$PWD/node_modules/@cad0p/napkin" "$smoke/node_modules/@cad0p/napkin"
+          cp extensions/napkin-context/context-tool.mjs extensions/napkin-context/overview-child.mjs "$smoke/"
+          echo '{"vault":{"root":".."}}' > "$smoke/vault/.napkin/config.json"
+          printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
+          cd "$smoke/vault"
+          node ../context-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q zebracorn
+          node ../context-tool.mjs '{"op":"call","tool":"kb_search","params":{"query":"zebracorn"}}' | tee /dev/stderr | grep -q NAPKIN
+          cd "$GITHUB_WORKSPACE"
+          node scripts/build-context.mjs "$smoke/pc-napkin"
+          grep -q kb_search "$smoke/pc-napkin/context.js"
       # The bundle must also be in the published tarball: `files` covers
       # extensions/**/*.mjs, and this pins it so a future files/ignore edit
       # cannot silently ship a package whose helper is missing.
@@ -110,7 +128,7 @@ jobs:
       - name: Assert the packed tarball contains the build helper and shared/
         run: |
           packed="$(npm pack --dry-run --json 2>/dev/null)"
-          for file in extensions/distill/create-workspace.mjs shared/distill/prompt.ts; do
+          for file in extensions/distill/create-workspace.mjs extensions/napkin-context/context-tool.mjs shared/distill/prompt.ts; do
             grep -q "$file" <<< "$packed" || {
               echo "::error::the packed tarball is missing $file"
               exit 1

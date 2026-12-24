@@ -56,6 +56,8 @@ Two pi extensions, one skill, two slash commands, one agent tool.
 | `napkin-context` | On session start, injects the vault overview into the agent's context. The overview is built in the background on fresh sessions, and skipped when a resumed/forked session already carries it, so startup is not blocked. Registers `kb_search`, `kb_read` and `kb_outline` tools. |
 | `napkin-distill` | Automatic knowledge distillation. Runs on a timer and at shutdown, forks the conversation, and asks a cheap model to extract structured notes into the vault. |
 
+Pi Roam and bb run `napkin-context` too, one call per process: `node extensions/napkin-context/context-tool.mjs '{"op":"prompt"}'` (`tools`, `prompt`, `message`, `call`) in the folder the chat works in. `scripts/build-context.mjs` builds the plugin that asks it, so a chat there gets the same tools, overview and sentence as a pi session.
+
 ### Skill
 
 The [`napkin` skill](skills/napkin/SKILL.md) gives the agent a full CLI reference — all commands, flags, and patterns.
