@@ -77,9 +77,9 @@ test("searches and reads", async () => {
 
 test("says what a pi session says without a vault, and refuses an unknown call", async () => {
   expect((await answer({ op: "prompt" }, bare)).section).toBeUndefined();
-  expect(
-    String((await answer({ op: "message" }, bare)).messages),
-  ).toContain("No napkin vault found");
+  expect(String((await answer({ op: "message" }, bare)).messages)).toContain(
+    "No napkin vault found",
+  );
   expect(await answer({ op: "call", tool: "bash" }, vault)).toEqual({
     error: "no such call",
   });
