@@ -8,11 +8,13 @@ import {
 import styles from "./web.module.css";
 
 function Overview({ entry }: EntryRendererProps<object>) {
-  const content = entry.model?.[0]?.content;
+  const text = (entry.model ?? [])
+    .flatMap(({ content }) => (typeof content === "string" ? [content] : []))
+    .join("\n\n");
   return (
     <details className={styles.overview}>
       <summary>📜 napkin vault context</summary>
-      <pre>{typeof content === "string" ? content : ""}</pre>
+      <pre>{text}</pre>
     </details>
   );
 }

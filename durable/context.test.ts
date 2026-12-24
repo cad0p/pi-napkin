@@ -55,7 +55,8 @@ it("brings the overview once per chat, and the sentence once per folder", async 
     {},
     {
       conversationId: 7,
-      env: async () => machine({ message: { messages: ["The map."] } }, asked),
+      env: async () =>
+        machine({ message: { messages: ["The notes.", "The map."] } }, asked),
       conversation: async () => ({
         admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
       }),
@@ -70,7 +71,10 @@ it("brings the overview once per chat, and the sentence once per folder", async 
       entry: {
         kind: "pc.napkin:overview",
         data: {},
-        model: [{ role: "user", content: "The map.", timestamp: 1 }],
+        model: [
+          { role: "user", content: "The notes.", timestamp: 1 },
+          { role: "user", content: "The map.", timestamp: 1 },
+        ],
       },
     },
   ]);
