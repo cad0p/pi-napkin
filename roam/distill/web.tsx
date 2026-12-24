@@ -6,6 +6,8 @@ import {
   type EntryRendererProps,
   entryRenderer,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+// Laid beside this file by scripts/build-durable.mjs, from roam/docs-address.ts.
+import { docsAddress } from "./docs-address.ts";
 import styles from "./web.module.css";
 
 type Saved = {
@@ -15,18 +17,6 @@ type Saved = {
   /** Whether it is tried again by itself. */
   readonly again?: boolean;
 };
-
-/** A note's address in Docs: the same piercloud, the docs name instead of this app's. */
-export function docsAddress(host: string, path: string): string | undefined {
-  const at = host.indexOf(".");
-  if (at < 0 || !/\.piercloud\.net$/.test(host)) return undefined;
-  return (
-    "https://docs" +
-    host.slice(at) +
-    "/" +
-    path.replace(/\.md$/, "").split("/").map(encodeURIComponent).join("/")
-  );
-}
 
 function Line({ entry }: EntryRendererProps<Saved>) {
   const paths = Array.isArray(entry.data?.paths)

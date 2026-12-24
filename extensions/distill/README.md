@@ -40,7 +40,7 @@ copy:
 - `shared/distill/` holds the boundary sentence and the ops format.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model
   (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step
-  around `napkin land`. `roam/` spells it for Pi Roam; `scripts/build-durable.mjs`
+  around `napkin land`. `roam/distill/` spells it for Pi Roam; `scripts/build-durable.mjs`
   builds the folder a slice lays.
 
 **What differs, on purpose:** a chat never closes, so instead of a run at shutdown it

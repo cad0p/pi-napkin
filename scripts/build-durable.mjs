@@ -30,11 +30,13 @@ await build({
   },
 });
 for (const file of ["plugin.ts", "worker.ts", "web.tsx", "web.module.css"])
-  copyFileSync(join("roam", file), join(folder, file));
+  copyFileSync(join("roam/distill", file), join(folder, file));
+// What the plugins here share is laid into each: a plugin's folder stands alone on a slice.
+copyFileSync("roam/docs-address.ts", join(folder, "docs-address.ts"));
 const json = (file, value) =>
   writeFileSync(join(folder, file), `${JSON.stringify(value, null, 2)}\n`);
 json("plugin.json", {
-  ...JSON.parse(readFileSync("roam/plugin.json", "utf8")),
+  ...JSON.parse(readFileSync("roam/distill/plugin.json", "utf8")),
   version,
 });
 json("package.json", {
