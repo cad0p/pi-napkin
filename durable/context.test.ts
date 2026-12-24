@@ -17,7 +17,7 @@ const machine = (answers: Record<string, object>, asked: string[]) => ({
 
 /** A store with one doc and the tasks made in it. */
 function store() {
-  const doc: { given: boolean; by?: string } = { given: false };
+  const doc: { by?: string } = {};
   const tasks: unknown[] = [];
   const tx = {
     doc: async () => doc,
@@ -47,38 +47,64 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   expect(await section?.render(input, {})).toBe("A vault.");
   expect(asked).toEqual(["prompt"]);
   expect(tasks.length).toBe(1);
-  expect(doc).toEqual({ given: false, by: "7" });
+  expect(doc).toEqual({ by: "7" });
 
   const wrote: any[] = [];
-  const run = (napkin.tasks[0] as any).definition.phases.bring;
-  await run(
-    {},
-    {
-      conversationId: 7,
-      env: async () =>
-        machine({ message: { messages: ["The notes.", "The map."] } }, asked),
-      conversation: async () => ({
-        admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
-      }),
-      commit: (change: (tx: unknown) => unknown) => change(tx),
-      now: () => 1,
-    },
-    {},
-  );
-  expect(wrote).toEqual([
-    {
-      type: "write",
-      entry: {
-        kind: "pc.napkin:overview",
-        data: {},
-        model: [
-          { role: "user", content: "The notes.", timestamp: 1 },
-          { role: "user", content: "The map.", timestamp: 1 },
-        ],
+  const { initial, phases } = (napkin.tasks[0] as any).definition;
+  expect(initial().phase).toBe("notes");
+  let inChat: object[] = [];
+  const run = (phase: any) =>
+    phase(
+      {},
+      {
+        conversationId: 7,
+        entries: async () => ({ items: inChat }),
+        env: async () =>
+          machine(
+            {
+              notes: { messages: ["The notes."] },
+              message: { messages: ["The map."] },
+            },
+            asked,
+          ),
+        conversation: async () => ({
+          admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
+        }),
+        commit: (change: (tx: unknown) => unknown) => change(tx),
+        now: () => 1,
       },
+      {},
+    );
+  const entry = (op: string, content: string) => ({
+    type: "write",
+    entry: {
+      kind: "pc.napkin:overview",
+      data: { op },
+      model: [{ role: "user", content, timestamp: 1 }],
     },
-  ]);
-  expect(doc.given).toBe(true);
+  });
+  // The notes don't wait for the overview, which can take long to build.
+  expect((await run(phases.notes)).checkpoint.phase).toBe("message");
+  expect(wrote).toEqual([entry("notes", "The notes.")]);
+  expect((await run(phases.message)).status).toBe("terminal");
+  const both = [entry("notes", "The notes."), entry("message", "The map.")];
+  expect(wrote).toEqual(both);
+
+  // A fork has a task of its own, which brings only what its chat didn't have yet at that point.
+  await napkin.start(tx, 7);
+  expect(tasks.length).toBe(1);
+  await napkin.start(tx, 8);
+  expect(tasks.length).toBe(2);
+  inChat = [{ kind: "pi.user", data: {} }, both[0]?.entry ?? {}];
+  await run(phases.notes);
+  expect(wrote.length).toBe(2);
+  await run(phases.message);
+  expect(wrote.length).toBe(3);
+  // An entry of an older version has both.
+  inChat = [{ kind: "pc.napkin:overview", data: {} }];
+  await run(phases.notes);
+  await run(phases.message);
+  expect(wrote.length).toBe(3);
 });
 
 it("tries a failed overview again, and gives up after four times", async () => {
@@ -93,10 +119,11 @@ it("tries a failed overview again, and gives up after four times", async () => {
   await napkin.start(tx, 7);
   const run = async (failed: number) => {
     let state: any;
-    await (napkin.tasks[0] as any).definition.phases.bring(
-      { state: { checkpoint: { phase: "bring", failed } } },
+    await (napkin.tasks[0] as any).definition.phases.message(
+      { state: { checkpoint: { phase: "message", failed } } },
       {
         conversationId: 7,
+        entries: async () => ({ items: [] }),
         env: async () => machine({ message: { error: "timed out" } }, []),
         conversation: async () => undefined,
         commit: async (change: (tx: unknown) => unknown) => {
@@ -111,11 +138,11 @@ it("tries a failed overview again, and gives up after four times", async () => {
   expect(await run(0)).toEqual({
     status: "sleeping",
     until: 60_000,
-    checkpoint: { phase: "bring", failed: 1 },
+    checkpoint: { phase: "message", failed: 1 },
   });
   expect(doc.by).toBe("7");
   expect((await run(4)).status).toBe("terminal");
-  expect(doc).toEqual({ given: false });
+  expect(doc).toEqual({});
 });
 
 it("leaves the sentence as the chat has it while there is no answer", async () => {

@@ -11,9 +11,14 @@ function Overview({ entry }: EntryRendererProps<object>) {
   const text = (entry.model ?? [])
     .flatMap(({ content }) => (typeof content === "string" ? [content] : []))
     .join("\n\n");
+  const notes = [...text.matchAll(/^<napkin-note path="(.+)">$/gm)]
+    .map((note) => note[1])
+    .join(", ");
   return (
     <details className={styles.overview}>
-      <summary>📜 napkin vault context</summary>
+      <summary>
+        📜 {notes === "" ? "napkin vault context" : `napkin notes: ${notes}`}
+      </summary>
       <pre>{text}</pre>
     </details>
   );

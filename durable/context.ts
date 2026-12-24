@@ -5,7 +5,7 @@
 // (context-tool.mjs): this file only spells its answers as pi-durable takes them, so a chat reads what a pi session does.
 //
 // THE OVERVIEW IS A MESSAGE, ONCE PER CHAT, placed as soon as it is built, as in the CLI: in the system prompt it would
-// change with the vault, and the provider would read the whole chat again. A fork has its chat's copy already.
+// change with the vault, and the provider would read the whole chat again. A fork keeps the copy of its chat, if it has one.
 //
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-context.mjs), and the half has no node_modules to import from.
@@ -81,75 +81,111 @@ export async function ask(
 }
 
 export function contextExtension(app: App) {
-  /** Whether this chat has its overview, which a fork takes along, and else the chat whose task brings it: a fork has none. */
-  const GivenDoc = {
+  /**
+   * The chat whose task brings its texts, or did. A fork's copy names the chat it comes from, so it has a task of its
+   * own, which brings what the fork did not take along. A store refuses another `history` or `fork` for a kind it holds.
+   */
+  const ByDoc = {
     definition: {
       kind: app.name + ":given",
       version: 1,
       scope: "conversation",
       history: "latest",
       fork: "current",
-      initial: (): { given: boolean; by?: string } => ({ given: false }),
+      initial: (): { by?: string } => ({}),
       checkpointWhen: () => true,
     },
   };
+  /** Whether the chat holds this text: a fork has those of before its point. */
+  const holds = async (op: string, runtime: Any, context: Any) => {
+    let cursor: Any;
+    do {
+      const page = await runtime.entries(
+        { order: "ascending" },
+        200,
+        cursor,
+        context,
+      );
+      // An entry of an older version names no text: it has both.
+      for (const { kind, data } of page.items)
+        if (kind === app.name + ":overview" && (data?.op ?? op) === op)
+          return true;
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return false;
+  };
+  /** One of the two texts: asked for, written into the chat, and tried again when it fails. */
+  const phase =
+    (op: "notes" | "message") =>
+    async (task: Any, runtime: Any, context: Any) => {
+      const id = runtime.conversationId;
+      let got: Record<string, Any> = {};
+      if (!(await holds(op, runtime, context))) {
+        const env = await runtime.env(context).catch((error: unknown) => {
+          if (context?.abortSignal?.aborted) throw error;
+        });
+        got =
+          env === undefined
+            ? { error: "the chat has no machine yet" }
+            : await ask(
+                env,
+                app.command(),
+                { op },
+                op === "notes" ? PROMPT_S : OVERVIEW_S,
+                context,
+              );
+      }
+      const chat = await runtime.conversation(id, context);
+      if (got.error !== undefined)
+        app.log(op + " of chat " + String(id) + ": " + got.error);
+      await runtime.commit(async (tx: Any) => {
+        if (got.error !== undefined) {
+          const failed: number = task.state.checkpoint.failed;
+          const wait = RETRY_MS[failed];
+          if (wait !== undefined)
+            return {
+              status: "sleeping",
+              until: runtime.now() + wait,
+              checkpoint: { phase: op, failed: failed + 1 },
+            };
+          // Given up until the app starts again, as a resumed pi session tries again.
+          delete (await tx.doc(ByDoc, id)).by;
+          return DONE;
+        }
+        const texts: string[] = got.messages ?? [];
+        // One entry for all of them: a commit can admit only one.
+        if (texts.length > 0)
+          await chat?.admit(tx, {
+            type: "write",
+            entry: {
+              kind: app.name + ":overview",
+              data: { op },
+              model: texts.map((content) => ({
+                role: "user",
+                content,
+                timestamp: runtime.now(),
+              })),
+            },
+          });
+        return op === "notes"
+          ? {
+              status: "running",
+              checkpoint: { phase: "message", failed: 0 },
+            }
+          : DONE;
+      }, context);
+    };
   const Bring: Any = {
     definition: {
       name: app.name + ":overview",
       version: 1,
-      initial: () => ({ phase: "bring", failed: 0 }),
+      initial: () => ({ phase: "notes", failed: 0 }),
+      // The notes are there at once; the overview can take many seconds to build.
       phases: {
-        bring: async (task: Any, runtime: Any, context: Any) => {
-          const id = runtime.conversationId;
-          const env = await runtime.env(context).catch((error: unknown) => {
-            if (context?.abortSignal?.aborted) throw error;
-          });
-          const got =
-            env === undefined
-              ? { error: "the chat has no machine yet" }
-              : await ask(
-                  env,
-                  app.command(),
-                  { op: "message" },
-                  OVERVIEW_S,
-                  context,
-                );
-          const chat = await runtime.conversation(id, context);
-          if (got.error !== undefined)
-            app.log("overview of chat " + String(id) + ": " + got.error);
-          await runtime.commit(async (tx: Any) => {
-            if (got.error !== undefined) {
-              const failed: number = task.state.checkpoint.failed;
-              const wait = RETRY_MS[failed];
-              if (wait !== undefined)
-                return {
-                  status: "sleeping",
-                  until: runtime.now() + wait,
-                  checkpoint: { phase: "bring", failed: failed + 1 },
-                };
-              // Given up until the app starts again, as a resumed pi session tries again.
-              delete (await tx.doc(GivenDoc, id)).by;
-              return DONE;
-            }
-            (await tx.doc(GivenDoc, id)).given = true;
-            const texts: string[] = got.messages ?? [];
-            // One entry for all of them: a commit can admit only one.
-            if (texts.length > 0)
-              await chat?.admit(tx, {
-                type: "write",
-                entry: {
-                  kind: app.name + ":overview",
-                  data: {},
-                  model: texts.map((content) => ({
-                    role: "user",
-                    content,
-                    timestamp: runtime.now(),
-                  })),
-                },
-              });
-            return DONE;
-          }, context);
-        },
+        notes: phase("notes"),
+        message: phase("message"),
+        // A task of an older version, from before the notes had a step of their own.
+        bring: phase("notes"),
       },
       abort: (_task: Any, runtime: Any, context: Any) =>
         runtime.commit(
@@ -161,8 +197,8 @@ export function contextExtension(app: App) {
   const asked = new Set<string>();
   /** The same inside a commit that is open already: the one that makes the chat, where the host has it (bb). */
   const start = async (tx: Any, id: unknown): Promise<void> => {
-    const doc = await tx.doc(GivenDoc, id);
-    if (doc.given || doc.by === String(id)) return;
+    const doc = await tx.doc(ByDoc, id);
+    if (doc.by === String(id)) return;
     doc.by = String(id);
     await tx.createTask(
       Bring,
