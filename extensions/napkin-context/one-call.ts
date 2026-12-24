@@ -7,7 +7,7 @@
  *
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
- *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} what a session starts with, once a chat
+ *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} what a session starts with, once a chat, or {"error": "..."}
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
  *
  * Built into context-tool.mjs by scripts/build-helper.mjs: plain node can't load this package's TypeScript.
@@ -39,6 +39,8 @@ export async function answer(
   const tools: Tool[] = [];
   const handlers = new Map<string, Handler>();
   const messages: string[] = [];
+  // What the extension warns a person of: here, that the overview could not be built or placed.
+  const warnings: string[] = [];
   napkinContext({
     registerTool: (tool: Tool) => tools.push(tool),
     registerMessageRenderer: () => {},
@@ -53,7 +55,12 @@ export async function answer(
       {},
       {
         cwd,
-        hasUI: false,
+        hasUI: true,
+        ui: {
+          notify: (text: string) => warnings.push(text),
+          setStatus: () => {},
+          theme: { fg: (_color: string, text: string) => text },
+        },
         sessionManager: {
           getEntries: () =>
             had
@@ -92,7 +99,8 @@ export async function answer(
     await start(false);
     while (__overviewBuildsPending.count > 0)
       await new Promise((resolve) => setTimeout(resolve, 20));
-    return { messages };
+    // Also with other messages there: the host asks again and gives them all at once.
+    return warnings.length > 0 ? { error: warnings.join("; ") } : { messages };
   }
   const tool = tools.find((one) => one.name === request.tool);
   if (request.op !== "call" || tool === undefined)

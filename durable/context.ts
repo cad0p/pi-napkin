@@ -35,30 +35,40 @@ const DONE = {
   status: "terminal",
   outcome: { status: "completed", result: null },
 } as const;
-const OVERVIEW_MS = 330_000;
-const CALL_MS = 180_000;
+// The time limits of env.exec are SECONDS.
+const OVERVIEW_S = 330;
+const CALL_S = 180;
+/** A request of the chat waits for its sentence no longer than this. */
+const PROMPT_S = 10;
+/** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
+const RETRY_MS = [1, 5, 15, 60].map((minutes) => minutes * 60_000);
 
 /** One call of the extension; an error's words when it gave no answer. */
 export async function ask(
   env: Any,
   command: readonly string[],
   request: object,
-  timeout: number,
+  seconds: number,
   context: Any,
 ): Promise<Record<string, Any>> {
   let out = "";
   let err = "";
-  const got = await env.exec(
-    [...command, JSON.stringify(request)],
-    {
-      timeout,
-      onOutput: (text: string, _context: Any, info: Any) => {
-        if (info?.stream === "stderr") err = (err + text).slice(-2000);
-        else out += text;
+  const got = await env
+    .exec(
+      [...command, JSON.stringify(request)],
+      {
+        timeout: seconds,
+        onOutput: (text: string, _context: Any, info: Any) => {
+          if (info?.stream === "stderr") err = (err + text).slice(-2000);
+          else out += text;
+        },
       },
-    },
-    context,
-  );
+      context,
+    )
+    .catch((error: unknown) => {
+      if (context?.abortSignal?.aborted) throw error;
+      return { error };
+    });
   try {
     return JSON.parse(out.trim().split("\n").at(-1) ?? "");
   } catch {
@@ -71,7 +81,7 @@ export async function ask(
 }
 
 export function contextExtension(app: App) {
-  /** Whether this chat has its overview, or a task that brings it; a fork takes the answer along with the message. */
+  /** Whether this chat has its overview, which a fork takes along, and else the chat whose task brings it: a fork has none. */
   const GivenDoc = {
     definition: {
       kind: app.name + ":given",
@@ -79,7 +89,7 @@ export function contextExtension(app: App) {
       scope: "conversation",
       history: "latest",
       fork: "current",
-      initial: (): { given: boolean } => ({ given: false }),
+      initial: (): { given: boolean; by?: string } => ({ given: false }),
       checkpointWhen: () => true,
     },
   };
@@ -87,11 +97,13 @@ export function contextExtension(app: App) {
     definition: {
       name: app.name + ":overview",
       version: 1,
-      initial: () => ({ phase: "bring" }),
+      initial: () => ({ phase: "bring", failed: 0 }),
       phases: {
-        bring: async (_task: Any, runtime: Any, context: Any) => {
+        bring: async (task: Any, runtime: Any, context: Any) => {
           const id = runtime.conversationId;
-          const env = await runtime.env(context);
+          const env = await runtime.env(context).catch((error: unknown) => {
+            if (context?.abortSignal?.aborted) throw error;
+          });
           const got =
             env === undefined
               ? { error: "the chat has no machine yet" }
@@ -99,16 +111,27 @@ export function contextExtension(app: App) {
                   env,
                   app.command(),
                   { op: "message" },
-                  OVERVIEW_MS,
+                  OVERVIEW_S,
                   context,
                 );
           const chat = await runtime.conversation(id, context);
           if (got.error !== undefined)
             app.log("overview of chat " + String(id) + ": " + got.error);
           await runtime.commit(async (tx: Any) => {
-            // Skipped for as long as this process lives, then tried again, as a resumed pi session does.
-            if (got.error !== undefined)
-              (await tx.doc(GivenDoc, id)).given = false;
+            if (got.error !== undefined) {
+              const failed: number = task.state.checkpoint.failed;
+              const wait = RETRY_MS[failed];
+              if (wait !== undefined)
+                return {
+                  status: "sleeping",
+                  until: runtime.now() + wait,
+                  checkpoint: { phase: "bring", failed: failed + 1 },
+                };
+              // Given up until the app starts again, as a resumed pi session tries again.
+              delete (await tx.doc(GivenDoc, id)).by;
+              return DONE;
+            }
+            (await tx.doc(GivenDoc, id)).given = true;
             for (const content of got.messages ?? [])
               await chat?.admit(tx, {
                 type: "write",
@@ -133,8 +156,8 @@ export function contextExtension(app: App) {
   /** The same inside a commit that is open already: the one that makes the chat, where the host has it (bb). */
   const start = async (tx: Any, id: unknown): Promise<void> => {
     const doc = await tx.doc(GivenDoc, id);
-    if (doc.given) return;
-    doc.given = true;
+    if (doc.given || doc.by === String(id)) return;
+    doc.by = String(id);
     await tx.createTask(
       Bring,
       {},
@@ -173,7 +196,7 @@ export function contextExtension(app: App) {
                 api.env,
                 app.command(),
                 { op: "call", tool: name, params },
-                CALL_MS,
+                CALL_S,
                 context,
               );
         return got.error === undefined
@@ -190,21 +213,31 @@ export function contextExtension(app: App) {
             app.log("overview of chat " + String(id) + ": " + String(error)),
           );
           const folder = String(input.env?.cwd ?? "");
-          // The sentence names the vault of the chat's folder; asked once per folder, shown as it was while it can't be asked.
-          if (input.env !== undefined && !sentences.has(folder)) {
-            const got = await ask(
-              input.env,
-              app.command(),
-              { op: "prompt" },
-              CALL_MS,
-              context,
-            );
-            if (got.error === undefined)
-              sentences.set(folder, String(got.section ?? ""));
+          // The sentence names the vault of the chat's folder: asked until there is one, then kept for the folder.
+          const known = sentences.get(folder);
+          if (known !== undefined) return known;
+          const shown = input.shown?.napkin !== undefined;
+          if (input.env === undefined && !shown) return undefined;
+          const got =
+            input.env === undefined
+              ? { error: "the chat has no machine yet" }
+              : await ask(
+                  input.env,
+                  app.command(),
+                  { op: "prompt" },
+                  PROMPT_S,
+                  context,
+                );
+          if (got.section) {
+            sentences.set(folder, String(got.section));
+            return String(got.section);
           }
-          return sentences.has(folder)
-            ? sentences.get(folder) || undefined
-            : input.shown?.napkin;
+          // A section that throws keeps the text the chat has, its tag included: returned here, it would be tagged again.
+          if (got.error !== undefined || shown)
+            throw new Error(
+              "the vault's sentence: " + (got.error ?? "no vault now"),
+            );
+          return undefined;
         },
       },
     ],

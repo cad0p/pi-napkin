@@ -17,7 +17,7 @@ const machine = (answers: Record<string, object>, asked: string[]) => ({
 
 /** A store with one doc and the tasks made in it. */
 function store() {
-  const doc = { given: false };
+  const doc: { given: boolean; by?: string } = { given: false };
   const tasks: unknown[] = [];
   const tx = {
     doc: async () => doc,
@@ -47,7 +47,7 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   expect(await section?.render(input, {})).toBe("A vault.");
   expect(asked).toEqual(["prompt"]);
   expect(tasks.length).toBe(1);
-  expect(doc.given).toBe(true);
+  expect(doc).toEqual({ given: false, by: "7" });
 
   const wrote: any[] = [];
   const run = (napkin.tasks[0] as any).definition.phases.bring;
@@ -74,9 +74,11 @@ it("brings the overview once per chat, and the sentence once per folder", async 
       },
     },
   ]);
+  expect(doc.given).toBe(true);
 });
 
-it("shows the section as it was while the machine can't be asked", async () => {
+it("tries a failed overview again, and gives up after four times", async () => {
+  const { tx, doc } = store();
   const napkin = contextExtension({
     name: "pc.napkin",
     command: () => ["tool"],
@@ -84,12 +86,80 @@ it("shows the section as it was while the machine can't be asked", async () => {
     commit: () => undefined,
     log: () => {},
   });
-  expect(
-    await napkin.sections[0]?.render(
-      { conversationId: 7, shown: { napkin: "As it was." } },
+  await napkin.start(tx, 7);
+  const run = async (failed: number) => {
+    let state: any;
+    await (napkin.tasks[0] as any).definition.phases.bring(
+      { state: { checkpoint: { phase: "bring", failed } } },
+      {
+        conversationId: 7,
+        env: async () => machine({ message: { error: "timed out" } }, []),
+        conversation: async () => undefined,
+        commit: async (change: (tx: unknown) => unknown) => {
+          state = await change(tx);
+        },
+        now: () => 0,
+      },
       {},
-    ),
-  ).toBe("As it was.");
+    );
+    return state;
+  };
+  expect(await run(0)).toEqual({
+    status: "sleeping",
+    until: 60_000,
+    checkpoint: { phase: "bring", failed: 1 },
+  });
+  expect(doc.by).toBe("7");
+  expect((await run(4)).status).toBe("terminal");
+  expect(doc).toEqual({ given: false });
+});
+
+it("leaves the sentence as the chat has it while there is no answer", async () => {
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  // pi-durable keeps the shown text, tag included, of a section that throws.
+  const render = (env: unknown, shown: object = {}) =>
+    napkin.sections[0]?.render({ conversationId: 7, env, shown }, {});
+  const shown = { napkin: "<napkin>\nAs it was.\n</napkin>" };
+  await expect(render(undefined, shown)).rejects.toThrow("no machine");
+  await expect(
+    render(machine({ prompt: { error: "timeout:10" } }, []), shown),
+  ).rejects.toThrow("timeout:10");
+  await expect(render(machine({ prompt: {} }, []), shown)).rejects.toThrow(
+    "no vault now",
+  );
+  // Without a vault there is no sentence, and the next request asks again.
+  expect(await render(machine({ prompt: {} }, []))).toBeUndefined();
+  expect(
+    await render(machine({ prompt: { section: "A vault." } }, []), shown),
+  ).toBe("A vault.");
+});
+
+it("gives the time limits in seconds, as env.exec takes them", async () => {
+  const limits: number[] = [];
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  const env = {
+    exec: async (_command: unknown, { timeout }: { timeout: number }) => {
+      limits.push(timeout);
+      return { error: new Error("timeout") };
+    },
+  };
+  await napkin.sections[0]
+    ?.render({ conversationId: 7, env }, {})
+    .catch(() => {});
+  await napkin.tools[0]?.execute({}, { env }, {});
+  expect(limits).toEqual([10, 180]);
 });
 
 it("answers a tool with the CLI's content, and an error as one", async () => {

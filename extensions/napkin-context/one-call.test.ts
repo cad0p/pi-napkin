@@ -62,6 +62,20 @@ test("gives the overview a session starts with", async () => {
   expect(String(messages)).toContain("notes/");
 });
 
+test("says that an overview failed, which is not a vault without one", async () => {
+  process.env.NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY = path.join(
+    bare,
+    "none.mjs",
+  );
+  try {
+    expect(String((await answer({ op: "message" }, vault)).error)).toContain(
+      "vault overview skipped",
+    );
+  } finally {
+    delete process.env.NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY;
+  }
+});
+
 test("searches and reads", async () => {
   const found = await answer(
     { op: "call", tool: "kb_search", params: { query: "zebracorn" } },
