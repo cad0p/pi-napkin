@@ -44,8 +44,8 @@ const DONE = {
 // The time limits of env.exec are SECONDS.
 const OVERVIEW_S = 330;
 const CALL_S = 180;
-/** How often a chat is looked at for the entry that carries its notes, a second apart, before it is left. */
-const FOLD_TRIES = 60;
+/** How long a chat is looked at for the entry that carries its notes, a second apart, after its run went idle. */
+const FOLD_TRIES = 5;
 /** A request of the chat waits for its sentence no longer than this. */
 const PROMPT_S = 10;
 /** The hooks around a request belong to this task of pi-durable. */
@@ -310,8 +310,17 @@ export function contextExtension(app: App) {
         // After both, so that the chat's own next turns and a copy of it begin as its first request did.
         fold: async (task: Any, runtime: Any, context: Any) => {
           if ((await fold(runtime, context)) === "done") return DONE;
+          // The entry that carries the notes is placed at the end of a run, because a write that changes what the model
+          // sees waits while the chat works. A run can take an hour: the wait is the chat going idle, not a clock.
+          const chat = await runtime.conversation(
+            runtime.conversationId,
+            context,
+          );
+          await chat?.waitForIdle(context);
+          if ((await fold(runtime, context)) === "done") return DONE;
+          // The placement is a commit of its own at that boundary: a second more, and then the chat keeps the order it
+          // had, as an app that refused the write never places it.
           const tried: number = task.state.checkpoint.fold ?? 0;
-          // A chat whose notes' entry never came (an app that refused it) is left alone after a minute.
           if (tried >= FOLD_TRIES) return DONE;
           return {
             status: "sleeping",
