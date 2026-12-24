@@ -1,0 +1,29 @@
+/* The File pane draws a viewer in a plain block of its scrolling body: the frame fills that body and scrolls itself. */
+div:has(> .view) {
+  block-size: 100%;
+}
+.view {
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+}
+.bar {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+}
+.frame {
+  display: block;
+  flex: 1;
+  inline-size: 100%;
+  min-block-size: 0;
+  border: 0;
+}
+.out {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  max-inline-size: var(--semantic-dimension-size-max-width-text);
+  padding-block: var(--semantic-dimension-space-padding-medium);
+}

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "pc.docs-view",
+  "version": "0.7.3",
+  "title": "Notes in Docs",
+  "description": "A note of your vault opens in Docs, beside the chat.",
+  "requires": ["pi.files"]
+}
