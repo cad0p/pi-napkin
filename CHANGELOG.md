@@ -20,6 +20,7 @@ All notable changes to this project will be documented in this file.
 - *(pc)* The Memory page gets an Edit your notes tab that frames the knowledge base editor at docs.<alias> (closes #229)
 - *(steering)* Refuse a write or edit that would leave a vault note with invalid frontmatter (closes #105)
 - *(distill)* One prompt for every host, facts about the person, no password in a note (closes #239, closes #243, closes #244)
+- *(context)* The vault's tools, overview and sentence in Pi Roam and bb, from the CLI's own extension (closes #247)
 
 ### 🐛 Bug Fixes
 
