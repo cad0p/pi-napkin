@@ -8,6 +8,7 @@ import {
   findAncestorVault,
   formatIssue,
   type NoteIssue,
+  noteTooLong,
   validateNote,
 } from "@cad0p/napkin/validate";
 import type { PredicateContext } from "@cad0p/pi-steering";
@@ -139,7 +140,42 @@ export function resultingContent(ctx: PredicateContext): string | null {
 export function noteIssues(ctx: PredicateContext): NoteIssue[] {
   const content = resultingContent(ctx);
   if (content === null) return [];
-  return validateNote(content).errors;
+  const { errors } = validateNote(content);
+  const tooLong = sizeProblem(ctx, content);
+  return tooLong === undefined
+    ? errors
+    : [
+        ...errors,
+        {
+          severity: "error",
+          code: "size",
+          message: tooLong,
+          hint: "agents get this note in every chat: keep what each of them needs, and move the rest into a note it links to",
+          line: 1,
+          column: 1,
+        },
+      ];
+}
+
+/** A note over its own max_chars; NAPKIN.md has a limit by itself. */
+function sizeProblem(
+  ctx: PredicateContext,
+  content: string,
+): string | undefined {
+  const target = targetPathOf(ctx);
+  const vault = target && findAncestorVault(path.dirname(target));
+  if (!target || !vault) return undefined;
+  let before: string | undefined;
+  try {
+    before = fs.readFileSync(target, "utf-8");
+  } catch {
+    // A new note.
+  }
+  return noteTooLong(
+    path.relative(vault, target).split(path.sep).join("/"),
+    content,
+    before,
+  );
 }
 
 /**
@@ -179,7 +215,7 @@ export function refusalReason(ctx: PredicateContext): string {
   return (
     "this write would leave " +
     shown +
-    " with frontmatter that YAML, Obsidian or SilverBullet would not read.\n" +
+    " with frontmatter that YAML, Obsidian or SilverBullet would not read, or longer than it may be.\n" +
     lines.join("\n") +
     "\nJudged on the RESULTING content (repair-on-touch): the fix goes in this same call."
   );

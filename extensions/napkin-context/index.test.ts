@@ -558,7 +558,7 @@ describe("vault overview (session context)", () => {
     expect(injected[0]).toContain("notes: 1");
   });
 
-  test("injects the NAPKIN.md content directly with no preamble or vault root line", async () => {
+  test("sends NAPKIN.md as a message of its own, before the overview", async () => {
     const vault = makeVault({
       "NAPKIN.md": "# My vault\n\n## What is this?\nfixture context",
     });
@@ -566,24 +566,13 @@ describe("vault overview (session context)", () => {
     const { injected, calls } = await runSessionStart(vault);
 
     expect(calls).toBe(1);
-    // the message starts directly with the NAPKIN.md CONTENT wrapped in the
-    // self-describing tag — the preamble sentence and the "Vault root:" line
-    // are gone (the root now lives in the before_agent_start system prompt
-    // mandate)
-    expect(injected[0]).not.toContain("Vault root:");
-    expect(injected[0]).not.toContain("## Napkin vault context");
-    expect(injected[0]).toContain("fixture context");
-    expect(
-      injected[0].startsWith(
-        "<napkin-context>\n# My vault\n\n## What is this?\nfixture context\n</napkin-context>",
-      ),
-    ).toBe(true);
-    // NAPKIN.md-only vault: the SDK returns { context, overview: [] }, so no
-    // listing block is injected
-    expect(injected[0]).not.toContain("<napkin-overview>");
+    // NAPKIN.md-only vault: no listing, so no second message.
+    expect(injected).toEqual([
+      '<napkin-note path="NAPKIN.md">\n# My vault\n\n## What is this?\nfixture context\n</napkin-note>',
+    ]);
   });
 
-  test("wraps the NAPKIN.md content and folder listing in separate self-describing blocks, context first", async () => {
+  test("the notes go first, the folder listing follows", async () => {
     const vault = makeVault({
       "NAPKIN.md": "# My vault\n\n## What is this?\nfixture context",
       "notes/a.md": "# A\n\nnote content about fixture notes\n",
@@ -591,13 +580,11 @@ describe("vault overview (session context)", () => {
 
     const { injected, calls } = await runSessionStart(vault);
 
-    expect(calls).toBe(1);
-    // context block comes first, listing block second, joined by a blank line
-    expect(injected[0]).toContain("<napkin-context>");
-    expect(injected[0].startsWith("<napkin-context>\n# My vault")).toBe(true);
-    expect(injected[0]).toContain("</napkin-context>\n\n<napkin-overview>");
-    expect(injected[0].endsWith("</napkin-overview>")).toBe(true);
-    expect(injected[0]).toContain("notes/");
+    expect(calls).toBe(2);
+    expect(injected[0]).toContain('<napkin-note path="NAPKIN.md">');
+    expect(injected[1].startsWith("<napkin-overview>")).toBe(true);
+    expect(injected[1].endsWith("</napkin-overview>")).toBe(true);
+    expect(injected[1]).toContain("notes/");
   });
 
   test("injects nothing for an empty vault and keeps the no-NAPKIN.md status", async () => {
@@ -892,22 +879,21 @@ describe("vault overview (session context)", () => {
       vi.stubEnv("NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER", "1");
       const inThreadRun = await runSessionStart(vault);
 
-      expect(childRun.calls).toBe(1);
-      expect(inThreadRun.calls).toBe(1);
+      expect(childRun.calls).toBe(2);
+      expect(inThreadRun.calls).toBe(2);
       // Formatting lives on the main thread in both paths, so the injected
       // text must be byte-identical.
-      expect(childRun.injected[0]).toBe(inThreadRun.injected[0]);
-      expect(childRun.injected[0]).toContain("<napkin-context>");
-      expect(childRun.injected[0]).toContain("<napkin-overview>");
+      expect(childRun.injected).toEqual(inThreadRun.injected);
+      expect(childRun.injected[1]).toContain("<napkin-overview>");
     });
 
     test("the child runs with only the overview heap flags and its malloc env (#147, #155)", async () => {
       // The fixture child reports its own execArgv and MALLOC_ARENA_MAX as
-      // the vault context, so the injected text shows exactly what the fork
+      // a folder's path, so the injected text shows exactly what the fork
       // passed.
       const entry = writeFixtureChild(
         "argv.mjs",
-        "process.send({ overview: { context: 'ARGV=' + JSON.stringify(process.execArgv) + ' ARENA=' + process.env.MALLOC_ARENA_MAX + ' PATH=' + (process.env.PATH ? 'set' : 'unset'), overview: [] } });\n",
+        "process.send({ overview: { overview: [{ notes: 1, path: 'ARGV=' + JSON.stringify(process.execArgv) + ' ARENA=' + process.env.MALLOC_ARENA_MAX + ' PATH=' + (process.env.PATH ? 'set' : 'unset') }] } });\n",
       );
       vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
       const vault = makeVault({ "note.md": "# Note\n\nbody\n" });

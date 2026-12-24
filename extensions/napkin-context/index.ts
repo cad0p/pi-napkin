@@ -18,7 +18,11 @@ import {
   hasCustomMessage,
   sendCustomMessageOnce,
 } from "../shared/custom-message";
-import { NAPKIN_CONTEXT_CUSTOM_TYPE } from "../shared/custom-types";
+import {
+  NAPKIN_CONTEXT_CUSTOM_TYPE,
+  NAPKIN_NOTES_CUSTOM_TYPE,
+} from "../shared/custom-types";
+import { readNotes, renderNote } from "../shared/folder-notes";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
 
 function loadShowStatus(vaultPath: string): boolean {
@@ -264,15 +268,12 @@ type RawOverview = (VaultOverview & { root?: string }) | null | undefined;
 function formatOverview(overview: RawOverview): OverviewPayload | null {
   if (!overview) return null;
 
-  // The tags delimit the injected blocks so the provider's merge of
+  // The tags delimit the injected block so the provider's merge of
   // consecutive user-role turns keeps vault context distinguishable from
   // the user's actual message. Constant tag text keeps the prompt-cache
-  // prefix stable.
+  // prefix stable. NAPKIN.md is not in it: it goes out before the overview is
+  // built, with the folder notes (sendNotes).
   const blocks: string[] = [];
-  const context = overview.context?.trim();
-  if (context) {
-    blocks.push(`<napkin-context>\n${context}\n</napkin-context>`);
-  }
   if (overview.overview && overview.overview.length > 0) {
     let listing = "";
     for (const folder of overview.overview) {
@@ -512,11 +513,16 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.registerMessageRenderer(
-    "napkin-context",
-    (message, { expanded }, theme) => {
+  const registerRenderer = (
+    customType: string,
+    title: (content: string) => string,
+  ) =>
+    pi.registerMessageRenderer(customType, (message, { expanded }, theme) => {
       if (!expanded) {
-        const label = theme.fg("customMessageLabel", "📜 napkin vault context");
+        const label = theme.fg(
+          "customMessageLabel",
+          `📜 ${title(String(message.content))}`,
+        );
         const hint = theme.fg("dim", " — Ctrl+O to expand");
         return new Text(label + hint, 1, 0);
       }
@@ -555,7 +561,12 @@ export default function (pi: ExtensionAPI) {
         },
         { color: (t) => theme.fg("customMessageText", t) },
       );
-    },
+    });
+  registerRenderer(NAPKIN_CONTEXT_CUSTOM_TYPE, () => "napkin vault context");
+  registerRenderer(
+    NAPKIN_NOTES_CUSTOM_TYPE,
+    (content) =>
+      `napkin notes: ${[...content.matchAll(/^<napkin-note path="(.+)">$/gm)].map((note) => note[1]).join(", ")}`,
   );
 
   pi.on("session_start", async (_event, ctx) => {
@@ -639,6 +650,19 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
+    // Read here, not with the overview: the overview's child can answer after
+    // the first tool calls, and these few lines are what the agent needs before.
+    const notes = readNotes(ctx.cwd, vault.contentPath);
+    if (notes.length > 0) {
+      sendCustomMessageOnce({
+        poster: pi,
+        sm: ctx.sessionManager as Partial<SessionManager>,
+        customType: NAPKIN_NOTES_CUSTOM_TYPE,
+        content: notes.map(renderNote).join("\n\n"),
+        sendOptions: { triggerTurn: false },
+      });
+    }
+
     const buildAndDeliver = async (): Promise<void> => {
       __overviewBuildsPending.count++;
       try {
@@ -703,9 +727,8 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
-        // A vault without a renderable overview (no NAPKIN.md, empty
-        // vault) keeps the "no NAPKIN.md" status.
-        paintStatus(!!overview);
+        // An empty vault keeps the "no NAPKIN.md" status.
+        paintStatus(!!overview || notes.length > 0);
       } finally {
         __overviewBuildsPending.count--;
       }
