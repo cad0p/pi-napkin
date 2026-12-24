@@ -874,13 +874,6 @@ export default function (pi: ExtensionAPI) {
     if (unsavedAt === 0) unsavedAt = lastActiveAt;
   });
 
-  // Between two turns every tool call has its result, and the request that just
-  // ended left the conversation in the prompt cache. The timer below waits for
-  // a session that is idle, so one that never is gets its run here.
-  pi.on("turn_end", (_event, ctx) => {
-    if (intervalHandle) autoDistill(ctx, latestAt);
-  });
-
   /** When an automatic run is due, by one of the rules of shared/distill/when.ts. */
   function autoDueAt(
     ctx: Pick<ExtensionContext, "cwd" | "model">,
@@ -903,43 +896,6 @@ export default function (pi: ExtensionAPI) {
       { activeAt: lastActiveAt, ranAt, unsavedAt },
       quiet ? { ...wait, quietMs: Number(quiet) } : wait,
     );
-  }
-
-  /** An automatic run, if one is due by `rule`. Never throws: a tick must not take down pi. */
-  function autoDistill(ctx: ExtensionContext, rule: typeof dueAt): void {
-    if (!sessionActive || autoDistillSuppressed || isRunning) return;
-    try {
-      // The explicit role marker is re-read at the spawn (issue #186): the
-      // session's entries can grow after session_start, and a session that
-      // records itself as a subagent must not distill even if its start was
-      // eligible. `getEntries()` is the live in-memory array, so this
-      // costs one scan and no file read. It stays INSIDE this try on
-      // purpose: a stale ctx must reach the #96 lockdown below (disarm +
-      // one log) instead of being swallowed as a refusal.
-      if (hasSubagentRoleEntry(ctx.sessionManager.getEntries())) return;
-      const now = Date.now();
-      if (now < autoDueAt(ctx, rule)) return;
-      // A long tool call is not quiet, however old the last request is.
-      if (rule !== latestAt && ctx.isIdle?.() === false) return;
-      lastAutoTryAt = now;
-      const spawnedSize = lastSpawnedSize;
-      runAutoDistill(ctx);
-      if (lastSpawnedSize === spawnedSize) return;
-      lastAutoRunAt = now;
-      unsavedAt = 0;
-    } catch (err) {
-      // Any unexpected error (stale ctx, vault config, spawn) logs and is
-      // retried on the next tick. A stale-ctx error means this closure's
-      // session died without its shutdown reaching us — a replacement/reload
-      // racing the handler, or a raw AgentSession.dispose() from an SDK/host
-      // consumer, which never emits session_shutdown at all (issue #100).
-      // Disarm once instead of throwing+logging on every tick (issue #96).
-      if (isStaleCtxError(err)) {
-        handleStaleCtxInTick("auto");
-      } else {
-        console.error("[napkin-distill] auto-distill tick failed:", err);
-      }
-    }
   }
 
   function renderIdleStatus(): void {
@@ -1321,8 +1277,44 @@ export default function (pi: ExtensionAPI) {
       // Queued tick from a dead session (replacement/reload, or a
       // raw-dispose SDK session whose shutdown never fired — issue #100)
       // → clean no-op.
+      if (!sessionActive) return;
       if (armedGeneration !== sessionGeneration) return; // old-session tick → clean no-op (#93)
-      autoDistill(ctx, dueAt);
+      if (autoDistillSuppressed || isRunning) return;
+      try {
+        // The explicit role marker is re-read at the spawn (issue #186): the
+        // session's entries can grow after session_start, and a session that
+        // records itself as a subagent must not distill even if its start was
+        // eligible. `getEntries()` is the live in-memory array, so this
+        // costs one scan and no file read. It stays INSIDE this try on
+        // purpose: a stale ctx must reach the #96 lockdown below (disarm +
+        // one log) instead of being swallowed as a refusal.
+        if (hasSubagentRoleEntry(ctx.sessionManager.getEntries())) return;
+        const now = Date.now();
+        if (now < autoDueAt(ctx, dueAt)) return;
+        // A long tool call is not quiet, however old the last request is. Only
+        // what has waited for the whole interval is saved in the middle of one.
+        if (ctx.isIdle?.() === false && now < autoDueAt(ctx, latestAt)) return;
+        lastAutoTryAt = now;
+        const spawnedSize = lastSpawnedSize;
+        runAutoDistill(ctx);
+        if (lastSpawnedSize !== spawnedSize) {
+          lastAutoRunAt = now;
+          unsavedAt = 0;
+        }
+      } catch (err) {
+        // A tick must never take down pi: any unexpected error (stale ctx,
+        // vault config, spawn) logs and is retried on the next tick. A
+        // stale-ctx error means this closure's session died without its
+        // shutdown reaching us — a replacement/reload racing the handler,
+        // or a raw AgentSession.dispose() from an SDK/host consumer, which
+        // never emits session_shutdown at all (issue #100). Disarm once
+        // instead of throwing+logging on every tick (issue #96).
+        if (isStaleCtxError(err)) {
+          handleStaleCtxInTick("auto");
+        } else {
+          console.error("[napkin-distill] auto-distill tick failed:", err);
+        }
+      }
     }, AUTO_DISTILL_TICK_MS);
   });
 

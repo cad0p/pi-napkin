@@ -5,7 +5,7 @@
  *   conversation from there; not more often than an idle session would do anything else by itself. Both numbers are
  *   @cad0p/pi-background-work's, which other extensions wait by too.
  * - What was said has waited for the vault's `distill.intervalMinutes`: a session that is never quiet is saved while it
- *   works. Its host picks a moment between two turns, never inside a tool call.
+ *   works, also inside a tool call.
  */
 import {
   backgroundWaitForLifetime,
@@ -60,7 +60,7 @@ export type DistillTimes = {
   readonly unsavedAt: number;
 };
 
-/** When a run may start at the latest, also between two turns of a session at work. */
+/** When a run starts at the latest, whatever the session is doing. */
 export function latestAt(times: DistillTimes, wait: DistillWait): number {
   return times.unsavedAt === 0
     ? Number.POSITIVE_INFINITY

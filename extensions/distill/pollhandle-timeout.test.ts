@@ -302,7 +302,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     else process.env.XDG_CACHE_HOME = _savedXdgCache;
   });
 
-  test("a session at work is saved after intervalMinutes, between two turns", async () => {
+  test("a session at work is saved after intervalMinutes, also in a tool call", async () => {
     vault = createVault(/* intervalMinutes */ 30);
     const sm = SessionManager.create(vault, vault);
     sm.appendMessage({ role: "user", content: "hello" });
@@ -319,15 +319,12 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       await captured.handlers.session_start({ reason: "new" }, ctx);
       const tick = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
       captured.handlers.turn_start({}, ctx);
+      // Quiet for long, but only because a tool call is running.
       clock.mockReturnValue(start + 29 * 60_000);
-      captured.handlers.turn_end({}, ctx);
-      expect(countRequestFiles(vault)).toBe(0);
-      captured.handlers.turn_start({}, ctx);
-      // Due by now, but a tool call is running: the timer leaves it alone.
-      clock.mockReturnValue(start + 31 * 60_000);
       tick?.cb();
       expect(countRequestFiles(vault)).toBe(0);
-      captured.handlers.turn_end({}, ctx);
+      clock.mockReturnValue(start + 31 * 60_000);
+      tick?.cb();
       expect(countRequestFiles(vault)).toBe(1);
     } finally {
       clock.mockRestore();

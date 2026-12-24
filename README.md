@@ -234,7 +234,7 @@ When enabled, on session start the extension:
 2. Sweeps stale distill worktrees left by crashed pi instances (`cleanupStaleWorktrees`). The same conservative sweep also runs immediately before each new distill spawn, so long-lived sessions do not accumulate debris between restarts. A worktree is removed only when its run is finished, its checkout has no uncommitted or untracked output, and its branch head is an ancestor of the default branch; anything else is kept and reported.
 3. Spawns a detached `pi -p` subprocess at one of two moments, whichever comes first:
    - The session has been quiet for almost as long as its model's prompt cache lives (4.5 minutes for a five-minute cache), so the fork still reads the conversation from the cache; at most once per `maxBackgroundWait`. Both numbers come from [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work) (`background-work.json`, and the model's `promptCache`).
-   - `distill.intervalMinutes` have passed since the first request that no run has seen. A session at work is saved then too, between two turns: a tool call that is running ends first.
+   - `distill.intervalMinutes` have passed since the first request that no run has seen. A session at work is saved then too, also inside a tool call.
 
    When the session has a name (`/name`), the subprocess is spawned with `--name <name>-distill`, so it is not listed as a second copy of your session in `ListAgents` and the session list — the fork it resumes carries your session's own name entry. An unnamed session passes no `--name`, exactly as before.
 4. On shutdown (unless `distill.onShutdown` is false or the session file is already captured), spawns one final distill.

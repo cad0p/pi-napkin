@@ -4,7 +4,7 @@ Pi extension that automatically distills knowledge from conversations into your 
 
 ## How it works
 
-1. Runs when the session has been quiet until just before its prompt leaves the model's cache, at most once per `maxBackgroundWait` (30 minutes unless `background-work.json` or the model's cache says otherwise), and in a session that is never quiet once new words have waited for `distill.intervalMinutes` (60), between two turns
+1. Runs when the session has been quiet until just before its prompt leaves the model's cache, at most once per `maxBackgroundWait` (30 minutes unless `background-work.json` or the model's cache says otherwise), and in a session that is never quiet once new words have waited for `distill.intervalMinutes` (60)
 2. Checks if the conversation changed since last distill — a claim in the
    session, confirmed by the vault (see [Progress claims and the cap](#progress-claims-and-the-cap))
 3. Sends the new conversation to a model
