@@ -6,9 +6,9 @@ import {
   type EntryRendererProps,
   entryRenderer,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import { distillCommands } from "./commands.tsx";
 // Laid beside this file by scripts/build-durable.mjs, from roam/docs-address.ts.
 import { docsAddress } from "./docs-address.ts";
-import { distillCommands } from "./commands.tsx";
 import { messages } from "./plugin.ts";
 import styles from "./web.module.css";
 
