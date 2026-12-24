@@ -7,3 +7,12 @@
 .line a {
   color: inherit;
 }
+.show {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
