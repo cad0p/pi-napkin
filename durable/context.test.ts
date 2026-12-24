@@ -1,0 +1,185 @@
+import { expect, it } from "vitest";
+import { contextExtension } from "./context";
+
+/** A machine whose context-tool answers from `answers`, by op. */
+const machine = (answers: Record<string, object>, asked: string[]) => ({
+  cwd: "/work",
+  exec: async (command: string[], options: any) => {
+    const request = JSON.parse(command.at(-1) ?? "");
+    asked.push(request.op);
+    options.onOutput("a line before\n", undefined, { stream: "stdout" });
+    options.onOutput(`${JSON.stringify(answers[request.op])}\n`, undefined, {
+      stream: "stdout",
+    });
+    return {};
+  },
+});
+
+/** A store with one doc and the tasks made in it. */
+function store() {
+  const doc: { given: boolean; by?: string } = { given: false };
+  const tasks: unknown[] = [];
+  const tx = {
+    doc: async () => doc,
+    createTask: async (task: unknown) => tasks.push(task),
+  };
+  return { doc, tasks, tx };
+}
+
+const declared = [{ name: "kb_read", description: "Read", parameters: {} }];
+
+it("brings the overview once per chat, and the sentence once per folder", async () => {
+  const { tasks, tx, doc } = store();
+  const asked: string[] = [];
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: (change) => change(tx),
+    log: () => {},
+  });
+  const input = {
+    conversationId: 7,
+    env: machine({ prompt: { section: "A vault." } }, asked),
+  };
+  const section = napkin.sections[0];
+  expect(await section?.render(input, {})).toBe("A vault.");
+  expect(await section?.render(input, {})).toBe("A vault.");
+  expect(asked).toEqual(["prompt"]);
+  expect(tasks.length).toBe(1);
+  expect(doc).toEqual({ given: false, by: "7" });
+
+  const wrote: any[] = [];
+  const run = (napkin.tasks[0] as any).definition.phases.bring;
+  await run(
+    {},
+    {
+      conversationId: 7,
+      env: async () => machine({ message: { messages: ["The map."] } }, asked),
+      conversation: async () => ({
+        admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
+      }),
+      commit: (change: (tx: unknown) => unknown) => change(tx),
+      now: () => 1,
+    },
+    {},
+  );
+  expect(wrote).toEqual([
+    {
+      type: "write",
+      entry: {
+        kind: "pc.napkin:overview",
+        data: {},
+        model: [{ role: "user", content: "The map.", timestamp: 1 }],
+      },
+    },
+  ]);
+  expect(doc.given).toBe(true);
+});
+
+it("tries a failed overview again, and gives up after four times", async () => {
+  const { tx, doc } = store();
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  await napkin.start(tx, 7);
+  const run = async (failed: number) => {
+    let state: any;
+    await (napkin.tasks[0] as any).definition.phases.bring(
+      { state: { checkpoint: { phase: "bring", failed } } },
+      {
+        conversationId: 7,
+        env: async () => machine({ message: { error: "timed out" } }, []),
+        conversation: async () => undefined,
+        commit: async (change: (tx: unknown) => unknown) => {
+          state = await change(tx);
+        },
+        now: () => 0,
+      },
+      {},
+    );
+    return state;
+  };
+  expect(await run(0)).toEqual({
+    status: "sleeping",
+    until: 60_000,
+    checkpoint: { phase: "bring", failed: 1 },
+  });
+  expect(doc.by).toBe("7");
+  expect((await run(4)).status).toBe("terminal");
+  expect(doc).toEqual({ given: false });
+});
+
+it("leaves the sentence as the chat has it while there is no answer", async () => {
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  // pi-durable keeps the shown text, tag included, of a section that throws.
+  const render = (env: unknown, shown: object = {}) =>
+    napkin.sections[0]?.render({ conversationId: 7, env, shown }, {});
+  const shown = { napkin: "<napkin>\nAs it was.\n</napkin>" };
+  await expect(render(undefined, shown)).rejects.toThrow("no machine");
+  await expect(
+    render(machine({ prompt: { error: "timeout:10" } }, []), shown),
+  ).rejects.toThrow("timeout:10");
+  await expect(render(machine({ prompt: {} }, []), shown)).rejects.toThrow(
+    "no vault now",
+  );
+  // Without a vault there is no sentence, and the next request asks again.
+  expect(await render(machine({ prompt: {} }, []))).toBeUndefined();
+  expect(
+    await render(machine({ prompt: { section: "A vault." } }, []), shown),
+  ).toBe("A vault.");
+});
+
+it("gives the time limits in seconds, as env.exec takes them", async () => {
+  const limits: number[] = [];
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  const env = {
+    exec: async (_command: unknown, { timeout }: { timeout: number }) => {
+      limits.push(timeout);
+      return { error: new Error("timeout") };
+    },
+  };
+  await napkin.sections[0]
+    ?.render({ conversationId: 7, env }, {})
+    .catch(() => {});
+  await napkin.tools[0]?.execute({}, { env }, {});
+  expect(limits).toEqual([10, 180]);
+});
+
+it("answers a tool with the CLI's content, and an error as one", async () => {
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+  });
+  const content = [{ type: "text", text: "the note" }];
+  const call = (answer: object) =>
+    napkin.tools[0]?.execute(
+      { file: "a" },
+      { env: machine({ call: answer }, []) },
+      {},
+    );
+  expect(await call({ content })).toEqual({ output: content });
+  expect(await call({ error: "no such file" })).toEqual({
+    output: [{ type: "text", text: "no such file" }],
+    isError: true,
+  });
+});
