@@ -72,6 +72,15 @@ export async function ask(
   try {
     return JSON.parse(out.trim().split("\n").at(-1) ?? "");
   } catch {
+    // The vault and its command are on the slice; a chat may run on another machine, over ssh.
+    if (
+      got?.value?.exitCode === 127 ||
+      /ENOENT|not[ _]found/i.test(String(got?.error?.message ?? ""))
+    )
+      return {
+        error:
+          "The program that reads the notes isn't on the machine this chat runs on. A chat on the piercloud itself has it.",
+      };
     return {
       error:
         err.trim().split("\n").at(-1) ||

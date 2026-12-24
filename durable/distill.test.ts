@@ -8,6 +8,8 @@ import {
   mayRun,
   modelOf,
   runName,
+  wholeRounds,
+  workingOn,
 } from "./distill";
 
 describe("when a chat is distilled", () => {
@@ -50,6 +52,51 @@ it("waits for the person's next message after three failures in a row", () => {
   expect(mayRun({ failures: { count: 2, heard: 8 } }, 8)).toBe(true);
   expect(mayRun({ failures: { count: 3, heard: 8 } }, 8)).toBe(false);
   expect(mayRun({ failures: { count: 3, heard: 8 } }, 9)).toBe(true);
+});
+
+it("tells whether the chat had answered where a run stopped reading", () => {
+  const person = (entry: { kind?: string }) => entry.kind === "pi.user";
+  const said = { id: 5, kind: "pi.user", model: [{ role: "user" }] };
+  const calls = {
+    id: 6,
+    model: [{ role: "assistant", content: [{ type: "toolCall" }] }],
+  };
+  const result = { id: 7, model: [{ role: "toolResult" }] };
+  const answer = { id: 8, model: [{ role: "assistant", content: [] }] };
+  const cut = {
+    id: 8,
+    model: [{ role: "assistant", content: [], stopReason: "aborted" }],
+  };
+  const note = { id: 9, kind: "x", model: [{ role: "user" }] };
+  expect(workingOn([answer, result, calls, said], person).id).toBe(0);
+  expect(workingOn([note, answer, said], person).id).toBe(0);
+  expect(workingOn([said, answer], person).id).toBe(5);
+  expect(workingOn([result, calls, said], person).id).toBe(5);
+  expect(workingOn([cut, result, calls, said], person).id).toBe(5);
+  const page = workingOn([result, calls], person);
+  expect(page).toEqual({ begun: true });
+  expect(workingOn([said], person, page.begun).id).toBe(5);
+});
+
+it("leaves out a round whose tools still run", () => {
+  const said = { model: [{ role: "user" }] };
+  const calls = {
+    model: [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "a" },
+          { type: "toolCall", id: "b" },
+        ],
+      },
+    ],
+  };
+  const a = { model: [{ role: "toolResult", toolCallId: "a" }] };
+  const b = { model: [{ role: "toolResult", toolCallId: "b" }] };
+  expect(wholeRounds([said, calls, a])).toEqual([said]);
+  expect(wholeRounds([calls])).toEqual([]);
+  expect(wholeRounds([said, calls, a, b])).toHaveLength(4);
+  expect(wholeRounds([said])).toEqual([said]);
 });
 
 it("names a run by its session too: two sessions count from 1 alike", () => {
