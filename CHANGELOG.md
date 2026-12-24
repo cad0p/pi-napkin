@@ -55,6 +55,7 @@ All notable changes to this project will be documented in this file.
 - *(pc)* The knowledge base in a slice is <home>/docs (closes #227)
 - *(context)* A chat forked before its notes and overview gets them, and the notes don't wait (closes #254)
 - *(context)* A new chat in bb gets its notes and the overview, and says what was saved (closes #264)
+- *(context)* The notes come before the chat's first words in every request that reads it (closes #266)
 
 ### 💼 Other
 
