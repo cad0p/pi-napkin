@@ -15,7 +15,7 @@ import {
 } from "./_test-helpers";
 import { isDistillChild, snapshotDistillChildEnv } from "./child-guard";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 import {
   hasSubagentRoleEntry,
   isAutoDistillEligible,
@@ -620,7 +620,7 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
     const ctx = makeUICtx(sm, vault, ui, "tui");
 
     await captured.handlers.session_start({ reason: "startup" }, ctx);
-    const autoIndex = armedIntervalMs.indexOf(60 * 60 * 1000);
+    const autoIndex = armedIntervalMs.indexOf(AUTO_DISTILL_TICK_MS);
     expect(autoIndex).toBeGreaterThanOrEqual(0);
 
     sm.appendCustomEntry(SUBAGENT_ROLE_CUSTOM_TYPE, CHILD_ROLE);
