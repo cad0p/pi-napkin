@@ -55,11 +55,12 @@ test("gives the system prompt's sentence, with the vault's folder", async () => 
   });
 });
 
-test("gives the overview a session starts with", async () => {
+test("gives the notes and the overview a session starts with, in that order", async () => {
   const { messages } = await answer({ op: "message" }, vault);
-  expect(messages).toHaveLength(1);
-  expect(String(messages)).toContain("fixture");
-  expect(String(messages)).toContain("notes/");
+  expect(messages).toEqual([
+    expect.stringContaining("fixture"),
+    expect.stringMatching(/<napkin-overview>[^]*notes\//),
+  ]);
 });
 
 test("says that an overview failed, which is not a vault without one", async () => {
