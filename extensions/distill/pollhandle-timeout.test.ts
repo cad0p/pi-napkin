@@ -36,7 +36,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MARKER } from "@cad0p/napkin";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   cleanupDistillWorktrees,
   makeFakeUI,
@@ -44,7 +44,7 @@ import {
   withNapkinOnPath,
 } from "./_test-helpers";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 
 interface CapturedAPI {
   // biome-ignore lint/suspicious/noExplicitAny: opaque handlers
@@ -233,7 +233,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
   /**
    * Every `setInterval(cb, ms)` call made during extension registration +
    * session_start + runAutoDistill lands here. The auto-distill tick has
-   * `ms === intervalMinutes*60_000`, the pollHandle has `ms === 2000`.
+   * `ms === AUTO_DISTILL_TICK_MS`, the pollHandle has `ms === 2000`.
    */
   let capturedIntervals: Array<{ cb: () => void; ms: number }> = [];
 
@@ -302,6 +302,36 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     else process.env.XDG_CACHE_HOME = _savedXdgCache;
   });
 
+  test("a session at work is saved after intervalMinutes, also in a tool call", async () => {
+    vault = createVault(/* intervalMinutes */ 30);
+    const sm = SessionManager.create(vault, vault);
+    sm.appendMessage({ role: "user", content: "hello" });
+    sm.appendMessage({ role: "assistant", content: "hi" });
+    const { api, captured } = makeMockAPI();
+    distillExtension(api as never);
+    const ctx = {
+      ...makeUICtx(sm, vault, makeFakeUI().ui),
+      isIdle: () => false,
+    };
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      await captured.handlers.session_start({ reason: "new" }, ctx);
+      const tick = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
+      captured.handlers.turn_start({}, ctx);
+      // Quiet for long, but only because a tool call is running.
+      clock.mockReturnValue(start + 29 * 60_000);
+      tick?.cb();
+      expect(countRequestFiles(vault)).toBe(0);
+      clock.mockReturnValue(start + 31 * 60_000);
+      tick?.cb();
+      expect(countRequestFiles(vault)).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+    await waitForHaltedBuild(vault);
+  });
+
   test("timeout branch: leaves the live worktree alone, resets isRunning, allows next distill", async () => {
     // Shrink the production 10-minute cap to ~100 ms (1/600 of a minute)
     // via the vault config so we can tick past it without real-time
@@ -309,6 +339,12 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     vault = createVault(
       /* intervalMinutes */ 1,
       /* maxDurationMinutes */ 100 / 60_000,
+    );
+    // No least time between two runs: this test spawns two.
+    fs.mkdirSync(path.join(vault, ".pi"));
+    fs.writeFileSync(
+      path.join(vault, ".pi", "background-work.json"),
+      '{"maxBackgroundWait":0.0001}',
     );
     // The parent's pre-agent watchdog is derived from the helper's own queue
     // bound plus the whole agent budget (PR #185 review, F4). Pin both to
@@ -329,7 +365,9 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // Fire the auto-distill tick → writes the run-state request and
     // spawns the detached wrapper (which registers pollHandle).
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
