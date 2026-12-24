@@ -573,6 +573,8 @@ export function distillExtension(app: App) {
                 paths,
                 sha: String(got.sha ?? ""),
                 where: String(got.where ?? "github"),
+                // The repository's real path: with the commit id, all a git view needs.
+                root: text64(String(got.root ?? "")),
                 summary: String(doc.summary ?? ""),
               },
             });
