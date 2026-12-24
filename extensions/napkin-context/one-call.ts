@@ -7,7 +7,7 @@
  *
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
- *   node context-tool.mjs '{"op":"message"}'                                 {"message": "..."} the overview, once a chat
+ *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} what a session starts with, once a chat
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
  *
  * Built into context-tool.mjs by scripts/build-helper.mjs: plain node can't load this package's TypeScript.
@@ -38,13 +38,13 @@ export async function answer(
 ): Promise<Record<string, unknown>> {
   const tools: Tool[] = [];
   const handlers = new Map<string, Handler>();
-  let message: string | undefined;
+  const messages: string[] = [];
   napkinContext({
     registerTool: (tool: Tool) => tools.push(tool),
     registerMessageRenderer: () => {},
     on: (event: string, handler: Handler) => handlers.set(event, handler),
     sendMessage: (sent: { content: string }) => {
-      message = sent.content;
+      messages.push(sent.content);
     },
   } as unknown as ExtensionAPI);
   /** A session's start; one that already has the overview builds none. */
@@ -92,7 +92,7 @@ export async function answer(
     await start(false);
     while (__overviewBuildsPending.count > 0)
       await new Promise((resolve) => setTimeout(resolve, 20));
-    return { message };
+    return { messages };
   }
   const tool = tools.find((one) => one.name === request.tool);
   if (request.op !== "call" || tool === undefined)

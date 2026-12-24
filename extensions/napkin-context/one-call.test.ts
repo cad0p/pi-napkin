@@ -56,9 +56,10 @@ test("gives the system prompt's sentence, with the vault's folder", async () => 
 });
 
 test("gives the overview a session starts with", async () => {
-  const { message } = await answer({ op: "message" }, vault);
-  expect(message).toContain("fixture");
-  expect(message).toContain("notes/");
+  const { messages } = await answer({ op: "message" }, vault);
+  expect(messages).toHaveLength(1);
+  expect(String(messages)).toContain("fixture");
+  expect(String(messages)).toContain("notes/");
 });
 
 test("searches and reads", async () => {
@@ -76,9 +77,9 @@ test("searches and reads", async () => {
 
 test("says what a pi session says without a vault, and refuses an unknown call", async () => {
   expect((await answer({ op: "prompt" }, bare)).section).toBeUndefined();
-  expect((await answer({ op: "message" }, bare)).message).toContain(
-    "No napkin vault found",
-  );
+  expect(
+    String((await answer({ op: "message" }, bare)).messages),
+  ).toContain("No napkin vault found");
   expect(await answer({ op: "call", tool: "bash" }, vault)).toEqual({
     error: "no such call",
   });

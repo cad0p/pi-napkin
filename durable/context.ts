@@ -106,24 +106,18 @@ export function contextExtension(app: App) {
           if (got.error !== undefined)
             app.log("overview of chat " + String(id) + ": " + got.error);
           await runtime.commit(async (tx: Any) => {
-            if (typeof got.message === "string")
+            // Skipped for as long as this process lives, then tried again, as a resumed pi session does.
+            if (got.error !== undefined)
+              (await tx.doc(GivenDoc, id)).given = false;
+            for (const content of got.messages ?? [])
               await chat?.admit(tx, {
                 type: "write",
                 entry: {
                   kind: app.name + ":overview",
                   data: {},
-                  model: [
-                    {
-                      role: "user",
-                      content: got.message,
-                      timestamp: runtime.now(),
-                    },
-                  ],
+                  model: [{ role: "user", content, timestamp: runtime.now() }],
                 },
               });
-            // Skipped for as long as this process lives, then tried again, as a resumed pi session does.
-            else if (got.error !== undefined)
-              (await tx.doc(GivenDoc, id)).given = false;
             return DONE;
           }, context);
         },

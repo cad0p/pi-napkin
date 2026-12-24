@@ -55,7 +55,7 @@ it("brings the overview once per chat, and the sentence once per folder", async 
     {},
     {
       conversationId: 7,
-      env: async () => machine({ message: { message: "The map." } }, asked),
+      env: async () => machine({ message: { messages: ["The map."] } }, asked),
       conversation: async () => ({
         admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
       }),
