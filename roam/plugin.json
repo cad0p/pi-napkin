@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "pc.distill",
+  "version": "0.7.3",
+  "title": "Distill",
+  "description": "What is worth keeping from a chat goes into your notes by itself, as in the pi CLI.",
+  "requires": ["pi.sessions", "pi.harness"]
+}

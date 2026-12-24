@@ -3,8 +3,14 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     // Mirror the old `bun test` discovery surface: every *.test.ts under
-    // extensions/ and scripts/. tsx resolves extensionless TS imports.
-    include: ["extensions/**/*.test.ts", "scripts/**/*.test.ts"],
+    // extensions/, scripts/, shared/ and durable/. tsx resolves extensionless
+    // TS imports.
+    include: [
+      "extensions/**/*.test.ts",
+      "scripts/**/*.test.ts",
+      "shared/**/*.test.ts",
+      "durable/**/*.test.ts",
+    ],
     // Default pool (forks) runs each test file in its own process in
     // parallel. Tests that scan `os.tmpdir()` for `napkin-distill-*`
     // entries (routing.test.ts, health-check-wiring.test.ts) redirect

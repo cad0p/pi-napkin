@@ -14,10 +14,17 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["extensions/**/*.ts", "scripts/**/*.ts"],
+  "include": [
+    "extensions/**/*.ts",
+    "scripts/**/*.ts",
+    "shared/**/*.ts",
+    "durable/**/*.ts"
+  ],
   "exclude": [
     "extensions/**/*.test.ts",
     "extensions/**/_test-helpers.ts",
-    "scripts/**/*.test.ts"
+    "scripts/**/*.test.ts",
+    "shared/**/*.test.ts",
+    "durable/**/*.test.ts"
   ]
 }
