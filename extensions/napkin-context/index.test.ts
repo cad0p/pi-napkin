@@ -1127,7 +1127,7 @@ describe("before_agent_start (system prompt mandate)", () => {
     const sections: Record<string, string> = {};
     const res = await beforeAgentStart(
       { systemPrompt: "base prompt", systemPromptOptions: { sections } },
-      undefined as never,
+      ctx as never,
     );
     await flushBackgroundWork();
     return { injected, calls, res, sections };
