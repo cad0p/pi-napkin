@@ -169,7 +169,9 @@ async function run(
 
 /** The landing step's one line, as its fields; what it said instead, when there is none. */
 export function landed(out: string, err = ""): Record<string, string> {
-  const line = out.split("\n").find((one) => one.startsWith("pc-distill-land "));
+  const line = out
+    .split("\n")
+    .find((one) => one.startsWith("pc-distill-land "));
   if (line === undefined) {
     const why = err.trim().split("\n").at(-1)?.slice(0, 200) ?? "";
     return {
@@ -340,7 +342,13 @@ export function distillExtension(app: App) {
   const idOf = (runtime: Any): string =>
     "chat-" + String(runtime.conversationId) + "-" + String(runtime.taskId);
   /** The line in the chat: what was saved, or why nothing was. */
-  const tell = async (tx: Any, chat: Any, runtime: Any, key: string, data: Any) =>
+  const tell = async (
+    tx: Any,
+    chat: Any,
+    runtime: Any,
+    key: string,
+    data: Any,
+  ) =>
     chat?.admit(tx, {
       type: "write",
       entry: { kind: app.name + ":saved", data },
@@ -657,11 +665,7 @@ export function distillExtension(app: App) {
         const env = await runtime.env(context);
         // Its place goes to the next run; one that is never given back ends by its age.
         if (env !== undefined)
-          await run(
-            env,
-            [...app.land(), "--release", idOf(runtime)],
-            context,
-          );
+          await run(env, [...app.land(), "--release", idOf(runtime)], context);
         const spent =
           fork === "" ? {} : await spending(runtime, Number(fork), at, context);
         app.log(
