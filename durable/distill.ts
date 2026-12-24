@@ -575,6 +575,17 @@ export function distillExtension(app: App) {
         const latest = latestAt(times, wait);
         if (!asked && working && now < latest)
           return sleep(Math.min(latest, now + BUSY_MS));
+        const fresh = await read(runtime, kept.through + 1, context);
+        // The fork starts before a round whose calls have no result, so that round alone is nothing to read: not yet in
+        // a chat that works, never in one whose answer was cut off there.
+        const readable = wholeRounds(fresh);
+        const heard =
+          Number(readable.filter(app.person).at(-1)?.id ?? 0) ||
+          (firstRequestAt(readable) > 0 ? (kept.cut ?? 0) : 0);
+        if (!asked && heard === 0 && working && readable.length < fresh.length)
+          return sleep(now + BUSY_MS);
+        if (!asked && !mayRun(kept, heard))
+          return runtime.commit(() => DONE, context);
         const env = await runtime.env(context);
         if (env === undefined) return runtime.commit(() => DONE, context);
         const look = await run(env, [...app.land(), "--check"], context);
@@ -603,16 +614,6 @@ export function distillExtension(app: App) {
             return DONE;
           }, context);
         }
-        const fresh = await read(runtime, kept.through + 1, context);
-        // The fork of a working chat starts before its open round, so that round alone is nothing to read yet.
-        const readable = working ? wholeRounds(fresh) : fresh;
-        const heard =
-          Number(readable.filter(app.person).at(-1)?.id ?? 0) ||
-          (firstRequestAt(readable) > 0 ? (kept.cut ?? 0) : 0);
-        if (!asked && heard === 0 && readable.length < fresh.length)
-          return sleep(now + ARM_MS);
-        if (!asked && !mayRun(kept, heard))
-          return runtime.commit(() => DONE, context);
         // One run of a chat at a time: one asked for by hand may be under way.
         let other = false;
         await runtime.commit(async (tx: Any) => {
@@ -927,6 +928,7 @@ export function distillExtension(app: App) {
           else if (failed !== undefined && failed !== before?.failed)
             await tell(tx, chat, runtime, "failed", { failed, fork });
           const kept = await tx.doc(KeptDoc, id);
+          const further = keep && at > kept.through;
           if (keep) {
             kept.through = at;
             if (cut > 0) kept.cut = cut;
@@ -957,8 +959,9 @@ export function distillExtension(app: App) {
               },
             );
           // More was said while this ran, or the chat was not done yet: that has a run of its own coming, also when this
-          // one failed, and also when the chat's work is stopped, which arms nothing.
-          if (kept.ranAt > startedAt || cut > 0)
+          // one failed, and also when the chat's work is stopped, which arms nothing. A run that got no further than the
+          // one before it plans none.
+          if (kept.ranAt > startedAt || (cut > 0 && further))
             await tx.createTask(
               Distill,
               {},
