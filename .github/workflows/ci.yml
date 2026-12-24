@@ -116,5 +116,8 @@ jobs:
               exit 1
             }
           done
+      # What a slice lays: a file missing from its list, or an import that does not resolve, shows here.
+      - name: Build the plugin folder for Pi Roam
+        run: node scripts/build-durable.mjs "$(mktemp -d)/pc-distill"
       - name: Run tests
         run: ./node_modules/.bin/vitest run

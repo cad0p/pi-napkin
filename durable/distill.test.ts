@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { dueAt, labelOf, landed, lateMs, modelOf, QUIET_MS } from "./distill";
+import {
+  dueAt,
+  labelOf,
+  landed,
+  lateMs,
+  mayRun,
+  modelOf,
+  QUIET_MS,
+  runName,
+} from "./distill";
 
 describe("when a chat is distilled", () => {
   const min = 60_000;
@@ -25,6 +34,19 @@ describe("when a chat is distilled", () => {
       5, 10, 60, 60,
     ]);
   });
+});
+
+it("waits for the person's next message after three failures in a row", () => {
+  expect(mayRun({}, 0)).toBe(false);
+  expect(mayRun({}, 8)).toBe(true);
+  expect(mayRun({ failures: { count: 2, heard: 8 } }, 8)).toBe(true);
+  expect(mayRun({ failures: { count: 3, heard: 8 } }, 8)).toBe(false);
+  expect(mayRun({ failures: { count: 3, heard: 8 } }, 9)).toBe(true);
+});
+
+it("names a run by its session too: two sessions count from 1 alike", () => {
+  expect(runName("01a2-b", 1, 7)).toBe("chat-01a2b-1-7");
+  expect(runName("01a2-c", 1, 7)).not.toBe(runName("01a2-b", 1, 7));
 });
 
 it("names the commit by the chat's name, in what napkin takes as a label", () => {
