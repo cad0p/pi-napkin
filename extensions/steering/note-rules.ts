@@ -73,7 +73,9 @@ export function secretProblem(text: string, before = ""): string | undefined {
   if (fresh.length === 0) return undefined;
   const lines = [
     ...new Set(
-      fresh.map((value) => text.slice(0, text.indexOf(value)).split("\n").length),
+      fresh.map(
+        (value) => text.slice(0, text.indexOf(value)).split("\n").length,
+      ),
     ),
   ].sort((a, b) => a - b);
   return (

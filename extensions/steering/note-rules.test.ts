@@ -81,7 +81,9 @@ describe("opsProblems", () => {
   });
 
   test("a file agents obey", () => {
-    expect(of({ op: "append", path: "x/AGENTS.md", text: "x" })).toHaveLength(1);
+    expect(of({ op: "append", path: "x/AGENTS.md", text: "x" })).toHaveLength(
+      1,
+    );
   });
 
   test("anything else is no ops", () => {
