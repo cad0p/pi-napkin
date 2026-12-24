@@ -11,6 +11,7 @@
 //
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-durable.mjs), and the half has no node_modules to import from. What differs per app comes in as App.
+import { opsProblems } from "../extensions/steering/note-rules.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
 import {
   describePreviousBoundary,
@@ -504,6 +505,31 @@ export function distillExtension(app: App) {
                   keep: false,
                   failed: "the agent that writes them gave no usable answer",
                 });
+          // The rules a distill's ops meet in the pi CLI as steering rules on its write (extensions/steering).
+          const problems = opsProblems(doc);
+          if (problems.length > 0) {
+            app.log(
+              "notes: chat " +
+                String(runtime.conversationId) +
+                " round " +
+                one.round +
+                ": " +
+                problems.join("; "),
+            );
+            if (one.round < ROUNDS)
+              return go({
+                ...one,
+                phase: "ask",
+                round: one.round + 1,
+                problems,
+              });
+            // What is still wrong after the last round is left out; the rest is saved.
+            doc.ops = doc.ops.filter(
+              (op) => opsProblems({ ops: [op] }).length === 0,
+            );
+            if (opsProblems({ ops: [], summary: doc.summary }).length > 0)
+              doc.summary = "notes from a chat";
+          }
           if (doc.ops.length === 0)
             return go({ ...one, phase: "end", saved: null, keep: true });
           return go({
