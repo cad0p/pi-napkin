@@ -36,7 +36,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MARKER } from "@cad0p/napkin";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   cleanupDistillWorktrees,
   makeFakeUI,
@@ -300,6 +300,39 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     if (xdgCacheDir) fs.rmSync(xdgCacheDir, { recursive: true, force: true });
     if (_savedXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
     else process.env.XDG_CACHE_HOME = _savedXdgCache;
+  });
+
+  test("a session at work is saved after intervalMinutes, between two turns", async () => {
+    vault = createVault(/* intervalMinutes */ 30);
+    const sm = SessionManager.create(vault, vault);
+    sm.appendMessage({ role: "user", content: "hello" });
+    sm.appendMessage({ role: "assistant", content: "hi" });
+    const { api, captured } = makeMockAPI();
+    distillExtension(api as never);
+    const ctx = {
+      ...makeUICtx(sm, vault, makeFakeUI().ui),
+      isIdle: () => false,
+    };
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      await captured.handlers.session_start({ reason: "new" }, ctx);
+      const tick = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
+      captured.handlers.turn_start({}, ctx);
+      clock.mockReturnValue(start + 29 * 60_000);
+      captured.handlers.turn_end({}, ctx);
+      expect(countRequestFiles(vault)).toBe(0);
+      captured.handlers.turn_start({}, ctx);
+      // Due by now, but a tool call is running: the timer leaves it alone.
+      clock.mockReturnValue(start + 31 * 60_000);
+      tick?.cb();
+      expect(countRequestFiles(vault)).toBe(0);
+      captured.handlers.turn_end({}, ctx);
+      expect(countRequestFiles(vault)).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+    await waitForHaltedBuild(vault);
   });
 
   test("timeout branch: leaves the live worktree alone, resets isRunning, allows next distill", async () => {
