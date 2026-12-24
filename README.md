@@ -206,7 +206,6 @@ Or edit `<vault>/.napkin/config.json` directly:
 {
   "distill": {
     "enabled": true,
-    "intervalMinutes": 60,
     "onShutdown": true,
     "model": { "provider": "kiro", "id": "claude-sonnet-4-6" }
   }
@@ -218,7 +217,6 @@ Or edit `<vault>/.napkin/config.json` directly:
 | Setting | Default | Description |
 |---|---|---|
 | `distill.enabled` | `false` | Master switch. When false, nothing auto-distill related happens. |
-| `distill.intervalMinutes` | `60` | Timer interval. |
 | `distill.maxDurationMinutes` | `10` | Maximum wall-clock duration a detached distill subprocess is allowed before the parent's poll loop declares it stuck and force-cleans its worktree. Values `<= 0` or non-finite silently fall back to the 10-minute default so a bad config can't disable the timeout entirely. Lower this for short-session vaults where a 10-minute hang is unacceptable; raise it for vaults with large merge windows or slow providers. |
 | `distill.maxParallel` | `4` | How many distill runs one vault may have in flight at once. Runs past the cap wait in line (FIFO by queue time) inside the detached helper and start when a slot frees; a crashed holder's slot is reclaimed by pid liveness, and a wait longer than the agent budget plus 3 minutes fails as `failed:queue-timeout`. Values are clamped to 1–64. The cap bounds RAM and model spend — landing stays lock-free (`napkin land`'s CAS push). |
 | `distill.pipeline` | `"ops"` | `"ops"`: the run reads the main checkout, writes its note changes as ops into a scratch directory, and `napkin land` commits and pushes them — no worktree (see [Ops pipeline](#ops-pipeline-default)). `"worktree"`: the previous pipeline (a git worktree per run, the agent integrates with git), kept for one release as the fallback while the ops pipeline is on trial (#176). Any other value means `"ops"`. |
@@ -232,7 +230,7 @@ When enabled, on session start the extension:
 
 1. Runs `ensureVaultReadyForDistill` on the vault (see below) — git-inits if needed and scaffolds `.gitignore`.
 2. Sweeps stale distill worktrees left by crashed pi instances (`cleanupStaleWorktrees`). The same conservative sweep also runs immediately before each new distill spawn, so long-lived sessions do not accumulate debris between restarts. A worktree is removed only when its run is finished, its checkout has no uncommitted or untracked output, and its branch head is an ancestor of the default branch; anything else is kept and reported.
-3. Arms a timer (`intervalMinutes`) that spawns a detached `pi -p` subprocess on tick. When the session has a name (`/name`), the subprocess is spawned with `--name <name>-distill`, so it is not listed as a second copy of your session in `ListAgents` and the session list — the fork it resumes carries your session's own name entry. An unnamed session passes no `--name`, exactly as before.
+3. Arms a timer that spawns a detached `pi -p` subprocess once the session has been quiet for almost as long as its model's prompt cache lives (4.5 minutes for a five-minute cache), so the fork still reads the conversation from the cache, and at most once per `maxBackgroundWait`. Both numbers come from [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work) (`background-work.json`, and the model's `promptCache`); `distill.intervalMinutes` is no longer read. When the session has a name (`/name`), the subprocess is spawned with `--name <name>-distill`, so it is not listed as a second copy of your session in `ListAgents` and the session list — the fork it resumes carries your session's own name entry. An unnamed session passes no `--name`, exactly as before.
 4. On shutdown (unless `distill.onShutdown` is false or the session file is already captured), spawns one final distill.
 
 Two decisions gate a spawn, both off pi's main thread requirements:

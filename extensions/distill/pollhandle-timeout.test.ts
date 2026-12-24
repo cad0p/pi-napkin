@@ -44,7 +44,7 @@ import {
   withNapkinOnPath,
 } from "./_test-helpers";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 
 interface CapturedAPI {
   // biome-ignore lint/suspicious/noExplicitAny: opaque handlers
@@ -233,7 +233,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
   /**
    * Every `setInterval(cb, ms)` call made during extension registration +
    * session_start + runAutoDistill lands here. The auto-distill tick has
-   * `ms === intervalMinutes*60_000`, the pollHandle has `ms === 2000`.
+   * `ms === AUTO_DISTILL_TICK_MS`, the pollHandle has `ms === 2000`.
    */
   let capturedIntervals: Array<{ cb: () => void; ms: number }> = [];
 
@@ -329,7 +329,7 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // Fire the auto-distill tick → writes the run-state request and
     // spawns the detached wrapper (which registers pollHandle).
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();

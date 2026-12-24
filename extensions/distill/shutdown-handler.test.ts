@@ -12,7 +12,7 @@ import {
   withNapkinOnPath,
 } from "./_test-helpers";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 
 /**
  * Tests for the session_shutdown handler (Phase B Item 8). Verifies that
@@ -530,7 +530,7 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
 
   /**
    * Captured intervals registered during session_start / runDistillWith.
-   * The auto-distill tick is the one with `ms === intervalMinutes*60_000`;
+   * The auto-distill tick is the one with `ms === AUTO_DISTILL_TICK_MS`;
    * poll-loop intervals (runDistillWith's pollHandle, 500 ms) land here too
    * but we don't drive them — we only need to simulate the auto tick.
    */
@@ -606,8 +606,8 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    // Locate the auto-distill interval. intervalMinutes=1 → ms=60_000.
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    // Locate the auto-distill interval. 
+    const autoInterval = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
     expect(autoInterval).toBeDefined();
 
     // Fire it: `runAutoDistill` spawns worktree A and records
@@ -647,7 +647,7 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
