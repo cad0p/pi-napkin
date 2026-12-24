@@ -5,7 +5,9 @@ describe("when a chat is distilled", () => {
   const min = 60_000;
   it("waits until the chat was quiet for so long, and for the vault's own interval", () => {
     const quiet = 3 * min;
-    expect(dueAt({ ranAt: 100 * min, doneAt: 0 }, 30 * min, quiet)).toBe(103 * min);
+    expect(dueAt({ ranAt: 100 * min, doneAt: 0 }, 30 * min, quiet)).toBe(
+      103 * min,
+    );
     expect(dueAt({ ranAt: 100 * min, doneAt: 95 * min }, 30 * min, quiet)).toBe(
       125 * min,
     );
