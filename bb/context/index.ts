@@ -18,7 +18,11 @@ export default function factory(host: Host) {
   const docs =
     process.env.PC_VAULT_DIR ||
     `${process.env.PC_PERSON_HOME || host.home}/docs`;
-  const { bring: _bring, start, ...extension } = napkinContext({
+  const {
+    bring: _bring,
+    start,
+    ...extension
+  } = napkinContext({
     name: "pc.napkin",
     command: () => [
       process.env.PC_NAPKIN_CONTEXT ||
