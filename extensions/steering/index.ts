@@ -10,6 +10,12 @@ import {
   resultingContent,
   targetsVaultNote,
 } from "./frontmatter.ts";
+import {
+  addsSecret,
+  addsSecretReason,
+  opsRefused,
+  opsRefusedReason,
+} from "./note-gate.ts";
 import { isNapkinVault, isNapkinVaultDir } from "./predicates.ts";
 
 declare global {
@@ -35,6 +41,16 @@ declare global {
      * Registered by the napkin steering plugin.
      */
     noteFrontmatterValid: PredicateShape<boolean>;
+    /**
+     * when.addsSecret - the call puts a password or a key into the note
+     * that was not in it (see ./note-rules.ts).
+     */
+    addsSecret: PredicateShape<boolean>;
+    /**
+     * when.opsRefused - the call leaves a distill ops file with a secret in
+     * it, or with an op on a file agents obey.
+     */
+    opsRefused: PredicateShape<boolean>;
   }
 }
 
@@ -99,8 +115,42 @@ const napkinSteeringPlugin = {
     isNapkinVault,
     targetsVaultNote,
     noteFrontmatterValid,
+    addsSecret,
+    opsRefused,
   },
   rules: [
+    {
+      name: "no-secret-in-note-write",
+      tool: "write",
+      field: "path",
+      pattern: /\.md$/i,
+      when: { targetsVaultNote: true, addsSecret: true },
+      reason: addsSecretReason,
+    },
+    {
+      name: "no-secret-in-note-edit",
+      tool: "edit",
+      field: "path",
+      pattern: /\.md$/i,
+      when: { targetsVaultNote: true, addsSecret: true },
+      reason: addsSecretReason,
+    },
+    {
+      name: "no-refused-distill-ops-write",
+      tool: "write",
+      field: "path",
+      pattern: /(?:^|\/)ops[^/]*\.json$/i,
+      when: { opsRefused: true },
+      reason: opsRefusedReason,
+    },
+    {
+      name: "no-refused-distill-ops-edit",
+      tool: "edit",
+      field: "path",
+      pattern: /(?:^|\/)ops[^/]*\.json$/i,
+      when: { opsRefused: true },
+      reason: opsRefusedReason,
+    },
     {
       name: "no-invalid-frontmatter-write",
       tool: "write",

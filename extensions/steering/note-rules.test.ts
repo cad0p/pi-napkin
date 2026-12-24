@@ -1,0 +1,86 @@
+import { describe, expect, test } from "vitest";
+import { isAgentFile, opsProblems, secretProblem, secretsIn } from "./note-rules.ts";
+
+// Every value here is made up.
+const KEY = "ghp_" + "a1B2".repeat(6);
+
+describe("secretsIn", () => {
+  test("a key by its shape, a password by its name", () => {
+    for (const text of [
+      "use " + KEY,
+      "The wifi password is Zebra-lamp-42.",
+      "password: \u0060hunter22x\u0060",
+      "la password è Zebra-lamp-42",
+    ])
+      expect(secretsIn(text), text).toHaveLength(1);
+  });
+
+  test("what a note about code or places says is none", () => {
+    for (const text of [
+      "The wifi password is on the fridge.",
+      "The token is in GITHUB_TOKEN_2",
+      "secret: ~/keys/a1",
+      "The token was 2026-12-24",
+      "password: <your password 1>",
+      "token: getToken(1)",
+      "the secret is at 03:59Z",
+      "the token was 0.14.0",
+      "token = secrets.a1.b2",
+      "password: https://vault.example/x1",
+      "GET /login?token=ABCSECRET1",
+      "each secret is base64",
+      "cancelWait(token: UInt64)",
+      "the pin is d534a16b",
+      "Scheduled pwd report (id: a1b2c3d4)",
+      "a PKCS#8 PEM (-----BEGIN PRIVATE KEY-----)",
+    ])
+      expect(secretsIn(text), text).toEqual([]);
+  });
+});
+
+test("secretProblem names the line, not the value, and only what is new", () => {
+  const text = "one\ntwo\npassword: hunter22x";
+  expect(secretProblem(text)).toMatch(/^line 3 /);
+  expect(secretProblem(text)).not.toMatch(/hunter/);
+  expect(secretProblem(text, "password: hunter22x")).toBeUndefined();
+});
+
+test("isAgentFile", () => {
+  for (const path of ["AGENTS.md", "x/NAPKIN.md", "a/b/claude.md"])
+    expect(isAgentFile(path), path).toBe(true);
+  for (const path of ["x/README.md", "MY-AGENTS.md", "AGENTS.md/a.md"])
+    expect(isAgentFile(path), path).toBe(false);
+});
+
+describe("opsProblems", () => {
+  const of = (op: object, summary?: string) =>
+    opsProblems({ version: 1, summary, ops: [op] });
+
+  test("a secret in any text of an op, and never its value in the answer", () => {
+    for (const op of [
+      { op: "append", path: "a.md", text: "x " + KEY },
+      { op: "create", path: "a.md", frontmatter: { key: KEY }, body: "x" },
+      { op: "create", path: "a.md", frontmatter: { password: "hunter22x" } },
+      { op: "replace", path: "a.md", old: "x", new: KEY },
+    ]) {
+      expect(of(op)).toHaveLength(1);
+      expect(of(op).join()).not.toMatch(/ghp_|hunter/);
+    }
+    expect(of({ op: "daily", text: "x" }, KEY)).toHaveLength(1);
+  });
+
+  test("taking one out is fine", () => {
+    expect(
+      of({ op: "replace", path: "a.md", old: KEY, new: "in Bitwarden" }),
+    ).toEqual([]);
+  });
+
+  test("a file agents obey", () => {
+    expect(of({ op: "append", path: "x/AGENTS.md", text: "x" })).toHaveLength(1);
+  });
+
+  test("anything else is no ops", () => {
+    for (const doc of [null, 1, {}, { ops: 1 }])
+      expect(opsProblems(doc)).toEqual([]);
+  });
+});

@@ -10,11 +10,11 @@ const template = readFileSync(
 );
 
 describe("one distill prompt for every host", () => {
-  it("gives the pi CLI the text it had before other hosts shared it, byte for byte", () => {
+  it("gives the pi CLI exactly the text agreed for it", () => {
     const text = promptFor(template, "cli");
     // Change this on purpose only: it is what the CLI's distill is told.
     expect(createHash("sha256").update(text).digest("hex")).toBe(
-      "b39feb5cf3363a7b35a981d95acbaabf7337b6f617e938b658fa0b9dbe008fec",
+      "90d26bc9b524d11897df6d1ae7cf7e9ec4a0f064c7d5518fff5bbbc1e1f4db83",
     );
   });
 
