@@ -268,6 +268,7 @@ import type {
   Statement,
 } from "unbash";
 import { parse } from "unbash";
+import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
 
 /**
  * Reason attached to every refusal. Kept as one sentence because pi shows
@@ -1391,6 +1392,10 @@ function napkinLandReason(
         return "`napkin land " + flag + "` with no value";
       }
       if (inline === undefined) index += 1;
+      // Without the value: a refusal is kept in the session.
+      if (flag === "--summary" && titleHoldsSecret(value)) {
+        return "`napkin land --summary`: " + TITLE_REASON;
+      }
       const shape = landValueReason(flag, value);
       if (shape !== undefined) {
         return "`napkin land " + flag + " " + value + "`: " + shape;

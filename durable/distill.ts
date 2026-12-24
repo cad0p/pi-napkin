@@ -11,7 +11,10 @@
 //
 // PLAIN OBJECTS, NO PACKAGE LEFT TO IMPORT: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-durable.mjs), and the half has no node_modules to import from. What differs per app comes in as App.
-import { opsProblems } from "../extensions/steering/note-rules.ts";
+import {
+  opsProblems,
+  titleHoldsSecret,
+} from "../extensions/steering/note-rules.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
 import {
   describePreviousBoundary,
@@ -58,6 +61,8 @@ type Kept = {
   /** When the agent last answered, and when its last request started: from there the prompt cache counts. */
   ranAt: number;
   activeAt: number;
+  /** The vault's distill.intervalMinutes, as the landing step said it at the last run. */
+  every?: number;
   landed?: { commit: string; through: number };
   /** Whether a person turned the automatic distill off in this chat; one asked for by hand still runs. */
   off?: boolean;
@@ -214,6 +219,15 @@ export function lastRequestAt(entries: readonly Any[], now: number): number {
   return now;
 }
 
+/** When the first request of these entries (oldest first) started; 0 when none of them says. */
+export function firstRequestAt(entries: readonly Any[]): number {
+  for (const entry of entries)
+    for (const one of entry.model ?? [])
+      if (one.role === "assistant" && one.timestamp > 0)
+        return Number(one.timestamp);
+  return 0;
+}
+
 /**
  * Whether there is something to read: a new message of the person (`heard`, 0 for none), and after too many failures
  * in a row one that is newer than the last of them.
@@ -309,7 +323,7 @@ async function landWith(
   }
 }
 
-/** A chat's name as napkin takes a label: one line, no path sign in it, as the pi CLI's session names. */
+/** A chat's name as napkin takes a label: one line, no path sign, no secret: a commit's title holds it. */
 export function labelOf(name: string, id: string): string {
   const plain = name
     .replace(/[^\p{L}\p{N} .,:()_-]+/gu, " ")
@@ -317,7 +331,9 @@ export function labelOf(name: string, id: string): string {
     .replace(/\s+/g, " ")
     .replace(/^[\s-]+|\s+$/g, "")
     .slice(0, 80);
-  return plain === "" ? "chat " + id : plain;
+  return plain === "" || titleHoldsSecret(name) || titleHoldsSecret(plain)
+    ? "chat " + id
+    : plain;
 }
 
 /** Every entry the conversation shows from first on, oldest first (bounded). */
@@ -378,8 +394,12 @@ export function distillExtension(app: App) {
       },
     };
   };
-  /** How long this chat must be quiet, by its own model, and the least time between two runs. */
-  const waitOf = async (runtime: Any, context: Any): Promise<DistillWait> => {
+  /** How long this chat must be quiet, by its own model, and the least and the longest time between two runs. */
+  const waitOf = async (
+    runtime: Any,
+    intervalMinutes: number | undefined,
+    context: Any,
+  ): Promise<DistillWait> => {
     let model: Any;
     try {
       const named = (await runtime.agent(context))?.model;
@@ -387,7 +407,7 @@ export function distillExtension(app: App) {
     } catch (error) {
       app.log("notes: this chat's model is not known: " + String(error));
     }
-    const wait = distillWait({ cwd: "/", model });
+    const wait = distillWait({ cwd: "/", model, intervalMinutes });
     return app.quietMs === undefined ? wait : { ...wait, quietMs: app.quietMs };
   };
   /** The run's own name: its place among the runs that may go at once, and its trailer in the commit. */
@@ -435,9 +455,21 @@ export function distillExtension(app: App) {
             }),
             context,
           );
-        const wait = await waitOf(runtime, context);
+        const wait = await waitOf(runtime, kept.every, context);
+        // The first entries no run has read: a run that failed leaves them unread.
+        const unread = await runtime.entries(
+          { order: "ascending", minEntryId: kept.through + 1 },
+          50,
+          undefined,
+          context,
+        );
         const due = dueAt(
-          { activeAt: kept.activeAt, ranAt: kept.doneAt },
+          {
+            activeAt: kept.activeAt,
+            ranAt: kept.doneAt,
+            triedAt: kept.doneAt,
+            unsavedAt: firstRequestAt(unread.items),
+          },
           wait,
         );
         // Asked for by hand: at once, whatever was said and by whom, as /distill does in the pi CLI.
@@ -501,6 +533,8 @@ export function distillExtension(app: App) {
           ["{{vaultPath}}", app.vaultPath],
         ]);
         return runtime.commit(async (tx: Any) => {
+          const every = Number(check.every);
+          if (every > 0) (await tx.doc(KeptDoc, id)).every = every;
           // While the chat is working the engine waits with the fork, and says where it started.
           const input = {
             name: FORK_NAME,

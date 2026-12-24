@@ -4,6 +4,7 @@ import {
   opsProblems,
   secretProblem,
   secretsIn,
+  titleHoldsSecret,
 } from "./note-rules.ts";
 
 // Every value here is made up.
@@ -16,6 +17,7 @@ describe("secretsIn", () => {
       "The wifi password is Zebra-lamp-42.",
       "password: \u0060hunter22x\u0060",
       "la password è Zebra-lamp-42",
+      "Password for the router: Zebra-lamp-42",
       "- **Password:** \u0060hunter22x\u0060",
     ])
       expect(secretsIn(text), text).toHaveLength(1);
@@ -68,6 +70,35 @@ test("isAgentFile", () => {
     expect(isAgentFile(path), path).toBe(true);
   for (const path of ["x/README.md", "MY-AGENTS.md", "AGENTS.md/a.md"])
     expect(isAgentFile(path), path).toBe(false);
+});
+
+test("titleHoldsSecret: a secret's name and a made-up word, in any order", () => {
+  for (const title of [
+    "wifi password hunter22x",
+    "wifi: hunter22x",
+    "home wifi hunter22x",
+    "password for the router hunter22x",
+    "password for the router in the hall upstairs: hunter22x",
+    "new wifi password (hunter22x)",
+    "hunter22x is the new Wi-Fi password",
+    "router password -> hunter22x",
+    "la password del wifi hunter22x",
+    "passcode of the safe 88b12c",
+    "notes about " + KEY,
+  ])
+    expect(titleHoldsSecret(title), title).toBe(true);
+  for (const title of [
+    "password manager decision",
+    "wifi password moved to Bitwarden",
+    "home wifi: new router, 5 GHz off",
+    "token budget of 200k for PR #6246",
+    "secret scan fixed in 1b04971a",
+    "API key rotation on 2026-12-24 at 10:30",
+    "token refresh in pi 0.14.0",
+    "secrets moved to ~/keys/a1b2",
+    "hunter22x, the new cat",
+  ])
+    expect(titleHoldsSecret(title), title).toBe(false);
 });
 
 describe("opsProblems", () => {

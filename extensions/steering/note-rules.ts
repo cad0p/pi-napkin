@@ -26,12 +26,20 @@ const KEYS: readonly RegExp[] = [
   /\botpauth:\/\/[^\s"'\u0060]*secret=[A-Z2-7]{16,}/gi,
 ];
 
+/** The names people give a secret. */
+const SECRET_NAME =
+  "pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase)";
+
 /**
  * "the wifi password is X", "Password for the router: X", "**Password:** X": at most four plain words between the name
  * and the value. Every repeat has a limit, so that one long odd line can't hold up a session.
  */
-const NAMED =
-  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))[*_\u0060"]{0,4}(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]{0,4}:[*_]{0,4}|[*_]{0,4}\s?=)\s{0,4}["'\u0060*]{0,4}([^\s"'\u0060*,;]{4,200})/giu;
+const NAMED = new RegExp(
+  `\\b(?:${SECRET_NAME})` +
+    /[*_\u0060"]{0,4}(?: [\p{L}'-]+){0,4}?(?: is| was| è|[*_]{0,4}:[*_]{0,4}|[*_]{0,4}\s?=)\s{0,4}["'\u0060*]{0,4}([^\s"'\u0060*,;]{4,200})/u
+      .source,
+  "giu",
+);
 /** What stands there and is none: an address, a path, a variable's name, a placeholder, a date, a time, a version. */
 const NO_VALUE =
   /^(?:[a-z][a-z0-9+.-]*:\/\/|[~./<$({[]|[A-Z][A-Z0-9]*_[A-Z0-9_]*$|\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|v?\d+(?:\.\d+)+$|[*x.…]+$)/;
@@ -106,29 +114,35 @@ export function opsProblems(doc: unknown): string[] {
       ...(secret === undefined ? [] : [secret]),
     ].map((why) => `ops[${at}]: ${why}`);
   });
-  return summaryHoldsSecret(String(summary ?? ""))
-    ? [...problems, `summary: ${SUMMARY_REASON}`]
+  return titleHoldsSecret(String(summary ?? ""))
+    ? [...problems, `summary: ${TITLE_REASON}`]
     : problems;
 }
 
-const SUMMARY_REASON =
+export const TITLE_REASON =
   "it looks like it holds a password or a key. It becomes a commit's title: say what the note is about, without the value";
-const BESIDE =
-  /\b(?:pass(?:word|wort|phrase)|api[ _-]?key|access key|secret|token|recovery (?:code|key|phrase))(?: \p{L}{1,20})? ["'`]?([^\s"'`*,;]{4,200})/giu;
+const TITLE_NAME = new RegExp(`\\b(?:${SECRET_NAME}|passcode|wi-?fi)\\b`, "iu");
+const COMMIT_ID = /^[0-9a-f]{7,40}$/;
 
 /**
- * A summary is a title that stays in the history when the note is corrected, and it is written short: "wifi password X",
- * with nothing between the name and the value. So here a made-up looking word right after such a name is enough.
+ * Whether a commit's title would hold a secret: a run's summary, or a chat's name. A title stays in the history when
+ * the note is corrected, and it is written short, in any order: "home wifi X", "password for the router X". So a
+ * secret's name anywhere and a made-up looking word anywhere are enough; a title refused for nothing is written again.
  */
-function summaryHoldsSecret(summary: string): boolean {
+export function titleHoldsSecret(title: string): boolean {
   return (
-    secretsIn(summary).length > 0 ||
-    [...summary.matchAll(BESIDE)]
-      .map((match) => (match[1] ?? "").replace(/[.:!?)\]]+$/u, ""))
-      .some(
-        (word) =>
-          looksMadeUp(word) && !word.includes("#") && !STAND_IN.test(word),
-      )
+    secretsIn(title).length > 0 ||
+    (TITLE_NAME.test(title) &&
+      title
+        .split(/[\s"'`*,;()]+/u)
+        .map((word) => word.replace(/[.:!?)\]]+$/u, ""))
+        .some(
+          (word) =>
+            looksMadeUp(word) &&
+            !word.includes("#") &&
+            !COMMIT_ID.test(word) &&
+            !STAND_IN.test(word),
+        ))
   );
 }
 

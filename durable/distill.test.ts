@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  firstRequestAt,
   labelOf,
   landed,
   lastRequestAt,
@@ -28,6 +29,14 @@ describe("when a chat is distilled", () => {
     expect(lastRequestAt(entries, 95 * min)).toBe(95 * min);
   });
 
+  it("counts the vault's interval from the first request that no run has read", () => {
+    const at = (timestamp: number) => ({
+      model: [{ role: "user" }, { role: "assistant", timestamp }],
+    });
+    expect(firstRequestAt([{ model: [] }, {}, at(90), at(100)])).toBe(90);
+    expect(firstRequestAt([{ model: [] }])).toBe(0);
+  });
+
   it("tries a save that failed again, never more than an hour apart", () => {
     expect([0, 1, 4, 20].map((late) => lateMs(late) / min)).toEqual([
       5, 10, 60, 60,
@@ -52,6 +61,7 @@ it("names the commit by the chat's name, in what napkin takes as a label", () =>
   expect(labelOf("a/b: `c`\n  d..e", "7")).toBe("a b: c d.e");
   expect(labelOf("--x", "7")).toBe("x");
   expect(labelOf("", "7")).toBe("chat 7");
+  expect(labelOf("home wifi hunter22x", "7")).toBe("chat 7");
 });
 
 it("uses the vault's own distill model, else the chat's", () => {
