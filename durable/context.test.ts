@@ -53,8 +53,9 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   const { initial, phases } = (napkin.tasks[0] as any).definition;
   expect(initial().phase).toBe("notes");
   let inChat: object[] = [];
-  const run = (phase: any) =>
-    phase(
+  let state: any;
+  const run = async (phase: any) => {
+    await phase(
       {},
       {
         conversationId: 7,
@@ -70,11 +71,15 @@ it("brings the overview once per chat, and the sentence once per folder", async 
         conversation: async () => ({
           admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
         }),
-        commit: (change: (tx: unknown) => unknown) => change(tx),
+        commit: async (change: (tx: unknown) => unknown) => {
+          state = await change(tx);
+        },
         now: () => 1,
       },
       {},
     );
+    return state;
+  };
   const entry = (op: string, content: string) => ({
     type: "write",
     entry: {
