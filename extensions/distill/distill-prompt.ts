@@ -28,6 +28,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   describePreviousBoundary,
+  fill,
   type PreviousDistill,
   promptFor,
 } from "../../shared/distill/prompt.ts";
@@ -198,16 +199,7 @@ export function buildDistillPromptFromFile(
     ["{{defaultBranch}}", inputs.defaultBranch],
   ];
 
-  let result = template;
-  for (const [placeholder, value] of substitutions) {
-    // String#replaceAll on each placeholder; values are not regex-special
-    // because they're filesystem paths or branch names. Even if a path
-    // contained a `$` or `\`, replaceAll on a literal string (not regex)
-    // is escape-safe.
-    result = result.replaceAll(placeholder, value);
-  }
-
-  return result;
+  return fill(template, substitutions);
 }
 
 /**
@@ -312,11 +304,7 @@ export function buildDistillOpsPromptFromFile(
     ["{{runLabel}}", inputs.runLabel],
     ["{{throughEntryId}}", inputs.throughEntryId],
   ];
-  let result = promptFor(template, "cli");
-  for (const [placeholder, value] of substitutions) {
-    result = result.replaceAll(placeholder, value);
-  }
-  return result;
+  return fill(promptFor(template, "cli"), substitutions);
 }
 
 /** Read the shipped ops prompt and substitute its placeholders. */

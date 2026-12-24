@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseAnswer, parseResolved } from "./ops";
-import { promptFor } from "./prompt";
+import { describePreviousBoundary, fill, promptFor } from "./prompt";
 
 const template = readFileSync(
   new URL("../../extensions/distill/distill-prompt-ops.md", import.meta.url),
@@ -42,6 +42,17 @@ describe("one distill prompt for every host", () => {
     ])
       expect(shared.some((line) => line.startsWith(start))).toBe(true);
   });
+});
+
+it("puts a value in as it is, also one that holds replaceAll's own signs", () => {
+  const boundary = describePreviousBoundary({
+    commit: "abc",
+    through: "e1",
+    anchor: { userMessage: "sed 's/$&/$$/' costs $' and $`" },
+  });
+  expect(fill("a {{x}} b {{x}}", [["{{x}}", boundary]])).toBe(
+    `a ${boundary} b ${boundary}`,
+  );
 });
 
 describe("the ops in an answer", () => {

@@ -14,6 +14,7 @@
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
 import {
   describePreviousBoundary,
+  fill,
   type PreviousDistill,
   promptFor,
 } from "../shared/distill/prompt.ts";
@@ -350,13 +351,14 @@ export function distillExtension(app: App) {
         if (now < due) return sleep(due);
         const fresh = await read(runtime, kept.through + 1, context);
         if (!fresh.some(app.person)) return runtime.commit(() => DONE, context);
-        const prompt = promptFor(app.template, "chat")
-          .replaceAll(
+        const prompt = fill(promptFor(app.template, "chat"), [
+          [
             "{{previousBoundary}}",
             describePreviousBoundary(await previous(runtime, kept, context)),
-          )
-          .replaceAll("{{tools}}", app.tools)
-          .replaceAll("{{vaultPath}}", app.vaultPath);
+          ],
+          ["{{tools}}", app.tools],
+          ["{{vaultPath}}", app.vaultPath],
+        ]);
         return runtime.commit(async (tx: Any) => {
           // While a run is under way the engine waits with the fork, and says where it started.
           const input = {

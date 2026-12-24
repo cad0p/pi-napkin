@@ -20,6 +20,20 @@ export function promptFor(template: string, host: PromptHost): string {
     );
 }
 
+/**
+ * The template with each placeholder's value in it, in this order. A value goes in as it is: replaceAll reads `$&`,
+ * `$'` and `$$` in a plain replacement as its own syntax, and a quoted user message can hold them.
+ */
+export function fill(
+  template: string,
+  values: readonly (readonly [placeholder: string, value: string])[],
+): string {
+  return values.reduce(
+    (text, [placeholder, value]) => text.replaceAll(placeholder, () => value),
+    template,
+  );
+}
+
 /** The conversation-visible facts about one boundary entry (issue #195). */
 export interface BoundaryAnchorInput {
   /** The entry's `timestamp`, as the host wrote it (ISO 8601). */
