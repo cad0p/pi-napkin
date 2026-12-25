@@ -1,5 +1,10 @@
 import { expect, it } from "vitest";
-import { contextExtension } from "./context";
+import {
+  contextExtension,
+  ELSEWHERE_LINE,
+  errorLine,
+  FAILED_LINE,
+} from "./context";
 
 /** A machine whose context-tool answers from `answers`, by op. */
 const machine = (answers: Record<string, object>, asked: string[]) => ({
@@ -264,6 +269,89 @@ it("tries a failed overview again, and gives up after four times", async () => {
   expect(doc.by).toBe("7");
   expect((await run(4)).status).toBe("terminal");
   expect(doc).toEqual({});
+});
+
+it("names a crash by its error, not by node's last line", () => {
+  expect(
+    errorLine(
+      "node:internal/modules/cjs/loader:1607\n  throw err;\n\nError: Cannot find module '/x/context-tool.mjs'\n    at Module._load (node:internal)\n  code: 'MODULE_NOT_FOUND',\n}\n\nNode.js v22.23.3\n",
+    ),
+  ).toBe("Error: Cannot find module '/x/context-tool.mjs'");
+  expect(errorLine("no vault here\n")).toBe("no vault here");
+  expect(errorLine("")).toBeUndefined();
+});
+
+it("says once in the chat that its notes didn't come", async () => {
+  const { tx } = store();
+  const told: string[] = [];
+  const written: any[] = [];
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+    told: (_id, line) => told.push(line),
+  });
+  for (const failed of [0, 1, 2, 3, 4])
+    await (napkin.tasks[0] as any).definition.phases.notes(
+      { state: { checkpoint: { phase: "notes", failed } } },
+      {
+        conversationId: 7,
+        taskId: 3,
+        entries: async () => ({ items: [] }),
+        env: async () => machine({ notes: { error: "gone" } }, []),
+        conversation: async () => ({
+          admit: async (_tx: unknown, one: unknown) => written.push(one),
+        }),
+        commit: (change: (tx: unknown) => unknown) => change(tx),
+        now: () => 0,
+      },
+      {},
+    );
+  expect(told).toEqual([FAILED_LINE]);
+  expect(written.length).toBe(1);
+  expect(written[0].entry.data.reason).toBe("gone");
+  expect(written[0].entry.model).toBeUndefined();
+});
+
+it("promises no later try to a chat that can't have its notes", async () => {
+  const { tx } = store();
+  const say = async (env: unknown, broken?: Error) => {
+    const told: string[] = [];
+    const napkin = contextExtension({
+      name: "pc.napkin",
+      command: () => ["tool"],
+      tools: declared,
+      commit: () => undefined,
+      log: () => {},
+      told: (_id, line) => told.push(line),
+    });
+    await (napkin.tasks[0] as any).definition.phases.notes(
+      { state: { checkpoint: { phase: "notes", failed: 1 } } },
+      {
+        conversationId: 7,
+        taskId: 3,
+        entries: async () => ({ items: [] }),
+        env: async () => {
+          if (broken !== undefined) throw broken;
+          return env;
+        },
+        conversation: async () => ({ admit: async () => {} }),
+        commit: (change: (tx: unknown) => unknown) => change(tx),
+        now: () => 0,
+      },
+      {},
+    );
+    return told;
+  };
+  // Another machine, over ssh: the shell there doesn't know the command.
+  expect(
+    await say({ exec: async () => ({ value: { exitCode: 127 } }) }),
+  ).toEqual([ELSEWHERE_LINE]);
+  expect(await say(undefined)).toEqual([]);
+  // A machine that can't be reached is a failure like any other.
+  expect(await say(undefined, new Error("zone down"))).toEqual([FAILED_LINE]);
 });
 
 it("leaves the sentence as the chat has it while there is no answer", async () => {
