@@ -71,28 +71,32 @@ export default defineFacet((host, worker) => {
     held = one === undefined ? undefined : String(one.thing);
     return {};
   });
-  /** Pi Roam's own answer, asked again at each call: the thing's method is refused in a chat it does not come down to. */
-  const may = async (context: unknown): Promise<boolean> => {
-    const thing = held;
-    if (thing === undefined) return false;
-    return await chord(
-      async (ctx) =>
-        (await getThingWith(NotesKind, thing as never, "use", ctx)).mayUse(
-          {},
-          ctx as never,
-        ),
-      context as never,
-    ).catch(() => false);
+  /** Asks the thing as this chat's worker: refused in a chat it does not come down to. A press comes with a context of
+   *  its own, which doesn't carry the worker. */
+  type Asking = <T>(ask: (ctx: any) => Promise<T>) => Promise<T>;
+  const inTask =
+    (context: unknown): Asking =>
+    (ask) =>
+      chord(ask, context as never);
+  const inPress =
+    (host: { root: any }, ctx: unknown): Asking =>
+    (ask) =>
+      host.root(ask, ctx);
+  const notes = (ctx: any) =>
+    getThingWith(NotesKind, held as never, "use", ctx);
+  const may = async (asking: Asking): Promise<boolean> => {
+    if (!holding()) return false;
+    try {
+      return await asking(async (ctx) => (await notes(ctx)).mayUse({}, ctx));
+    } catch (error) {
+      console.log("pc.distill: the notes can't be asked for: " + String(error));
+      return false;
+    }
   };
   /** Whether `person` is the owner, or with nobody named: whether the owner is alone here. Throws when that can't be read. */
-  const isOwner = async (person: string, context: unknown): Promise<boolean> =>
-    chord(
-      async (ctx) =>
-        (await getThingWith(NotesKind, held as never, "use", ctx)).isOwner(
-          person === "" ? {} : { person },
-          ctx as never,
-        ),
-      context as never,
+  const isOwner = (person: string, asking: Asking): Promise<boolean> =>
+    asking(async (ctx) =>
+      (await notes(ctx)).isOwner(person === "" ? {} : { person }, ctx),
     );
   /** What the journal was told already: once per chat and reason. */
   const told = new Set<string>();
@@ -101,6 +105,7 @@ export default defineFacet((host, worker) => {
     conversation: unknown,
     store: unknown,
     context: unknown,
+    asking = inTask(context),
   ): Promise<{ why: string; lasting: boolean } | undefined> => {
     // Not lasting: Pi Roam says it again whenever it changes, and right after a start it may not have said it yet.
     if (!holding())
@@ -108,7 +113,7 @@ export default defineFacet((host, worker) => {
     let why: string | undefined;
     try {
       for (const person of await beganBy(store, conversation, context)) {
-        if (await isOwner(person, context)) continue;
+        if (await isOwner(person, asking)) continue;
         if (person !== "") return { why: "a member began it", lasting: true };
         why =
           "a timer or another chat's agent began it, and other people are here";
@@ -164,9 +169,11 @@ export default defineFacet((host, worker) => {
     DistillControl,
     ({ conversation }, _principal, _admitted, self) => {
       const harness = self.registry(SessionHarness);
+      const worked = self.registry(WorkerRuntime);
       const ask = async (what: "run" | "auto", typed: string, ctx: any) => {
         // The notes are the owner's, and this chat is not theirs: the press is refused in words, and nothing is started.
-        if (!(await may(ctx))) throw new Error(NOT_THE_NOTES);
+        const asking = inPress(worked.value.host, ctx);
+        if (!(await may(asking))) throw new Error(NOT_THE_NOTES);
         const open = harness.value;
         if (open === undefined || byHand === undefined)
           throw new Error("The chat is still starting. Try again in a moment.");
@@ -175,7 +182,7 @@ export default defineFacet((host, worker) => {
           ctx,
         );
         if (chat === undefined) throw new Error("This chat is gone.");
-        if ((await notTheirs(chat.id, open.durable, ctx)) !== undefined)
+        if ((await notTheirs(chat.id, open.durable, ctx, asking)) !== undefined)
           throw new Error(NOT_BEGUN);
         const act = byHand[what];
         return open.durable.commit((tx) => act(tx, chat, typed), ctx);
