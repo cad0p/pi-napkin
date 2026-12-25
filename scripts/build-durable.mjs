@@ -34,6 +34,7 @@ await build({
 for (const file of [
   "plugin.ts",
   "contract.ts",
+  "began.ts",
   "worker.ts",
   "server.ts",
   "web.tsx",
