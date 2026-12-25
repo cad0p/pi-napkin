@@ -1,4 +1,10 @@
 // What a chat's page asks of the distill on the session's worker: the CLI's /distill and /distill-auto-this-session.
+//
+// WHOSE NOTES: the vault's. The distill writes into the person's own docs, and a piercloud's members share one home
+// folder and one vault, so a member's chat that distilled would write into the OWNER's notes without anybody pressing.
+// The permission is a THING of Pi's own (NotesKind): one seed at Global, no make, and pc.host lets into a member's
+// project only the kinds on its list (pc-tenant's pc-host/sign-in.ts, FOR_MEMBERS), where this is not. A chat the
+// thing does not come down to gets no distill at all (worker.ts).
 import {
   bool,
   method,
@@ -6,9 +12,27 @@ import {
   Session,
   SessionId,
   str,
+  viewer,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
-import { distillPlugin } from "./plugin.ts";
+import { distillPlugin, messages } from "./plugin.ts";
+
+/** WHOSE CHAT THIS IS, by Pi Roam's own answer: the seed comes down to the owner's chats alone. Asked per call, never
+ *  taken from the model's word or from a name a frame carries. */
+export const NotesKind = distillPlugin.thing("notes", {
+  version: 1,
+  // No `make`: only the seed below exists, so nobody makes one in a project of their own.
+  input: obj({}),
+  seed: { name: "Your notes", input: {} },
+  ticks: {
+    use: {
+      label: messages.message("tickUse"),
+      gives: ["mayUse"],
+      atLeast: viewer,
+    },
+  },
+  methods: { mayUse: method(obj({}), bool()) },
+});
 
 export const DistillControl = distillPlugin.remote("control", {
   version: 1,

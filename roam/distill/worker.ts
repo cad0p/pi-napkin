@@ -1,22 +1,81 @@
 // Distill in Pi Roam: what durable/distill.ts asks of an app, spelled for this one. The fork is the
 // subagent engine's (@cad0p/pi-subagents-tintinweb, pc.subagents), so a chat lists it with its helpers.
+//
+// ONLY IN THE OWNER'S CHATS (contract.ts). The notes are the vault's and a piercloud's members share one home folder,
+// so a member's chat that distilled would write into the owner's notes with nobody pressing: the CLI's automatic
+// distill is ON in a chat until somebody turns it off. Every path that could start a run is therefore asked first: the
+// two hooks that arm a run, and the two commands a person presses. Asked of Pi Roam, never of a word in a frame.
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
 import { conversationId } from "@earendil-works/pi-roam/v1/harness";
 import {
   admitBySessionAccess,
+  chord,
   WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
 import {
+  getThingWith,
   HarnessPlugins,
   SessionHarness,
+  thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { DistillControl } from "./contract.ts";
+import { DistillControl, NotesKind } from "./contract.ts";
 import { distill } from "./distill.js";
 import { distillPlugin } from "./plugin.ts";
 
 const env = (name: string): string => process.env[name] ?? "";
 
-export default defineFacet((host) => {
+/** Said to the person who presses it in a chat that is not the owner's. Plain, and true of what happened: nothing. */
+const NOT_THE_NOTES =
+  "This chat is not the owner's, and the notes are theirs, so nothing was saved.";
+
+/** The extension's own shape, as much of it as the gate below reads: hooks whose handlers schedule tasks. */
+type Hooked = {
+  hooks?: readonly {
+    handlers?: Record<string, (...args: any[]) => unknown>;
+  }[];
+  [key: string]: unknown;
+};
+
+/** DROPS WHAT A CHAT THAT DOES NOT HAVE THE NOTES WOULD START. A hook that answers undefined schedules nothing, so no
+ *  arm, no fork and no land ever run there; a hook of the owner's chat is called exactly as it was and stays sync. */
+function ownerOnlyHooks(extension: Hooked, may: () => boolean): Hooked {
+  return {
+    ...extension,
+    hooks: (extension.hooks ?? []).map((hook) => ({
+      ...hook,
+      handlers: Object.fromEntries(
+        Object.entries(hook.handlers ?? {}).map(([name, run]) => [
+          name,
+          (...args: unknown[]) => (may() ? run(...args) : undefined),
+        ]),
+      ),
+    })),
+  };
+}
+
+export default defineFacet((host, worker) => {
+  /** The notes as this chat has them, or none. Pi Roam says so again whenever that changes, and refuses it anyway. */
+  let held: string | undefined;
+  thingHarness(worker, NotesKind, (things) => {
+    const one = things.at(-1);
+    held = one === undefined ? undefined : String(one.thing);
+    return {};
+  });
+  /** Pi Roam's own answer, asked again at each call: the thing's method is refused in a chat it does not come down to. */
+  const may = async (context: unknown): Promise<boolean> => {
+    const thing = held;
+    if (thing === undefined) return false;
+    return await chord(
+      async (ctx) =>
+        (await getThingWith(NotesKind, thing as never, "use", ctx)).mayUse(
+          {},
+          ctx as never,
+        ),
+      context as never,
+    ).catch(() => false);
+  };
+  /** The same question, asked where nothing can be awaited (a hook's handler, which must answer now). */
+  const holding = () => held !== undefined;
   /** The commands by hand, over the extension the harness was given. */
   let byHand:
     | Record<
@@ -48,13 +107,17 @@ export default defineFacet((host) => {
       log: (message: string) => console.log("pc.distill: " + message),
     });
     byHand = extension.byHand;
-    self.contribute(HarnessPlugins, [extension as never]);
+    self.contribute(HarnessPlugins, [
+      ownerOnlyHooks(extension as never, holding) as never,
+    ]);
   });
   host.serve(
     DistillControl,
     ({ conversation }, _principal, _admitted, self) => {
       const harness = self.registry(SessionHarness);
       const ask = async (what: "run" | "auto", typed: string, ctx: any) => {
+        // The notes are the owner's, and this chat is not theirs: the press is refused in words, and nothing is started.
+        if (!(await may(ctx))) throw new Error(NOT_THE_NOTES);
         const open = harness.value;
         if (open === undefined || byHand === undefined)
           throw new Error("The chat is still starting. Try again in a moment.");

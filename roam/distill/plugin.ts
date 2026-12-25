@@ -6,6 +6,7 @@ export const distillPlugin = plugin("pc.distill");
 export const messages = distillPlugin.messages({
   en: {
     run: "Distill: save to your notes now",
+    tickUse: "Save to your notes",
     toggle: "Distill: turn saving by itself off or on in this chat",
   },
 });
