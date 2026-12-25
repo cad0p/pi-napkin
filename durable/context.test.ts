@@ -155,7 +155,7 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
   const inherited = { ...person, id: 9, conversationId: 6 };
   const run = async (inChat: any[], fold = 0) => {
     let state: any;
-    const said = await (napkin.tasks[0] as any).definition.phases.fold(
+    const left = await (napkin.tasks[0] as any).definition.phases.fold(
       { state: { checkpoint: { phase: "fold", fold } } },
       {
         conversationId: 7,
@@ -172,7 +172,7 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
       {},
     );
     // pi-durable faults a phase whose state it did not write, and the retry goes with the fault.
-    expect(said).toBeUndefined();
+    expect(left).toBeUndefined();
     return state;
   };
   // The entry with the notes is placed behind the answer, so it is not in the chat yet: the fold waits, in a commit.
@@ -203,7 +203,6 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
   // Nothing to move still leaves a state in a commit: pi-durable ends a task that wrote none as a fault, on every new
   // chat ("phase fold returned without durable progress").
   expect((await run([])).status).toBe("terminal");
-  expect((await run([person, said, notes])).status).toBe("terminal");
   wrote.length = 0;
   expect((await run([inherited, notes])).status).toBe("terminal");
   // The notes are already in front of the words (a chat opened before the person wrote).

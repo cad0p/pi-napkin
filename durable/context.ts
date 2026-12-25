@@ -345,18 +345,20 @@ export function contextExtension(app: App) {
           if (found.kind === "waiting") {
             // The entry that carries the notes is placed at the end of a run, because a write that changes what the model
             // sees waits while the chat works. A run can take an hour: the wait is the chat going idle, not a clock.
-            const chat = await runtime.conversation(
+            const idle = await runtime.conversation(
               runtime.conversationId,
               context,
             );
-            await chat?.waitForIdle(context);
+            await idle?.waitForIdle(context);
             found = await standing(runtime, context);
           }
           const move = found.kind === "move" ? found : undefined;
-          const tried: number = task.state.checkpoint.fold ?? 0;
+          const waiting = found.kind === "waiting";
+          // The try's number is the task's own, asked for only where it is used: a chat with nothing to move reads none.
+          const tried: number = waiting ? (task.state.checkpoint.fold ?? 0) : 0;
           // The placement is queued at that boundary: a second more while it is not in the chat, and then the chat keeps
           // the order it had, as an app that refused the write never places it.
-          const again = found.kind === "waiting" && tried < FOLD_TRIES;
+          const again = waiting && tried < FOLD_TRIES;
           const chat =
             move === undefined
               ? undefined
