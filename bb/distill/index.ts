@@ -27,6 +27,7 @@ type Host = {
             id: number,
             context: unknown,
           ): Promise<unknown>;
+          commit(change: unknown, context: unknown): Promise<unknown>;
         }
       | undefined;
     readonly context: unknown;
@@ -40,10 +41,11 @@ const TYPED = ["pi.user", "pc.memberframe.input", "pc.steer"];
 const SHARED =
   "Chats here aren't saved to your notes while other people are on your piercloud. Pi Roam still saves yours.";
 const UNKNOWN =
-  "Chats here aren't saved to your notes, because it could not be read whether other people are on your piercloud. Pi Roam still saves yours.";
+  "Chats here aren't saved to your notes just now, because it could not be read whether other people are on your piercloud. Pi Roam still saves yours.";
 
-/** Whether the owner is alone on this piercloud: a yes or a no from the slice's person helper (pc-person), never the list. */
-function alone(): Promise<boolean> {
+/** Whether the owner is alone on this piercloud, and since when nobody came or went: from the slice's person helper
+ * (pc-person), which never says who. */
+function alone(): Promise<{ alone: boolean; since?: number }> {
   return new Promise((resolve, reject) => {
     const asked = request(
       {
@@ -51,7 +53,8 @@ function alone(): Promise<boolean> {
         socketPath:
           process.env.PC_AGENT_PERSON_SOCKET || "/run/pc-person/person.sock",
         path: "/person/alone",
-        timeout: 5000,
+        // A chat's first request waits for this.
+        timeout: 2000,
       },
       (answer) => {
         let text = "";
@@ -62,8 +65,8 @@ function alone(): Promise<boolean> {
         answer.on("error", reject);
         answer.on("end", () => {
           try {
-            const said = JSON.parse(text).alone;
-            if (answer.statusCode === 200 && typeof said === "boolean")
+            const said = JSON.parse(text);
+            if (answer.statusCode === 200 && typeof said.alone === "boolean")
               resolve(said);
             else reject(new Error(`it answered ${answer.statusCode}`));
           } catch (error) {
@@ -114,25 +117,19 @@ export default function factory(host: Host) {
     `${process.env.PC_PERSON_HOME || host.home}/docs`;
   const said = new Set<string>();
   const others = async () => {
-    let why = UNKNOWN;
-    // The mark is for good, so a helper that is just being restarted is asked again first.
-    for (const wait of [0, 1000, 3000]) {
-      await new Promise((resolve) => setTimeout(resolve, wait));
-      try {
-        if (await alone()) return undefined;
-        why = SHARED;
-        break;
-      } catch (error) {
-        if (wait === 3000)
-          host.log(`pc.distill: the person helper: ${String(error)}`);
-      }
+    let why = SHARED;
+    let fault = "";
+    try {
+      const now = await alone();
+      if (now.alone) return { since: now.since };
+    } catch (error) {
+      why = UNKNOWN;
+      fault = ` (${String(error)})`;
     }
-    if (!said.has(why)) host.log(`pc.distill: ${why}`);
+    if (!said.has(why)) host.log(`pc.distill: ${why}${fault}`);
     said.add(why);
-    return {
-      why: why === SHARED ? "other people are here" : "who is here is unknown",
-      lasting: true,
-    };
+    // Not read is no reason to keep a chat out for good: it is asked again.
+    return { why: "other people are here", lasting: why === SHARED };
   };
   const { byHand: _byHand, ...extension } = distill({
     name: "pc.distill",
@@ -146,6 +143,13 @@ export default function factory(host: Host) {
     quietMs: Number(process.env.PC_NOTES_QUIET_MS) || undefined,
     person: (entry: { kind?: unknown }) => TYPED.includes(String(entry?.kind)),
     others,
+    // In the service's own context: a message somebody stops at once is asked about all the same.
+    store: () => ({
+      snapshot: (doc: unknown, id: unknown) =>
+        host.harness.open()?.snapshot(doc, Number(id), host.harness.context),
+      commit: (change: unknown) =>
+        host.harness.open()?.commit(change, host.harness.context),
+    }),
     // An agent's first message is stored like a person's; the pi CLI writes no notes from an agent's chat either.
     helper: async (conversation: unknown) => {
       const kept = (await host.harness

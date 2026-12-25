@@ -50,11 +50,16 @@ export type App = {
   /** Whether a person wrote this entry. */
   person(entry: Any): boolean;
   /**
-   * Whether somebody besides the owner may have written in this chat, as far as the app can tell; undefined when nobody
-   * can have. The notes are the owner's, so such a chat isn't saved: asked after each run, before the fork and before
-   * the save. `lasting`: the app can't tell later who wrote what, so the chat stays out of the notes for good.
+   * Whether somebody besides the owner may write in this chat just now: `why` it isn't the owner's alone, or `since` when
+   * it is. The notes are the owner's, so such a chat isn't saved: asked after each run, before the fork and before the
+   * save. `lasting`: the app can't tell later who wrote what, so the chat stays out of the notes for good. Without it the
+   * app only can't say so now, and is asked again.
    */
-  others?(): Promise<{ why: string; lasting: boolean } | undefined>;
+  others?(): Promise<
+    { why?: string; lasting?: boolean; since?: number } | undefined
+  >;
+  /** The chats' store, for an app that has to be asked before a run's first request too: one that fails has no end here. */
+  store?(): Any;
   /** Whether this chat is a helper's, for an app whose helpers' chats have no owner in the store (bb). */
   helper?(conversationId: unknown): Promise<boolean>;
   /** The chat's name and address, for the notes. */
@@ -79,6 +84,8 @@ type Kept = {
   off?: boolean;
   /** Somebody besides the owner may have written here: never saved, also after they left. A fork takes it along. */
   others?: boolean;
+  /** Somebody wrote here when the app couldn't say whether the owner is alone: the first time, until it can. */
+  unsure?: number;
   /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
   failed?: string;
   /** Runs in a row that saved nothing though they should have, and the person's newest message at the last of them. */
@@ -511,20 +518,47 @@ export function distillExtension(app: App) {
   };
   /** Whether this chat must stay out of the notes: just now, or for good because it may hold somebody else's words. */
   const barred = async (
-    runtime: Any,
+    store: Any,
     context: Any,
+    id: unknown = store.conversationId,
+    /** When the message was written that a request is about to carry. */
+    written?: number,
   ): Promise<"now" | "ever" | undefined> => {
-    const id = runtime.conversationId;
-    const kept: Kept | undefined = await runtime.snapshot(KeptDoc, id, context);
+    const kept: Kept | undefined = await store.snapshot(KeptDoc, id, context);
     if (kept?.others === true) return "ever";
-    const others = await app.others?.();
-    if (others === undefined) return undefined;
-    if (!others.lasting) return "now";
-    await runtime.commit(async (tx: Any) => {
-      (await tx.doc(KeptDoc, id)).others = true;
-      return undefined;
-    }, context);
-    app.log("notes: chat " + String(id) + " stays out of them: " + others.why);
+    const { why, lasting, since } = (await app.others?.()) ?? {};
+    const set = (change: (doc: Any) => void) =>
+      store.commit(async (tx: Any) => {
+        change(await tx.doc(KeptDoc, id));
+        return undefined;
+      }, context);
+    const unsure = kept?.unsure;
+    if (why !== undefined && lasting !== true) {
+      if (written !== undefined && unsure === undefined)
+        await set((doc) => {
+          doc.unsure = written;
+        });
+      return "now";
+    }
+    if (why === undefined) {
+      if (unsure === undefined) return undefined;
+      // Alone now, and nobody came or went since that message: then it was the owner's too.
+      if (since !== undefined && since < unsure) {
+        await set((doc) => {
+          delete doc.unsure;
+        });
+        return undefined;
+      }
+    }
+    await set((doc) => {
+      doc.others = true;
+    });
+    app.log(
+      "notes: chat " +
+        String(id) +
+        " stays out of them: " +
+        (why ?? "somebody else may have written in it"),
+    );
     return "ever";
   };
   /** The run's own name: its place among the runs that may go at once, and its trailer in the commit. */
@@ -1237,7 +1271,7 @@ export function distillExtension(app: App) {
           if (
             !person ||
             (await app.helper?.(id)) === true ||
-            (await barred(runtime, context)) !== undefined
+            (await barred(runtime, context)) === "ever"
           )
             return runtime.commit(() => ARMED, context);
           return runtime.commit(async (tx: Any) => {
@@ -1269,6 +1303,35 @@ export function distillExtension(app: App) {
       {
         task: GENERATION,
         handlers: {
+          // A run that fails or is stopped has no afterRun, and its message stays in the chat.
+          ...(app.store === undefined
+            ? {}
+            : {
+                beforeRequest: async (
+                  { messages }: Any,
+                  api: Any,
+                  context: Any,
+                ) => {
+                  const last = (role: string) =>
+                    messages.findLastIndex((one: Any) => one.role === role);
+                  const at = last("user");
+                  if (at < last("assistant")) return;
+                  const written = Number(messages[at]?.timestamp) || Date.now();
+                  const id = api.conversationId;
+                  // Never a reason for the chat to stop. The end of the run asks once more.
+                  try {
+                    if ((await app.helper?.(id)) !== true)
+                      await barred(app.store?.(), context, id, written);
+                  } catch (error) {
+                    app.log(
+                      "notes: chat " +
+                        String(id) +
+                        ": who writes was not asked: " +
+                        String(error),
+                    );
+                  }
+                },
+              }),
           afterRun: () => ({ tasks: [{ task: Arm, input: {} }] }),
           // The chat waits for the task, which is one short commit; hence not after every round.
           afterTools: (_answer: Any, _results: Any, api: Any) => {
