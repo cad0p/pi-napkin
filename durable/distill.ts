@@ -49,6 +49,14 @@ export type App = {
   readonly allow: readonly string[];
   /** Whether a person wrote this entry. */
   person(entry: Any): boolean;
+  /**
+   * Whether somebody besides the owner may have written in this chat, as far as the app can tell; undefined when nobody
+   * can have. The notes are the owner's, so such a chat isn't saved: asked after each run, before the fork and before
+   * the save. `lasting`: the app can't tell later who wrote what, so the chat stays out of the notes for good.
+   */
+  others?(): Promise<{ why: string; lasting: boolean } | undefined>;
+  /** Whether this chat is a helper's, for an app whose helpers' chats have no owner in the store (bb). */
+  helper?(conversationId: unknown): Promise<boolean>;
   /** The chat's name and address, for the notes. */
   chat(conversationId: unknown): { readonly name: string; readonly id: string };
   /** After a line about the notes is in the chat, for an app that shows its lines in a way of its own (bb). */
@@ -69,6 +77,8 @@ type Kept = {
   landed?: { commit: string; through: number };
   /** Whether a person turned the automatic distill off in this chat; one asked for by hand still runs. */
   off?: boolean;
+  /** Somebody besides the owner may have written here: never saved, also after they left. A fork takes it along. */
+  others?: boolean;
   /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
   failed?: string;
   /** Runs in a row that saved nothing though they should have, and the person's newest message at the last of them. */
@@ -95,7 +105,7 @@ type Run = {
   miss?: Any;
 };
 type State =
-  | { phase: "wait" }
+  | { phase: "wait"; held?: number }
   | (Run & { phase: "ask"; problems: string[] })
   | (Run & { phase: "merge"; ops: string; id: string; conflicts: string })
   | (Run & {
@@ -112,6 +122,8 @@ type State =
       /** Times somebody was writing, and times it could not be saved at all. */
       tries: number;
       late: number;
+      /** Times the chat could not be saved because it may not be the owner's just now. */
+      held?: number;
     })
   | (Run & { phase: "end"; saved: Any; keep: boolean; failed?: string });
 
@@ -142,6 +154,8 @@ const BUSY_MS = 60_000;
 const BUSY_TRIES = 30;
 /** The same for a save without a note of this chat: the next save carries those edits anyway. */
 const CARRY_TRIES = 3;
+/** How often a chat that isn't the owner's just now is asked about again: after a restart the app may not know yet. */
+const HELD_TRIES = 5;
 const ROUNDS = 3;
 /** A save that fails is tried again after 5, 10, 20, 40 and then every 60 minutes, for a day. */
 const LATE_TRIES = 26;
@@ -495,6 +509,24 @@ export function distillExtension(app: App) {
     const wait = distillWait({ cwd: "/", model, intervalMinutes });
     return app.quietMs === undefined ? wait : { ...wait, quietMs: app.quietMs };
   };
+  /** Whether this chat must stay out of the notes: just now, or for good because it may hold somebody else's words. */
+  const barred = async (
+    runtime: Any,
+    context: Any,
+  ): Promise<"now" | "ever" | undefined> => {
+    const id = runtime.conversationId;
+    const kept: Kept | undefined = await runtime.snapshot(KeptDoc, id, context);
+    if (kept?.others === true) return "ever";
+    const others = await app.others?.();
+    if (others === undefined) return undefined;
+    if (!others.lasting) return "now";
+    await runtime.commit(async (tx: Any) => {
+      (await tx.doc(KeptDoc, id)).others = true;
+      return undefined;
+    }, context);
+    app.log("notes: chat " + String(id) + " stays out of them: " + others.why);
+    return "ever";
+  };
   /** The run's own name: its place among the runs that may go at once, and its trailer in the commit. */
   const idOf = (runtime: Any): string =>
     runName(
@@ -579,6 +611,19 @@ export function distillExtension(app: App) {
         const latest = latestAt(times, wait);
         if (!asked && working && now < latest)
           return sleep(Math.min(latest, now + BUSY_MS));
+        const bar = await barred(runtime, context);
+        const held = Number(task.state.checkpoint.held ?? 0) + 1;
+        if (bar === "ever" || (bar === "now" && held > HELD_TRIES))
+          return runtime.commit(() => DONE, context);
+        if (bar === "now")
+          return runtime.commit(
+            () => ({
+              status: "sleeping",
+              until: now + BUSY_MS,
+              checkpoint: { phase: "wait", held },
+            }),
+            context,
+          );
         const fresh = await read(runtime, kept.through + 1, context);
         // The fork starts before a round whose calls have no result, so that round alone is nothing to read: not yet in
         // a chat that works, never in one whose answer was cut off there.
@@ -794,9 +839,24 @@ export function distillExtension(app: App) {
           resolved,
           tries,
           late,
+          held = 0,
           ...one
         } = task.state.checkpoint;
         const id = runtime.conversationId;
+        // Asked once more: somebody may have come in, or written here, while the notes were being made.
+        const bar = await barred(runtime, context);
+        if (bar !== undefined)
+          return runtime.commit(
+            () =>
+              bar === "now" && held < HELD_TRIES
+                ? {
+                    status: "sleeping",
+                    until: runtime.now() + BUSY_MS,
+                    checkpoint: { ...task.state.checkpoint, held: held + 1 },
+                  }
+                : go({ ...one, phase: "end", saved: null, keep: false }),
+            context,
+          );
         const about = app.chat(id);
         const env = await runtime.env(context);
         const none = JSON.parse(ops).ops.length === 0;
@@ -1166,11 +1226,21 @@ export function distillExtension(app: App) {
       version: 1,
       initial: () => ({ phase: "arm" }),
       phases: {
-        arm: (_task: Any, runtime: Any, context: Any) =>
-          runtime.commit(async (tx: Any) => {
-            const id = runtime.conversationId;
-            // A subagent's chat, and the forks made here, have an owner.
-            if ((await tx.conversation(id))?.owner !== undefined) return ARMED;
+        arm: async (_task: Any, runtime: Any, context: Any) => {
+          const id = runtime.conversationId;
+          // A subagent's chat, and the forks made here, have an owner.
+          let person = false;
+          await runtime.commit(async (tx: Any) => {
+            person = (await tx.conversation(id))?.owner === undefined;
+            return undefined;
+          }, context);
+          if (
+            !person ||
+            (await app.helper?.(id)) === true ||
+            (await barred(runtime, context)) !== undefined
+          )
+            return runtime.commit(() => ARMED, context);
+          return runtime.commit(async (tx: Any) => {
             const kept = await tx.doc(KeptDoc, id);
             const now = runtime.now();
             const newest = await tx.scanEntries(
@@ -1181,7 +1251,8 @@ export function distillExtension(app: App) {
             kept.activeAt = lastRequestAt(newest.items, now);
             if ((await alive(tx, id)).length === 0) await start(tx, id, {});
             return ARMED;
-          }, context),
+          }, context);
+        },
       },
       abort: definition.abort,
     },

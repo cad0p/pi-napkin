@@ -4,7 +4,8 @@
 // ONLY IN THE OWNER'S CHATS (contract.ts). The notes are the vault's and a piercloud's members share one home folder,
 // so a member's chat that distilled would write into the owner's notes with nobody pressing: the CLI's automatic
 // distill is ON in a chat until somebody turns it off. Every path that could start a run is therefore asked first: the
-// two hooks that arm a run, and the two commands a person presses. Asked of Pi Roam, never of a word in a frame.
+// two hooks that arm a run, and the two commands a person presses. A run under way asks again before it reads the chat
+// and before it saves (durable/distill.ts, others), as in bb. Asked of Pi Roam, never of a word in a frame.
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
 import { conversationId } from "@earendil-works/pi-roam/v1/harness";
 import {
@@ -98,6 +99,11 @@ export default defineFacet((host, worker) => {
       ],
       quietMs: Number(env("PC_NOTES_QUIET_MS")) || undefined,
       person: (entry: any) => entry?.data?.author?.kind === "person",
+      // Not lasting: Pi Roam says it again whenever it changes, and right after a start it may not have said it yet.
+      others: async () =>
+        holding()
+          ? undefined
+          : { why: "Pi Roam doesn't give it the notes", lasting: false },
       chat: () => {
         const here = harness.value?.objects?.here as
           | { info?: { value?: { name?: string } } }
