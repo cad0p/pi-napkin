@@ -317,7 +317,7 @@ it("says once in the chat that its notes didn't come", async () => {
 
 it("promises no later try to a chat that can't have its notes", async () => {
   const { tx } = store();
-  const say = async (env: unknown) => {
+  const say = async (env: unknown, broken?: Error) => {
     const told: string[] = [];
     const napkin = contextExtension({
       name: "pc.napkin",
@@ -333,7 +333,10 @@ it("promises no later try to a chat that can't have its notes", async () => {
         conversationId: 7,
         taskId: 3,
         entries: async () => ({ items: [] }),
-        env: async () => env,
+        env: async () => {
+          if (broken !== undefined) throw broken;
+          return env;
+        },
         conversation: async () => ({ admit: async () => {} }),
         commit: (change: (tx: unknown) => unknown) => change(tx),
         now: () => 0,
@@ -347,6 +350,8 @@ it("promises no later try to a chat that can't have its notes", async () => {
     await say({ exec: async () => ({ value: { exitCode: 127 } }) }),
   ).toEqual([ELSEWHERE_LINE]);
   expect(await say(undefined)).toEqual([]);
+  // A machine that can't be reached is a failure like any other.
+  expect(await say(undefined, new Error("zone down"))).toEqual([FAILED_LINE]);
 });
 
 it("leaves the sentence as the chat has it while there is no answer", async () => {

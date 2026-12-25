@@ -256,20 +256,24 @@ export function contextExtension(app: App) {
       const id = runtime.conversationId;
       let got: Record<string, Any> = {};
       if (!(await holds(op, runtime, context))) {
+        let broken: string | undefined;
         const env = await runtime.env(context).catch((error: unknown) => {
           if (context?.abortSignal?.aborted) throw error;
+          broken = String((error as Error)?.message ?? error);
         });
-        got =
-          env === undefined
-            ? // Nothing failed: such a chat has no tools at all, so nothing is said in it.
-              { error: "the chat has no machine yet", line: "" }
-            : await ask(
-                env,
-                app.command(),
-                { op },
-                op === "notes" ? PROMPT_S : OVERVIEW_S,
-                context,
-              );
+        if (broken !== undefined) got = { error: broken };
+        else
+          got =
+            env === undefined
+              ? // Nothing failed: such a chat has no tools at all, so nothing is said in it.
+                { error: "the chat has no machine yet", line: "" }
+              : await ask(
+                  env,
+                  app.command(),
+                  { op },
+                  op === "notes" ? PROMPT_S : OVERVIEW_S,
+                  context,
+                );
       }
       const chat = await runtime.conversation(id, context);
       if (got.error !== undefined)
