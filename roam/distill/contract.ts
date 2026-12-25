@@ -5,10 +5,14 @@
 // The permission is a THING of Pi's own (NotesKind): one seed at Global, no make, and pc.host lets into a member's
 // project only the kinds on its list (pc-tenant's pc-host/sign-in.ts, FOR_MEMBERS), where this is not. A chat the
 // thing does not come down to gets no distill at all (worker.ts).
+//
+// AND WHO BEGAN THE CHAT: the owner can let a member into a project of theirs, where the thing does come down. A chat
+// a member began there isn't the owner's either (began.ts), and `isOwner` says so without naming anybody.
 import {
   bool,
   method,
   obj,
+  opt,
   Session,
   SessionId,
   str,
@@ -27,11 +31,15 @@ export const NotesKind = distillPlugin.thing("notes", {
   ticks: {
     use: {
       label: messages.message("tickUse"),
-      gives: ["mayUse"],
+      gives: ["mayUse", "isOwner"],
       atLeast: viewer,
     },
   },
-  methods: { mayUse: method(obj({}), bool()) },
+  methods: {
+    mayUse: method(obj({}), bool()),
+    /** Whether this person is the owner; asked about nobody: whether nobody but the owner is let into this Pi Roam. */
+    isOwner: method(obj({ person: opt(str({ max: 200 })) }), bool()),
+  },
 });
 
 export const DistillControl = distillPlugin.remote("control", {

@@ -55,9 +55,11 @@ export type App = {
    * save. `lasting`: the app can't tell later who wrote what, so the chat stays out of the notes for good. Without it the
    * app only can't say so now, and is asked again.
    */
-  others?(): Promise<
-    { why?: string; lasting?: boolean; since?: number } | undefined
-  >;
+  others?(
+    conversationId: unknown,
+    store: Any,
+    context: Any,
+  ): Promise<{ why?: string; lasting?: boolean; since?: number } | undefined>;
   /** The chats' store, for an app that has to be asked before a run's first request too: one that fails has no end here. */
   store?(): Any;
   /** Whether this chat is a helper's, for an app whose helpers' chats have no owner in the store (bb). */
@@ -526,7 +528,8 @@ export function distillExtension(app: App) {
   ): Promise<"now" | "ever" | undefined> => {
     const kept: Kept | undefined = await store.snapshot(KeptDoc, id, context);
     if (kept?.others === true) return "ever";
-    const { why, lasting, since } = (await app.others?.()) ?? {};
+    const { why, lasting, since } =
+      (await app.others?.(id, store, context)) ?? {};
     const set = (change: (doc: Any) => void) =>
       store.commit(async (tx: Any) => {
         change(await tx.doc(KeptDoc, id));
