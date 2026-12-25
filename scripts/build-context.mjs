@@ -12,9 +12,10 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
+import { releaseVersion } from "./release-version.mjs";
 
 const folder = process.argv[2] ?? "dist/pc-napkin";
-const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+const version = releaseVersion();
 const { tools } = JSON.parse(
   execFileSync(
     process.execPath,

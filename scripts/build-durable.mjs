@@ -11,9 +11,10 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
+import { releaseVersion } from "./release-version.mjs";
 
 const folder = process.argv[2] ?? "dist/pc-distill";
-const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+const version = releaseVersion();
 rmSync(folder, { recursive: true, force: true });
 mkdirSync(folder, { recursive: true });
 await build({
@@ -34,6 +35,7 @@ for (const file of [
   "plugin.ts",
   "contract.ts",
   "worker.ts",
+  "server.ts",
   "web.tsx",
   "commands.tsx",
   "web.module.css",
