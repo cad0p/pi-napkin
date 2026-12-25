@@ -24,7 +24,26 @@ function Overview({ entry }: EntryRendererProps<object>) {
   );
 }
 
+/** The notes didn't come: one quiet line, its reason on hover. */
+function Failed({
+  entry,
+}: EntryRendererProps<{ readonly line?: string; readonly reason?: string }>) {
+  return (
+    <p className={styles.failed} title={entry.data?.reason}>
+      {entry.data?.line}
+    </p>
+  );
+}
+
 export default defineFacet((_host, self) => {
+  entryRenderer(
+    self,
+    { kind: "pc.napkin:failed" } as unknown as Entry<{
+      readonly line?: string;
+      readonly reason?: string;
+    }>,
+    Failed,
+  );
   entryRenderer(
     self,
     { kind: "pc.napkin:overview" } as unknown as Entry<object>,

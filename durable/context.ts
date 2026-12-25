@@ -35,7 +35,13 @@ export type App = {
     context: Any,
   ): Promise<unknown> | undefined;
   log(message: string): void;
+  /** Where the app draws no entry of a plugin (bb): says the line itself. */
+  told?(conversation: unknown, line: string): void;
 };
+
+/** What a chat says when its notes don't come. The reason is the log's, and in Pi Roam the line's title. */
+export const FAILED_LINE =
+  "Your notes could not be read when this chat started. It is tried again by itself.";
 
 const DONE = {
   status: "terminal",
@@ -55,6 +61,15 @@ const FIRST_KEPT = 50;
 /** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
 const RETRY_MS = [1, 5, 15, 60].map((minutes) => minutes * 60_000);
 
+/** The line that says what went wrong. A crashed node ends with its stack and its version, which name nothing. */
+export function errorLine(stderr: string): string | undefined {
+  const lines = stderr
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !/^Node\.js v\d/.test(line));
+  return lines.findLast((line) => /^\w*Error\b.*: /.test(line)) ?? lines.at(-1);
+}
+
 /** One call of the extension; an error's words when it gave no answer. */
 export async function ask(
   env: Any,
@@ -71,7 +86,7 @@ export async function ask(
       {
         timeout: seconds,
         onOutput: (text: string, _context: Any, info: Any) => {
-          if (info?.stream === "stderr") err = (err + text).slice(-2000);
+          if (info?.stream === "stderr") err = (err + text).slice(-8000);
           else out += text;
         },
       },
@@ -95,7 +110,7 @@ export async function ask(
       };
     return {
       error:
-        err.trim().split("\n").at(-1) ||
+        errorLine(err) ||
         String(got?.error?.message ?? "the vault's tools gave no answer"),
     };
   }
@@ -262,10 +277,23 @@ export function contextExtension(app: App) {
         content,
         timestamp: runtime.now(),
       }));
+      // Said once, when the second try failed too: a slice that has just started is ready a minute later.
+      const say =
+        got.error !== undefined && task.state.checkpoint.failed === 1;
       await runtime.commit(async (tx: Any) => {
         if (got.error !== undefined) {
           const failed: number = task.state.checkpoint.failed;
           const wait = RETRY_MS[failed];
+          // Without a model message: the chat's agent never reads it, and the provider's cache stays whole.
+          if (say)
+            await chat?.admit(tx, {
+              type: "write",
+              entry: {
+                kind: app.name + ":failed",
+                data: { line: FAILED_LINE, reason: String(got.error) },
+              },
+              requestId: app.name + ":" + String(runtime.taskId) + ":" + op,
+            });
           if (wait !== undefined)
             return {
               status: "sleeping",
@@ -296,6 +324,7 @@ export function contextExtension(app: App) {
               checkpoint: { phase: "fold", failed: 0, fold: 0 },
             };
       }, context);
+      if (say) app.told?.(id, FAILED_LINE);
       if (op === "notes") first.get(String(id))?.came(model);
     };
   const Bring: Any = {
