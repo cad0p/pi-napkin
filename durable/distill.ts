@@ -774,8 +774,7 @@ export function distillExtension(app: App) {
             if (opsProblems({ ops: [], summary: doc.summary }).length > 0)
               doc.summary = "notes from a chat";
           }
-          if (doc.ops.length === 0)
-            return go({ ...one, phase: "end", saved: null, keep: true });
+          // Without a note of its own too, as the CLI's wrapper does: the land carries what else changed in the vault.
           return go({
             ...one,
             phase: "land",
@@ -832,6 +831,9 @@ export function distillExtension(app: App) {
           });
           if (got.outcome === "landed") {
             const doc = JSON.parse(ops);
+            // Only other edits went out: no note came from this chat, so it says nothing.
+            if (doc.ops.length === 0)
+              return go({ ...one, phase: "end", saved: null, keep: true });
             const paths = [
               ...new Set(
                 doc.ops.map((op: Any) => op.path ?? op.namespace + "/daily"),
