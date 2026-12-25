@@ -278,8 +278,7 @@ export function contextExtension(app: App) {
         timestamp: runtime.now(),
       }));
       // Said once, when the second try failed too: a slice that has just started is ready a minute later.
-      const say =
-        got.error !== undefined && task.state.checkpoint.failed === 1;
+      const say = got.error !== undefined && task.state.checkpoint.failed === 1;
       await runtime.commit(async (tx: Any) => {
         if (got.error !== undefined) {
           const failed: number = task.state.checkpoint.failed;
