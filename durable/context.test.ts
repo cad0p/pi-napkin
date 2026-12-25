@@ -60,7 +60,9 @@ it("brings the overview once per chat, and the sentence once per folder", async 
   let inChat: object[] = [];
   let state: any;
   const run = async (phase: any) => {
-    // A phase that commits leaves its state in the commit; one that is done says so itself.
+    // pi-durable faults a phase that returns without writing its state ("returned without durable progress"): a phase
+    // leaves its state in the commit, never in what it returns.
+    state = undefined;
     const said = await phase(
       {},
       {
@@ -84,7 +86,9 @@ it("brings the overview once per chat, and the sentence once per folder", async 
       },
       {},
     );
-    return said ?? state;
+    expect(said).toBeUndefined();
+    expect(state).toBeDefined();
+    return state;
   };
   const entry = (op: string, content: string) => ({
     type: "write",
@@ -149,9 +153,10 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
   };
   // A chat this one is a copy of: its entries are not this chat's to edit.
   const inherited = { ...person, id: 9, conversationId: 6 };
-  const run = (inChat: any[]) =>
-    (napkin.tasks[0] as any).definition.phases.fold(
-      { state: { checkpoint: { phase: "fold", fold: 0 } } },
+  const run = async (inChat: any[], fold = 0) => {
+    let state: any;
+    const said = await (napkin.tasks[0] as any).definition.phases.fold(
+      { state: { checkpoint: { phase: "fold", fold } } },
       {
         conversationId: 7,
         entries: async () => ({ items: inChat }),
@@ -159,13 +164,26 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
           admit: async (_tx: unknown, intent: unknown) => wrote.push(intent),
           waitForIdle: async () => {},
         }),
-        commit: async (change: (tx: unknown) => unknown) => change(tx),
+        commit: async (change: (tx: unknown) => unknown) => {
+          state = await change(tx);
+        },
         now: () => 4,
       },
       {},
     );
-  // The entry with the notes is placed behind the answer, so it is not in the chat yet: the fold waits.
-  expect((await run([person, said])).status).toBe("sleeping");
+    // pi-durable faults a phase whose state it did not write, and the retry goes with the fault.
+    expect(said).toBeUndefined();
+    return state;
+  };
+  // The entry with the notes is placed behind the answer, so it is not in the chat yet: the fold waits, in a commit.
+  expect(await run([person, said])).toEqual({
+    status: "sleeping",
+    until: 1004,
+    checkpoint: { phase: "fold", failed: 0, fold: 1 },
+  });
+  expect(wrote).toEqual([]);
+  // Tried as often as it may: the task ends in a commit rather than waiting for good.
+  expect((await run([person, said], 5)).status).toBe("terminal");
   expect(wrote).toEqual([]);
   // Behind the answer it is: the notes move in front of the person's first words, out of their own place.
   expect((await run([person, said, notes])).status).toBe("terminal");
@@ -182,7 +200,10 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
       },
     },
   ]);
-  // A chat whose notes are already in front of its first words needs nothing, and neither does one with no words.
+  // Nothing to move still leaves a state in a commit: pi-durable ends a task that wrote none as a fault, on every new
+  // chat ("phase fold returned without durable progress").
+  expect((await run([])).status).toBe("terminal");
+  expect((await run([person, said, notes])).status).toBe("terminal");
   wrote.length = 0;
   expect((await run([inherited, notes])).status).toBe("terminal");
   // The notes are already in front of the words (a chat opened before the person wrote).
