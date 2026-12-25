@@ -43,6 +43,10 @@ export type App = {
 export const FAILED_LINE =
   "Your notes could not be read when this chat started. It is tried again by itself.";
 
+/** The same for a chat on another machine: no later try can bring its notes, so none is promised. */
+export const ELSEWHERE_LINE =
+  "The program that reads the notes isn't on the machine this chat runs on. A chat on the piercloud itself has it.";
+
 const DONE = {
   status: "terminal",
   outcome: { status: "completed", result: null },
@@ -104,10 +108,7 @@ export async function ask(
       got?.value?.exitCode === 127 ||
       /ENOENT|not[ _]found/i.test(String(got?.error?.message ?? ""))
     )
-      return {
-        error:
-          "The program that reads the notes isn't on the machine this chat runs on. A chat on the piercloud itself has it.",
-      };
+      return { error: ELSEWHERE_LINE, line: ELSEWHERE_LINE };
     return {
       error:
         errorLine(err) ||
@@ -260,7 +261,8 @@ export function contextExtension(app: App) {
         });
         got =
           env === undefined
-            ? { error: "the chat has no machine yet" }
+            ? // Nothing failed: such a chat has no tools at all, so nothing is said in it.
+              { error: "the chat has no machine yet", line: "" }
             : await ask(
                 env,
                 app.command(),
@@ -278,18 +280,21 @@ export function contextExtension(app: App) {
         timestamp: runtime.now(),
       }));
       // Said once, when the second try failed too: a slice that has just started is ready a minute later.
-      const say = got.error !== undefined && task.state.checkpoint.failed === 1;
+      const say: string =
+        got.error !== undefined && task.state.checkpoint.failed === 1
+          ? (got.line ?? FAILED_LINE)
+          : "";
       await runtime.commit(async (tx: Any) => {
         if (got.error !== undefined) {
           const failed: number = task.state.checkpoint.failed;
           const wait = RETRY_MS[failed];
           // Without a model message: the chat's agent never reads it, and the provider's cache stays whole.
-          if (say)
+          if (say !== "")
             await chat?.admit(tx, {
               type: "write",
               entry: {
                 kind: app.name + ":failed",
-                data: { line: FAILED_LINE, reason: String(got.error) },
+                data: { line: say, reason: String(got.error) },
               },
               requestId: app.name + ":" + String(runtime.taskId) + ":" + op,
             });
@@ -323,7 +328,7 @@ export function contextExtension(app: App) {
               checkpoint: { phase: "fold", failed: 0, fold: 0 },
             };
       }, context);
-      if (say) app.told?.(id, FAILED_LINE);
+      if (say !== "") app.told?.(id, say);
       if (op === "notes") first.get(String(id))?.came(model);
     };
   const Bring: Any = {
