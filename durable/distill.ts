@@ -140,6 +140,8 @@ const GENERATION = "pi.generation";
 const ARM_MS = 5 * 60_000;
 const BUSY_MS = 60_000;
 const BUSY_TRIES = 30;
+/** The same for a save without a note of this chat: the next save carries those edits anyway. */
+const CARRY_TRIES = 3;
 const ROUNDS = 3;
 /** A save that fails is tried again after 5, 10, 20, 40 and then every 60 minutes, for a day. */
 const LATE_TRIES = 26;
@@ -797,6 +799,7 @@ export function distillExtension(app: App) {
         const id = runtime.conversationId;
         const about = app.chat(id);
         const env = await runtime.env(context);
+        const none = JSON.parse(ops).ops.length === 0;
         const got =
           env === undefined
             ? { outcome: "failed", say: "the machine is not there" }
@@ -806,12 +809,12 @@ export function distillExtension(app: App) {
                   ...app.land(),
                   "--label",
                   labelOf(about.name, String(id)),
-                  "--run",
-                  land,
-                  "--through",
-                  String(id) + "-" + one.at,
+                  // Without notes there is no list: the landing step then settles a conflict itself, keeping both texts.
+                  ...(none
+                    ? []
+                    : ["--run", land, "--through", String(id) + "-" + one.at]),
                 ],
-                { "--ops-file": ops, "--resolved-file": resolved },
+                none ? {} : { "--ops-file": ops, "--resolved-file": resolved },
                 context,
               );
         const say = String(got.say ?? got.outcome);
@@ -829,11 +832,19 @@ export function distillExtension(app: App) {
             until: runtime.now() + waitMs,
             checkpoint: { ...task.state.checkpoint, ...more },
           });
+          // Only the vault's other edits: nothing of this chat can be lost, so it says nothing, and the next save of
+          // any chat takes along what stayed.
+          if (none) {
+            if (got.outcome === "busy" && tries < CARRY_TRIES)
+              return again({ tries: tries + 1 }, BUSY_MS);
+            if (got.outcome !== "landed" && got.outcome !== "nothing")
+              app.log(
+                "notes: chat " + String(id) + ": other edits not saved: " + say,
+              );
+            return go({ ...one, phase: "end", saved: null, keep: true });
+          }
           if (got.outcome === "landed") {
             const doc = JSON.parse(ops);
-            // Only other edits went out: no note came from this chat, so it says nothing.
-            if (doc.ops.length === 0)
-              return go({ ...one, phase: "end", saved: null, keep: true });
             const paths = [
               ...new Set(
                 doc.ops.map((op: Any) => op.path ?? op.namespace + "/daily"),
