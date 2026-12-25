@@ -6,17 +6,25 @@ import { ChatEntry } from "@earendil-works/pi-roam/v1/sessions";
 
 const PAGE = 50;
 
-/** Who sent this entry: their id, "" when it is no person's (a timer, another chat's agent) or a plugin wrote it in
- *  somebody's name; undefined when it is no message. */
-function sender(entry: any): string | undefined {
+/** `person` is "" when no person sent it (a timer, another chat's agent). `sure`: they sent it themselves; a plugin can
+ *  also write in the name of whoever pressed something in it. */
+export type Sender = { person: string; sure: boolean };
+
+/** Who sent this entry; undefined when it is no message. */
+function sender(entry: any): Sender | undefined {
   const author: any = ChatEntry.is(entry)
     ? (entry.data as { author?: unknown }).author
     : inputAuthor(entry);
   if (author === undefined)
-    return entry?.model?.[0]?.role === "user" ? "" : undefined;
-  return author.kind === "person" && drawnInput(entry) === undefined
-    ? String(author.person)
-    : "";
+    return entry?.model?.[0]?.role === "user"
+      ? { person: "", sure: false }
+      : undefined;
+  return author.kind === "person"
+    ? {
+        person: String(author.person),
+        sure: drawnInput(entry) === undefined,
+      }
+    : { person: "", sure: false };
 }
 
 /** Everybody who began the chat `id`. Throws when that can't be read. */
@@ -24,13 +32,13 @@ export async function beganBy(
   store: any,
   id: unknown,
   context: unknown,
-): Promise<ReadonlySet<string>> {
-  const all = new Set<string>();
+): Promise<readonly Sender[]> {
+  const all: Sender[] = [];
   // It writes nothing. A task's commit answers nothing either, so what was found is kept out here.
   await store.commit(async (tx: any) => {
-    all.clear();
+    all.length = 0;
     let one: unknown = id;
-    let upTo: { maxEntryId?: unknown } = {};
+    let upTo: { maxEntryId?: number } = {};
     while (one !== undefined) {
       const chat = await tx.conversation(one);
       if (chat === undefined) throw new Error("the chat is not there");
@@ -45,16 +53,23 @@ export async function beganBy(
       for (;;) {
         const first = page.items
           .map(sender)
-          .find((who: string | undefined) => who !== undefined);
-        if (first !== undefined) all.add(first);
+          .find((who: Sender | undefined) => who !== undefined);
+        if (first !== undefined) all.push(first);
         if (first !== undefined || page.next === undefined) break;
         page = await tx.scanEntries(query, PAGE, page.next);
       }
       one = parent?.conversationId;
-      upTo = parent === undefined ? {} : { maxEntryId: parent.at };
+      // A branch of a branch may stand on an entry its parent had from further up.
+      if (parent !== undefined)
+        upTo = {
+          maxEntryId: Math.min(
+            Number(parent.at),
+            upTo.maxEntryId ?? Number.POSITIVE_INFINITY,
+          ),
+        };
     }
     return undefined;
   }, context);
-  if (all.size === 0) throw new Error("it has no message");
+  if (all.length === 0) throw new Error("it has no message");
   return all;
 }

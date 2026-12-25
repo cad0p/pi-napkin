@@ -8,8 +8,8 @@
 // and before it saves (durable/distill.ts, others), as in bb. Asked of Pi Roam, never of a word in a frame.
 //
 // A CHAT A MEMBER BEGAN in a project of the owner's isn't the owner's (began.ts): it stays out for good, also after the
-// owner writes in it. Nothing is saved either while that can't be read, or while other people are in this Pi Roam and
-// the chat was begun by a timer or by another chat's agent, which may be a member's; the journal says so once.
+// owner writes in it. So does a chat that a timer or another chat's agent began, which may be a member's, once it ran
+// while other people are in this Pi Roam. While that can't be read nothing is saved either. The journal says each once.
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
 import { conversationId } from "@earendil-works/pi-roam/v1/harness";
 import {
@@ -110,22 +110,29 @@ export default defineFacet((host, worker) => {
     // Not lasting: Pi Roam says it again whenever it changes, and right after a start it may not have said it yet.
     if (!holding())
       return { why: "Pi Roam doesn't give it the notes", lasting: false };
-    let why: string | undefined;
     try {
-      for (const person of await beganBy(store, conversation, context)) {
-        if (await isOwner(person, asking)) continue;
-        if (person !== "") return { why: "a member began it", lasting: true };
-        why =
-          "a timer or another chat's agent began it, and other people are here";
+      for (const { person, sure } of await beganBy(
+        store,
+        conversation,
+        context,
+      )) {
+        if (person !== "" && !(await isOwner(person, asking)))
+          return { why: "a member began it", lasting: true };
+        // For good: once those people are gone, nobody can tell any more whose agent it was.
+        if (!sure && !(await isOwner("", asking)))
+          return {
+            why: "no person began it by hand, and other people are here",
+            lasting: true,
+          };
       }
+      return undefined;
     } catch (error) {
-      why = "who began it can't be read: " + String(error);
+      const why = "who began it can't be read: " + String(error);
+      const line = "notes: chat " + String(conversation) + " not saved: " + why;
+      if (!told.has(line)) console.log("pc.distill: " + line);
+      told.add(line);
+      return { why, lasting: false };
     }
-    if (why === undefined) return undefined;
-    const line = "notes: chat " + String(conversation) + " not saved: " + why;
-    if (!told.has(line)) console.log("pc.distill: " + line);
-    told.add(line);
-    return { why, lasting: false };
   };
   /** The same question, asked where nothing can be awaited (a hook's handler, which must answer now). */
   const holding = () => held !== undefined;
