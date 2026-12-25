@@ -9,7 +9,14 @@ export function releaseVersion() {
   try {
     const tag = execFileSync(
       "git",
-      ["describe", "--tags", "--exact-match", "--dirty", "--match", "v[0-9]*"],
+      [
+        "describe",
+        "--tags",
+        "--exact-match",
+        "--dirty",
+        "--match",
+        "v[0-9]*.[0-9]*.[0-9]*",
+      ],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     );
     return tag.trim().slice(1);
