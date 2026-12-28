@@ -2,7 +2,12 @@
 // Its first words open the commit beside the chat: exactly what was written.
 // The entry is passive (no model message), so the chat's agent never reads it and the cache stays whole.
 import type { Entry } from "@earendil-works/pi-durable";
-import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
+import {
+  collect,
+  defineFacet,
+  plugin,
+  Translations,
+} from "@earendil-works/pi-roam/v1";
 import {
   type EntryRendererProps,
   entryRenderer,
@@ -11,12 +16,16 @@ import {
 import { ChangesPaneToken } from "@earendil-works/pi-roam/v1/web/vcs";
 import { distillCommands } from "./commands.tsx";
 // Laid beside this file by scripts/build-durable.mjs, from roam/docs-address.ts.
-import { docsAddress } from "./docs-address.ts";
+import { docsNote, docsPlaces, docsUrl, PLACES } from "./docs-address.ts";
 import { messages } from "./plugin.ts";
+import { readable } from "./readable.ts";
 import styles from "./web.module.css";
 
 type Saved = {
+  /** The notes, inside the vault. An older version said "<folder>/daily" for the day's note: which day isn't known then. */
   readonly paths?: readonly string[];
+  /** Which of them are the day's note. */
+  readonly days?: readonly string[];
   readonly where?: string;
   /** The commit's full id, and the full path of its repository on the chat's machine. */
   readonly sha?: string;
@@ -29,6 +38,22 @@ type Saved = {
 };
 
 const FULL_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** What makes an answer of the agent readable, by a slice's own patch (0094); the published Pi Roam has no such table. */
+const AnswerReaders = plugin("pi.transcript").registry<
+  readonly {
+    readonly name: string;
+    readonly read: typeof readable;
+  }[]
+>("answer-readers", { version: 1 });
+
+/** Where note `path` of the vault `root` is in Docs: the vault can be a folder of it, under the name the person gave it. */
+function addressOf(root: string | undefined, path: string): string | undefined {
+  const here = docsPlaces(document.documentElement.getAttribute(PLACES) ?? "");
+  const note =
+    here && root?.startsWith("/") && docsNote(here, root + "/" + path);
+  return here && note ? docsUrl(here.url, note) : undefined;
+}
 
 function Line({ entry }: EntryRendererProps<Saved>) {
   const side = useSessionSide();
@@ -67,19 +92,16 @@ function Line({ entry }: EntryRendererProps<Saved>) {
       )}
       :{" "}
       {paths.map((path, at) => {
-        const name = path.replace(/\.md$/, "").split("/").at(-1);
-        const href = path.endsWith(".md")
-          ? docsAddress(location.host, path)
-          : undefined;
+        const name =
+          path.endsWith("/daily") || entry.data?.days?.includes(path) === true
+            ? "today's note"
+            : path.replace(/\.md$/, "").split("/").at(-1);
+        const href = addressOf(root, path);
         return (
           <span key={path}>
             {at > 0 ? ", " : ""}
             {href === undefined ? (
-              path.endsWith("/daily") ? (
-                "today's note"
-              ) : (
-                name
-              )
+              name
             ) : (
               <a href={href} target="_blank" rel="noreferrer">
                 {name}
@@ -98,6 +120,7 @@ export default defineFacet((_host, self) => {
     { kind: "pc.distill:saved" } as unknown as Entry<Saved>,
     Line,
   );
+  collect(self, AnswerReaders, [{ name: "pc.distill", read: readable }]);
   distillCommands(self);
   self.contribute(Translations, messages.translations);
 });

@@ -10,6 +10,7 @@ export default defineConfig({
       "scripts/**/*.test.ts",
       "shared/**/*.test.ts",
       "durable/**/*.test.ts",
+      "roam/**/*.test.ts",
     ],
     // Default pool (forks) runs each test file in its own process in
     // parallel. Tests that scan `os.tmpdir()` for `napkin-distill-*`

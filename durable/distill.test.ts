@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  dayNotes,
   firstRequestAt,
   labelOf,
   landed,
@@ -100,8 +101,24 @@ it("leaves out a round whose tools still run", () => {
 });
 
 it("names a run by its session too: two sessions count from 1 alike", () => {
-  expect(runName("01a2-b", 1, 7)).toBe("chat-01a2b-1-7");
+  expect(runName("01a2-b", 1, 7)).toBe("chat-01a2-b-1-7");
+  // Whole: Docs finds the chat of a line by it.
+  const id = "5f8d47f4-c23c-54b9-a9c4-4878bc3ffb73";
+  expect(runName(id, 1, 7)).toBe("chat-" + id + "-1-7");
   expect(runName("01a2-c", 1, 7)).not.toBe(runName("01a2-b", 1, 7));
+});
+
+it("finds the day's note in the run's own commit", () => {
+  const ops = [
+    { op: "create", path: "personal/2026-12-26-a.md" },
+    { op: "daily", namespace: "personal" },
+  ];
+  const shown =
+    "chat-a-1-7\n\npersonal/2026-12-26-a.md\npersonal/daily/2026-12-26.md\n";
+  expect(dayNotes(ops, "chat-a-1-7", shown)).toEqual([
+    "personal/daily/2026-12-26.md",
+  ]);
+  expect(dayNotes(ops, "chat-b-1-7", shown)).toEqual([]);
 });
 
 it("names the commit by the chat's name, in what napkin takes as a label", () => {

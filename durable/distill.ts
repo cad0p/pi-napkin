@@ -332,7 +332,10 @@ export function mayRun(
     : heard > (kept.failures?.heard ?? 0);
 }
 
-/** A run's name in its vault, which several chats of several sessions share: conversation numbers start anew in each. */
+/**
+ * A run's name in its vault, which several chats of several sessions share: conversation numbers start anew in each. The
+ * session's id is whole: the commit carries this name, and from it Docs says which chat a line of a note came from.
+ */
 export const runName = (
   session: string,
   conversation: unknown,
@@ -340,10 +343,33 @@ export const runName = (
 ): string =>
   [
     "chat",
-    session.replace(/[^A-Za-z0-9]+/g, "").slice(-20),
+    session.replace(/[^A-Za-z0-9-]+/g, "").slice(-36),
     conversation,
     task,
   ].join("-");
+
+/**
+ * The day's notes a landed run wrote, inside the vault: napkin names them by the vault's own settings, so they are read
+ * from its commit. They are what the commit changed and no op named. None when the commit isn't this run's.
+ */
+export function dayNotes(
+  ops: readonly { op?: string; path?: string; namespace?: string }[],
+  land: string,
+  shown: string,
+): string[] {
+  const [run = "", ...files] = shown.split("\n").map((one) => one.trim());
+  if (run !== land) return [];
+  const named = new Set(ops.map((op) => op.path));
+  const folders = ops
+    .filter((op) => op.op === "daily")
+    .map((op) => op.namespace + "/");
+  return files.filter(
+    (file) =>
+      file.endsWith(".md") &&
+      !named.has(file) &&
+      folders.some((folder) => file.startsWith(folder)),
+  );
+}
 
 /** Asked again, once per round, with what was wrong and never the secret itself. */
 export function againPrompt(problems: readonly string[]): string {
@@ -915,6 +941,38 @@ export function distillExtension(app: App) {
                 context,
               );
         const say = String(got.say ?? got.outcome);
+        const root = text64(String(got.root ?? ""));
+        const { ops: changes } = JSON.parse(ops) as { ops: Any[] };
+        const days =
+          env !== undefined &&
+          got.outcome === "landed" &&
+          root !== "" &&
+          changes.some((op) => op.op === "daily")
+            ? dayNotes(
+                changes,
+                land,
+                (
+                  await run(
+                    env,
+                    [
+                      "git",
+                      "-C",
+                      root,
+                      "-c",
+                      "core.quotePath=false",
+                      "log",
+                      "-1",
+                      "--relative",
+                      "--name-only",
+                      "--format=%(trailers:key=Distill-Run,valueonly,separator=%x20)",
+                      String(got.sha ?? ""),
+                      "--",
+                    ],
+                    context,
+                  )
+                ).out,
+              )
+            : [];
         const chat = await runtime.conversation(id, context);
         const kept: Kept | undefined = await runtime.snapshot(
           KeptDoc,
@@ -943,9 +1001,16 @@ export function distillExtension(app: App) {
           if (got.outcome === "landed") {
             const doc = JSON.parse(ops);
             const paths = [
-              ...new Set(
-                doc.ops.map((op: Any) => op.path ?? op.namespace + "/daily"),
-              ),
+              ...new Set([
+                ...doc.ops.flatMap((op: Any) =>
+                  op.path !== undefined
+                    ? [op.path]
+                    : days.length > 0
+                      ? []
+                      : [op.namespace + "/daily"],
+                ),
+                ...days,
+              ]),
             ];
             return go({
               ...one,
@@ -953,10 +1018,11 @@ export function distillExtension(app: App) {
               keep: true,
               saved: {
                 paths,
+                ...(days.length === 0 ? {} : { days }),
                 sha: String(got.sha ?? ""),
                 where: String(got.where ?? "github"),
                 // The repository's real path: with the commit id, all a git view needs.
-                root: text64(String(got.root ?? "")),
+                root,
                 summary: String(doc.summary ?? ""),
               },
             });

@@ -95,7 +95,12 @@ const HelperDoc = {
 };
 
 /** What Pi Roam's own line says (roam/distill/web.tsx), as words. */
-function words(line: { paths?: string[]; failed?: string; again?: boolean }) {
+function words(line: {
+  paths?: string[];
+  days?: string[];
+  failed?: string;
+  again?: boolean;
+}) {
   if (line.failed !== undefined)
     return (
       "Not saved to your notes: " +
@@ -104,7 +109,7 @@ function words(line: { paths?: string[]; failed?: string; again?: boolean }) {
       (line.again === true ? " It is tried again by itself." : "")
     );
   const names = (line.paths ?? []).map((path) =>
-    path.endsWith("/daily")
+    path.endsWith("/daily") || line.days?.includes(path) === true
       ? "today's note"
       : path.replace(/\.md$/, "").split("/").at(-1),
   );
