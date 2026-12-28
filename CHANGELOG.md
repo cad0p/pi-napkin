@@ -91,6 +91,7 @@ All notable changes to this project will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(release)* Publish the piercloud archive as its own release piercloud-v<version> (closes #215)
+- MacOS runs once a day, not on every change (closes #279) ([#280](https://github.com/cad0p/pi-napkin/pull/280))
 
 
 ## [0.7.3] - 2026-08-24
