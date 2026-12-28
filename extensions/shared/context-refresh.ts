@@ -27,6 +27,9 @@ export interface Refresh {
 const NOTE = /^<napkin-note path="(.+)">$/gm;
 const OVERVIEW = /<(napkin-overview(?:-changes)?)>\n([\s\S]*?)\n<\/\1>/g;
 const GONE = "no longer listed: ";
+/** A line of an overview that napkin could not bring up to date. */
+export const OUTDATED =
+  "(This overview may be out of date: its database was in use.)";
 
 /** Agents write these notes too, some from what they read elsewhere. */
 const ABOUT =
@@ -83,6 +86,7 @@ function changes(
     ];
     if (before.size === 0) blocks.push(overview);
     else if (rows.length > 0) {
+      if (overview.includes(OUTDATED)) rows.push(OUTDATED);
       blocks.push(
         `<napkin-overview-changes>\n${rows.join("\n")}\n</napkin-overview-changes>`,
       );

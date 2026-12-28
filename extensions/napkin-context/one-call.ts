@@ -8,7 +8,7 @@
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
  *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes
- *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} and once it is built: the overview, or {"error": "..."}
+ *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} and once it is built: the overview, or {"error": "..."}; "warnings" beside it when its database failed
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
  *
  * Built into context-tool.mjs by scripts/build-helper.mjs: plain node can't load this package's TypeScript.
@@ -57,7 +57,7 @@ export async function answer(
   const tools: Tool[] = [];
   const handlers = new Map<string, Handler>();
   const messages: string[] = [];
-  // What the extension warns a person of: here, that the overview could not be built or placed.
+  // What the extension warns a person of: no overview, or one whose database failed.
   const warnings: string[] = [];
   napkinContext({
     registerTool: (tool: Tool) => tools.push(tool),
@@ -118,7 +118,10 @@ export async function answer(
     await start(false);
     while (__overviewBuildsPending.count > 0)
       await new Promise((resolve) => setTimeout(resolve, 20));
-    return warnings.length > 0 ? { error: warnings.join("; ") } : { messages };
+    if (warnings.length === 0) return { messages };
+    return messages.length > 0
+      ? { messages, warnings }
+      : { error: warnings.join("; ") };
   }
   const tool = tools.find((one) => one.name === request.tool);
   if (request.op !== "call" || tool === undefined)

@@ -273,6 +273,8 @@ export function contextExtension(app: App) {
       const chat = await runtime.conversation(id, context);
       if (got.error !== undefined)
         app.log(op + " of chat " + String(id) + ": " + got.error);
+      for (const warning of (got.warnings ?? []) as string[])
+        app.log(op + " of chat " + String(id) + ": " + warning);
       const model = ((got.messages ?? []) as string[]).map((content) => ({
         role: "user",
         content,
