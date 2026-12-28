@@ -12,7 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS only after the merge: a pull request would wait for a Mac,
+        # which GitHub sometimes doesn't have for 15 minutes (then the job is
+        # cancelled). It is not a required check for the same reason.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
