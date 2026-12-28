@@ -15,7 +15,7 @@ pnpm test        # vitest run, full suite
 pnpm build       # tsc -p tsconfig.build.json
 ```
 
-Plus green PR checks: `test (ubuntu-latest)` (macOS runs on main, after the merge),
+Plus green PR checks: `test (ubuntu-latest)` (macOS runs once a day, `macos.yml`),
 `validate-package-version`, `validate-release-pr`.
 
 Flake policy: when something fails once, re-run that test file in isolation
