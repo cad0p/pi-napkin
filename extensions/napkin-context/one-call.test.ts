@@ -83,6 +83,23 @@ test("says that an overview failed, which is not a vault without one", async () 
   }
 });
 
+test("an overview whose database failed is given, with the warning beside it", async () => {
+  const entry = path.join(bare, "rebuilt.mjs");
+  fs.writeFileSync(
+    entry,
+    'process.send({ overview: { overview: [{ path: "a", notes: 1 }], problem: { state: "rebuilt", reason: "why" } } });\n',
+  );
+  process.env.NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY = entry;
+  try {
+    expect(await answer({ op: "message" }, vault)).toEqual({
+      messages: [expect.stringContaining("<napkin-overview>")],
+      warnings: [expect.stringContaining("has been rebuilt (why)")],
+    });
+  } finally {
+    delete process.env.NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY;
+  }
+});
+
 test("searches and reads", async () => {
   const found = await answer(
     { op: "call", tool: "kb_search", params: { query: "zebracorn" } },

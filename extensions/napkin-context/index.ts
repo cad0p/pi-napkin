@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Napkin, VaultOverview } from "@cad0p/napkin";
+import type { OverviewProblem } from "@cad0p/napkin/overview";
 import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
 import {
   type AgentToolResult,
@@ -15,7 +16,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
-import { refresh, renderNotes, type Shown } from "../shared/context-refresh";
+import {
+  OUTDATED,
+  refresh,
+  renderNotes,
+  type Shown,
+} from "../shared/context-refresh";
 import {
   hasCustomMessage,
   sendCustomMessageOnce,
@@ -320,6 +326,7 @@ function formatOverview(overview: RawOverview): OverviewPayload | null {
       // tell the agent the vault is bigger than what's shown.
       listing += `\n… ${overview.truncated.rows} more folders (${overview.truncated.notes} notes) — use kb_search to find specific content\n`;
     }
+    if (overview.problem?.state === "outdated") listing += `\n${OUTDATED}\n`;
     blocks.push(`<napkin-overview>\n${listing.trimEnd()}\n</napkin-overview>`);
   }
   const body = blocks.join("\n\n").trim();
@@ -334,18 +341,29 @@ function formatOverview(overview: RawOverview): OverviewPayload | null {
  * freezes pi for seconds and keeps up to ~1 GB resident, and a child most
  * often fails on a heavily loaded machine, where that build is slowest.
  */
-async function getOverview(cwd: string): Promise<OverviewPayload | null> {
+async function getOverview(cwd: string): Promise<RawOverview> {
   try {
     const n = getNapkin(cwd);
     // napkin >= 0.12.3 ships the fork's defaults (collapseDepth 2, maxRows
     // 100) in DEFAULT_CONFIG, so the extension must not diverge from napkin —
     // it relies on napkin's defaults, overridable via the vault config.
-    const overview = await n.overview();
-    return formatOverview(overview);
+    return await n.overview();
   } catch {
     return null;
   }
 }
+
+/** What the user is told when the overview's database failed (#277). */
+const PROBLEMS: Record<OverviewProblem["state"], string> = {
+  rebuilt: "the vault overview's database was unusable and has been rebuilt",
+  outdated:
+    "another process holds the vault overview's database, so the overview may be out of date",
+  unsaved:
+    "the vault overview could not be saved, so every session builds it again",
+};
+
+/** An error's first line, short enough for a notification. */
+const firstLine = (message: string) => message.split("\n")[0].slice(0, 200);
 
 /**
  * Test hook: in-flight background overview builds. The suite polls it to
@@ -394,6 +412,9 @@ export default function (pi: ExtensionAPI) {
   // session). Tracked so session_shutdown can kill it — a dead session's
   // 850 MB build must not run to completion.
   let overviewChild: ChildProcess | null = null;
+  // The database problems this session's user has been told about: every
+  // rewind builds the overview again.
+  const told = new Set<OverviewProblem["state"]>();
 
   /**
    * Run Napkin.overview() in a forked child process and resolve with the
@@ -517,20 +538,35 @@ export default function (pi: ExtensionAPI) {
    * only runs when the user disabled the child.
    */
   async function buildOverview(
-    cwd: string,
+    ctx: ExtensionContext,
     generation: number,
   ): Promise<{ overview: OverviewPayload | null; failure?: string }> {
     await new Promise<void>((resolve) => setImmediate(resolve));
-    if (overviewChildDisabled()) return { overview: await getOverview(cwd) };
     try {
-      return { overview: formatOverview(await runOverviewInChild(cwd)) };
+      const raw = overviewChildDisabled()
+        ? await getOverview(ctx.cwd)
+        : await runOverviewInChild(ctx.cwd);
+      const problem = raw?.problem;
+      if (
+        problem &&
+        generation === sessionGeneration &&
+        ctx.hasUI &&
+        !told.has(problem.state)
+      ) {
+        told.add(problem.state);
+        ctx.ui.notify(
+          `napkin-context: ${PROBLEMS[problem.state]} (${firstLine(problem.reason)})`,
+          "warning",
+        );
+      }
+      return { overview: formatOverview(raw) };
     } catch (err) {
       // A child killed by session_shutdown: nothing to report.
       if (generation !== sessionGeneration) return { overview: null };
       // One short line for the UI; the full error (with the child's stderr
       // tail) goes to the console below.
       const message = err instanceof Error ? err.message : String(err);
-      const failure = message.split("\n")[0].slice(0, 200);
+      const failure = firstLine(message);
       console.error(
         "[napkin-context] overview child failed; skipping the overview this session:",
         err,
@@ -597,6 +633,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     const generation = ++sessionGeneration;
+    told.clear();
 
     // Vault resolution only — the same findVault `new Napkin(cwd)` runs, so
     // the same VaultNotFoundError / legacy-layout refusal — without loading
@@ -692,7 +729,7 @@ export default function (pi: ExtensionAPI) {
     const buildAndDeliver = async (): Promise<void> => {
       __overviewBuildsPending.count++;
       try {
-        const { overview, failure } = await buildOverview(ctx.cwd, generation);
+        const { overview, failure } = await buildOverview(ctx, generation);
 
         // The session was replaced while the overview built (session_shutdown
         // bumped the generation). Never post into the new session from the
@@ -807,7 +844,7 @@ export default function (pi: ExtensionAPI) {
     if (__overviewBuildsPending.count === 0) {
       __overviewBuildsPending.count++;
       let late = false;
-      const build = buildOverview(ctx.cwd, generation)
+      const build = buildOverview(ctx, generation)
         .then((built) => {
           overview = built.overview?.text;
           if (!late || generation !== sessionGeneration) return;

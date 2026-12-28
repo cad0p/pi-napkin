@@ -965,6 +965,64 @@ describe("vault overview (session context)", () => {
       expect(notifyCalls[0].message).toContain("fixture build failed");
     });
 
+    test("a failed database is told once per session, and the overview still comes", async () => {
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      const withProblem = (state: string) =>
+        vi.stubEnv(
+          "NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY",
+          writeFixtureChild(
+            `${state}.mjs`,
+            `process.send({ overview: { overview: [{ path: "a", notes: 1 }], problem: { state: "${state}", reason: "why\\nstack" } } });\n`,
+          ),
+        );
+
+      withProblem("rebuilt");
+      const { injected, notifyCalls, handlers } = await runSessionStart(vault, {
+        hasUI: true,
+      });
+      expect(injected).toEqual([
+        "<napkin-overview>\na/\n  notes: 1\n</napkin-overview>",
+      ]);
+      expect(notifyCalls).toEqual([
+        {
+          level: "warning",
+          message:
+            "napkin-context: the vault overview's database was unusable and has been rebuilt (why)",
+        },
+      ]);
+
+      // A rewind builds it again in the same session.
+      const rewind = async () => {
+        await handlers.get("session_tree")?.(
+          { fromExtension: true, summaryEntry: { parentId: null } },
+          {
+            cwd: vault,
+            hasUI: true,
+            ui: {
+              notify: (message: string, level: string) =>
+                notifyCalls.push({ message, level }),
+            },
+            sessionManager: {
+              buildSessionProjection: () => ({ entries: [] }),
+              appendCustomMessageEntry: (_type: string, text: string) =>
+                injected.push(text),
+            },
+          } as never,
+        );
+        await flushBackgroundWork();
+      };
+      await rewind();
+      expect(notifyCalls).toHaveLength(1);
+
+      withProblem("outdated");
+      await rewind();
+      expect(notifyCalls).toHaveLength(2);
+      expect(notifyCalls[1].message).toContain("may be out of date (why)");
+      expect(injected.at(-1)).toContain(
+        "  notes: 1\n\n(This overview may be out of date: its database was in use.)\n</napkin-overview>",
+      );
+    });
+
     test("a child that fails without a UI skips silently", async () => {
       const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
       const entry = writeFixtureChild(

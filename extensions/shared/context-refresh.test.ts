@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { refresh, renderNotes } from "./context-refresh";
+import { OUTDATED, refresh, renderNotes } from "./context-refresh";
 import { renderNote } from "./folder-notes";
 
 const overview = (...rows: [folder: string, words: string, notes: number][]) =>
@@ -34,6 +34,16 @@ test("one message with the changed note and folders, once", () => {
       { id: "p" },
     ],
   });
+});
+
+test("changes from an overview that may be out of date say so", () => {
+  const stale = (text: string) => text.replace("\n</", `\n\n${OUTDATED}\n</`);
+  const same = stale(overview(["a", "x", 1], ["b", "y", 1]));
+  expect(refresh(shown, [root("blue")], same, false)).toEqual({ edits: [] });
+  const now = stale(overview(["a", "z", 1], ["b", "y", 1]));
+  expect(refresh(shown, [root("blue")], now, false).add).toContain(
+    `  notes: 1\n${OUTDATED}\n</napkin-overview-changes>`,
+  );
 });
 
 test("an overview that isn't built is not spoken of; a removed note is", () => {
