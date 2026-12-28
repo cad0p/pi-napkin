@@ -38,6 +38,7 @@ for (const file of [
   "worker.ts",
   "server.ts",
   "web.tsx",
+  "readable.ts",
   "commands.tsx",
   "web.module.css",
 ])
