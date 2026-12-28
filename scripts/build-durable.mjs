@@ -1,7 +1,7 @@
 // Builds the plugin folder a slice lays for Pi Roam, with the one file bb's durable half loads too (distill.js):
 // neither host can resolve this package's folders where a slice lays them.
 //
-//   node scripts/build-durable.mjs [folder]     default dist/pc-distill
+//   node scripts/build-durable.mjs [folder] [version]     default dist/pc-distill and the release's version
 import {
   copyFileSync,
   mkdirSync,
@@ -14,7 +14,7 @@ import { build } from "esbuild";
 import { releaseVersion } from "./release-version.mjs";
 
 const folder = process.argv[2] ?? "dist/pc-distill";
-const version = releaseVersion();
+const version = process.argv[3] ?? releaseVersion();
 rmSync(folder, { recursive: true, force: true });
 mkdirSync(folder, { recursive: true });
 await build({

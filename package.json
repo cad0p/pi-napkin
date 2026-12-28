@@ -46,6 +46,7 @@
     "extensions/**/README.md",
     "!extensions/**/test-fixtures/**",
     "dist/steering",
+    "dist/pc",
     "skills",
     "README.md",
     "CHANGELOG.md",
@@ -63,6 +64,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/build-helper.mjs",
     "prepare": "pnpm build",
+    "prepack": "node scripts/build-npm.mjs",
     "lint": "biome check extensions/",
     "lint:fix": "biome check --write extensions/",
     "typecheck": "tsc --noEmit",

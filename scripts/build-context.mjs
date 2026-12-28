@@ -1,7 +1,7 @@
 // Builds the plugin folder a slice lays for Pi Roam and bb: one context.js, an adapter for each.
 // Run scripts/build-helper.mjs first: the tools' declarations are asked of the extension itself.
 //
-//   node scripts/build-context.mjs [folder]     default dist/pc-napkin
+//   node scripts/build-context.mjs [folder] [version]     default dist/pc-napkin and the release's version
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
@@ -15,7 +15,7 @@ import { build } from "esbuild";
 import { releaseVersion } from "./release-version.mjs";
 
 const folder = process.argv[2] ?? "dist/pc-napkin";
-const version = releaseVersion();
+const version = process.argv[3] ?? releaseVersion();
 const { tools } = JSON.parse(
   execFileSync(
     process.execPath,
