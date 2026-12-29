@@ -14,6 +14,7 @@ import {
   KEEP_NAME_MARKER,
   makeVault,
   nameHint,
+  pointDefaultAt,
 } from "./auto-vault";
 
 let home: string;
@@ -216,6 +217,42 @@ test("a config that cannot be read is not a machine with no notes: nothing made,
     expect(fs.existsSync(path.join(home, DEFAULT_VAULT_NAME))).toBe(false);
     expect(said.join("\n")).toContain(config);
   }
+});
+
+test("a rename follows in the machine's default only when the line names that vault, and never overwrites another", () => {
+  const configDir = path.join(home, ".config", "napkin");
+  fs.mkdirSync(configDir, { recursive: true });
+  const config = path.join(configDir, "config.json");
+  const old = path.join(home, "personal", "github", "kb");
+  const moved = path.join(home, "personal", "github", "mine");
+
+  // Nothing written down: nothing to follow, and nothing created.
+  expect(pointDefaultAt(moved, old).moved).toBe(false);
+  expect(fs.existsSync(config)).toBe(false);
+
+  // The line names this vault: it follows, and the other keys are kept.
+  const written = JSON.stringify({ vault: old, theme: "dark" }, null, 2);
+  fs.writeFileSync(config, `${written}\n`);
+  const followed = pointDefaultAt(moved, old);
+  expect(followed.moved).toBe(true);
+  expect(JSON.parse(fs.readFileSync(config, "utf-8"))).toEqual({
+    vault: moved,
+    theme: "dark",
+  });
+
+  // The line names ANOTHER vault: that is somebody's choice, and a rename changes nothing.
+  const other = JSON.stringify({ vault: path.join(home, "elsewhere") });
+  fs.writeFileSync(config, other);
+  const kept = pointDefaultAt(moved, old);
+  expect(kept.moved).toBe(false);
+  expect(kept.why).toContain("another folder");
+  expect(fs.readFileSync(config, "utf-8")).toBe(other);
+
+  // A config that cannot be read is not rewritten either.
+  const broken = '{"vault": "/x",}';
+  fs.writeFileSync(config, broken);
+  expect(pointDefaultAt(moved, old).moved).toBe(false);
+  expect(fs.readFileSync(config, "utf-8")).toBe(broken);
 });
 
 test("a vault whose content root is outside its own folder is the vault, and reading it back from the config folder finds it", () => {
