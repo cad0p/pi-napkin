@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🐛 Bug Fixes
+
+- *(napkin-context)* A vault that is away is not made beside, and a link to it is never deleted (closes #313)
+
+
 ## [0.8.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
