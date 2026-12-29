@@ -7,12 +7,19 @@ import type { FacetSelf } from "@earendil-works/pi-roam/v1";
 import {
   type Command,
   command,
+  pageHold,
   plugin,
   TerminalIcon,
   useAction,
   useCommand,
   useHeld,
+  useRegistry,
 } from "@earendil-works/pi-roam/v1/web";
+import { CommandGroup } from "@earendil-works/pi-roam/v1/web/commands";
+import {
+  CommandMenu,
+  type CommandMenuValue,
+} from "@earendil-works/pi-roam/v1/web/kit";
 import {
   SessionParts,
   type SideCommandsProps,
@@ -38,10 +45,37 @@ type Typed = (args: string) => Promise<void>;
 type Act = (what: "run" | "auto", to: string) => Promise<void>;
 /** The chats this page shows. The patch doesn't say where a command was typed, so with two of them none is guessed. */
 const shown = new Set<Act>();
+/** How many chats have their box on this page, ready or not. None: the start page, where no chat has begun. */
+let boxes = 0;
+let menu: CommandMenuValue | undefined;
+
+/**
+ * The start page's box is emptied by a typed command and shows nothing of its failure, so a person would believe that
+ * saving is off. It is said on a page of the command menu, which stays until it is closed.
+ */
+function sayNotBegun(): void {
+  if (menu === undefined) throw new Error("No chat has begun here yet.");
+  menu.open(
+    <CommandGroup title={messages.message("notBegun")}>{null}</CommandGroup>,
+  );
+}
+
+/** Keeps the page's command menu at hand for a command typed where no chat is. */
+function MenuAtHand() {
+  const now = useRegistry(CommandMenu);
+  useEffect(() => {
+    menu = now;
+    return () => {
+      menu = undefined;
+    };
+  }, [now]);
+  return null;
+}
 
 const typed =
   (what: "run" | "auto"): Typed =>
   async (args) => {
+    if (boxes === 0) return sayNotBegun();
     const [act, another] = shown;
     if (act === undefined)
       throw new Error(
@@ -67,6 +101,12 @@ function Commands({ session, conversation }: SideCommandsProps<undefined>) {
   const chat = hold.kind === "ready" ? hold.held.can.send : undefined;
   const action = useAction(chat);
   const { run, overlap } = action;
+  useEffect(() => {
+    boxes++;
+    return () => {
+      boxes--;
+    };
+  }, []);
   useCommand(RunNow, chat && (() => run((ctx) => chat.run({}, ctx))));
   useCommand(Toggle, chat && (() => run((ctx) => chat.auto({ to: "" }, ctx))));
   useEffect(() => {
@@ -90,6 +130,7 @@ export function distillCommands(self: FacetSelf): void {
   takeNames();
   command(self, RunNow);
   command(self, Toggle);
+  pageHold(self, MenuAtHand);
   self.contribute(SessionParts, [
     sidePart({
       token: Part,

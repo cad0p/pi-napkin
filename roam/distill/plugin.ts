@@ -8,6 +8,8 @@ export const PATCHED = true;
 
 export const messages = distillPlugin.messages({
   en: {
+    notBegun:
+      "Nothing changed. Send the chat's first message, then type the command again.",
     run: "Distill: save to your notes now",
     tickUse: "Save to your notes",
     toggle: "Distill: turn saving by itself off or on in this chat",
