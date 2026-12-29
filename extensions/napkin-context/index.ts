@@ -513,7 +513,10 @@ export default function (pi: ExtensionAPI) {
    * exit. The child is always SIGKILLed here once settled, so none of its
    * memory is retained and no orphan outlives the build.
    */
-  function runOverviewInChild(cwd: string): Promise<RawOverview> {
+  function runOverviewInChild(
+    cwd: string,
+    configDir?: string | null,
+  ): Promise<RawOverview> {
     return new Promise<RawOverview>((resolve, reject) => {
       __overviewChildPid.pid = null;
       let child: ChildProcess;
@@ -602,7 +605,9 @@ export default function (pi: ExtensionAPI) {
       });
 
       try {
-        child.send({ cwd }, (err) => {
+        // The config folder of the vault the session resolved, for the same reason the tools get it: a
+        // nested or BOM'd-config vault is not reachable from the session's folder (see getNapkin).
+        child.send({ cwd: configDir ?? cwd }, (err) => {
           if (err) settle(false, err);
         });
       } catch (err) {
@@ -631,7 +636,7 @@ export default function (pi: ExtensionAPI) {
     try {
       const raw = overviewChildDisabled()
         ? await getOverview(ctx.cwd, vaultConfigPath)
-        : await runOverviewInChild(ctx.cwd);
+        : await runOverviewInChild(ctx.cwd, vaultConfigPath);
       const problem = raw?.problem;
       if (
         problem &&
