@@ -199,6 +199,46 @@ it("lets only so many runs go at once, and takes no path for a name", () => {
   expect(fs.existsSync(path.join(vault, ".git", "config"))).toBe(true);
 });
 
+it("a chat makes its vault where pi's own setting says, and a save never makes one", async () => {
+  // pi's setting is the pi CLI's, and it is the SAME file: a piercloud's terminal pi and this chat must not make
+  // two vaults in two places.
+  const place = path.join(dir, "personal", "github");
+  fs.mkdirSync(path.join(place, "Garden", ".napkin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(place, "Garden", ".napkin", "config.json"),
+    '{"vault":{"root":".."}}',
+  );
+  fs.writeFileSync(
+    path.join(place, "Garden", "a.md"),
+    "# A\n\nthe garden one\n",
+  );
+  const settings = path.join(dir, ".pi", "agent");
+  fs.mkdirSync(settings, { recursive: true });
+  // The app finds pi's settings folder the way pi itself does.
+  vi.stubEnv("PI_CODING_AGENT_DIR", settings);
+  fs.writeFileSync(
+    path.join(settings, "settings.json"),
+    JSON.stringify({ napkin: { autoVault: { place: "~/personal/github" } } }),
+  );
+  await answerHere({ op: "call", tool: "kb_read", params: {} }, dir);
+  // NOTHING WAS MADE BESIDE IT (the vault in pi's place is the machine's), and the machine now points there:
+  // that is where every later call — the CLI's too — reads its notes.
+  expect(fs.existsSync(path.join(dir, "kb"))).toBe(false);
+  const config = path.join(dir, "config", "napkin", "config.json");
+  expect(fs.existsSync(config)).toBe(true);
+  expect(fs.readFileSync(config, "utf-8")).toContain(
+    path.join(place, "Garden"),
+  );
+  const read = await answerHere(
+    { op: "call", tool: "kb_read", params: { file: "a" } },
+    path.join(place, "Garden"),
+  );
+  expect(JSON.stringify(read)).toContain("the garden one");
+  // A SAVE, on a machine that has a vault it cannot reach from this folder, makes none either.
+  const said = landed(landing(["--check"], dir)).say;
+  expect(said).not.toContain("one was not made");
+}, 30_000);
+
 it("answers a chat without notes in one sentence, and a chat with them as the CLI does", async () => {
   // A MACHINE THAT CANNOT MAKE ONE: ~/kb is a folder that is not a vault, and the home's only vault sits two
   // levels down, where this listing (the home's top level, as the CLI's is) does not look.

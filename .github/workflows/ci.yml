@@ -160,6 +160,10 @@ jobs:
           printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
           cd "$smoke"
           export XDG_CONFIG_HOME="$smoke/config" XDG_STATE_HOME="$smoke/state"
+          # A chat asks and MAKES one when the machine has none (vaultHere): this smoke asks what a chat is TOLD when
+          # nothing can be made, so its home has a ~/kb that is not a vault and its place is pi's own setting.
+          export HOME="$smoke/home"
+          mkdir -p "$HOME/kb" && printf '# mine\n' > "$HOME/kb/mine.md"
           node plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_read","params":{"file":"x"}}' | tee /dev/stderr | grep -q 'no notes folder'
           node plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=refused'
           cd vault

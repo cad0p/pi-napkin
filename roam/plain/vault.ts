@@ -2,8 +2,12 @@
 import * as os from "node:os";
 import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
 import {
+  autoVaultFromSettingsFiles,
   autoVaultSetting,
+  awaySentence,
   makeVault,
+  namedVault,
+  unreadableSentence,
 } from "../../extensions/napkin-context/auto-vault.ts";
 
 /** What a chat's vault is, or why it has none. `missing` tells apart the one reason that a vault may be MADE for: no vault
@@ -28,11 +32,34 @@ export function vaultOf(cwd: string): VaultHere {
           up +
           '"}}',
       };
-    // NO VAULT AT ALL. this is the SAVE's answer (land.ts keeps vaultOf; a save never makes one), so it must not claim
-    // that making one was tried and failed. The chat's own answer, with the maker's reason in it, is vaultHere's.
+    // NO VAULT AT ALL — the ONE case that a maker may cure, and it is asked with napkin's own words for it, never
+    // with "anything that went wrong": a vault whose config is unreadable (`{"vault":{"root":5}}`) throws the same
+    // kind of Error and is the person's to repair, not a reason to make a second one. This is also the SAVE's answer
+    // (land.ts keeps vaultOf; a save never makes one), so it must not claim that a making was tried and failed.
+    if (
+      error instanceof Error &&
+      error.name === "VaultNotFoundError" &&
+      said.startsWith("No napkin vault found")
+    ) {
+      // NAMED AND AWAY IS NOT "NO NOTES YET": napkin counts a stale path as unset, so a vault on a disk that is not
+      // mounted arrives here as "no vault found". The save's sentence must say what is true of that machine, or a
+      // person reads that their notes never existed.
+      const named = namedVault();
+      if (named.kind === "named")
+        return { missing: true, why: awaySentence(named.at) };
+      if (named.kind === "unreadable")
+        return {
+          missing: true,
+          why: unreadableSentence(named.configPath, named.why),
+        };
+      return {
+        missing: true,
+        why: 'there is no notes folder for these notes yet: a chat makes one when it opens, and a save writes into the folder the machine then has. To use one you already have, name it as "vault" in ~/.config/napkin/config.json',
+      };
+    }
+    // ANY OTHER REFUSAL is about a vault that is there: said as it is (an unreadable config, no "vault.root").
     return {
-      missing: true,
-      why: 'there is no notes folder for these notes yet: a chat makes one when it opens, and a save writes into the folder the machine then has. To use one you already have, name it as "vault" in ~/.config/napkin/config.json',
+      why: said === "" ? "the notes folder can't be read" : said,
     };
   }
 }
@@ -57,10 +84,18 @@ export function vaultHere(cwd: string): VaultHere {
   // without that line sends the person to run `napkin init`, which writes the machine's default when it makes
   // a vault — the very line a refusal may just have kept.
   const said: string[] = [];
-  const made = makeVault(autoVaultSetting(undefined), os.homedir(), (line) =>
-    said.push(
-      line.replace(/^\[napkin-context\] no notes vault was made: /, ""),
-    ),
+  const made = makeVault(
+    // THE PLACE IS THE MACHINE'S OWN SETTING, not this app's guess: a piercloud's terminal pi and this chat must
+    // look in the same folder (pi's `napkin.autoVault`), or one of them makes a second vault beside the other's.
+    autoVaultSetting(autoVaultFromSettingsFiles()),
+    os.homedir(),
+    (line) =>
+      said.push(
+        line.replace(
+          /^\[napkin-context\] no notes vault was made(?:: | in \S+: )/,
+          "",
+        ),
+      ),
   );
   if (made !== null) return made;
   return {

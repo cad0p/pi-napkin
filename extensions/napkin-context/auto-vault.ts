@@ -92,6 +92,41 @@ export function autoVaultSetting(raw: unknown): AutoVaultSetting {
   return setting;
 }
 
+/**
+ * The same setting, read from pi's own settings FILE — for an app that has no pi to ask.
+ *
+ * Pi Roam runs the same extension with no `getSettings`, and the two apps must not disagree about the place: a
+ * piercloud's terminal pi and its chats share one home, and `napkin.autoVault` there is the machine's answer
+ * (pc-pi-tree writes it). A file that is not there, or cannot be read, is a machine with no setting: the defaults
+ * are the answer, never a failure.
+ */
+export function autoVaultFromSettingsFiles(
+  homeDir: string = os.homedir(),
+): unknown {
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR && process.env.PI_CODING_AGENT_DIR !== ""
+      ? process.env.PI_CODING_AGENT_DIR
+      : path.join(homeDir, ".pi", "agent");
+  for (const file of [
+    path.join(agentDir, "settings.json"),
+    path.join(homeDir, ".pi", "settings.json"),
+  ]) {
+    try {
+      const raw = JSON.parse(
+        fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""),
+      );
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+        continue;
+      const autoVault = (raw as { napkin?: { autoVault?: unknown } }).napkin
+        ?.autoVault;
+      if (autoVault !== undefined) return autoVault;
+    } catch {
+      // not there, or not something this can read: the next file, then the defaults
+    }
+  }
+  return undefined;
+}
+
 /** One word, printed back, typed again and put in an address without surprise. */
 function usableName(name: string): boolean {
   if (name.trim() !== name || name === "" || name === "." || name === "..")
