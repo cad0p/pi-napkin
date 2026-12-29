@@ -379,7 +379,7 @@ export function contextExtension(app: App) {
     // A notes folder that is set and can't be opened: the person's to know, once, and never the model's.
     let tell = "";
     const expected: number =
-      (task.state?.checkpoint?.expected ?? 0) + (early ? 1 : 0);
+      (task.state.checkpoint.expected ?? 0) + (early ? 1 : 0);
     await runtime.commit(async (tx: Any) => {
       if (got.error !== undefined) {
         const failed: number = task.state.checkpoint.failed;

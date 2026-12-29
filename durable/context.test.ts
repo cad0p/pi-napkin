@@ -64,7 +64,7 @@ it("brings the overview once per chat, and the sentence once per folder", async 
     // leaves its state in the commit, never in what it returns.
     state = undefined;
     const said = await phase(
-      {},
+      { state: { checkpoint: { failed: 0 } } },
       {
         conversationId: 7,
         entries: async () => ({ items: inChat }),
@@ -230,7 +230,7 @@ it("lets a new chat's first request wait for the folders' notes, and keeps them 
   await napkin.start(tx, 7);
   const sent = before({ messages }, api, {});
   await (napkin.tasks[0] as any).definition.phases.notes(
-    {},
+    { state: { checkpoint: { failed: 0 } } },
     {
       conversationId: 7,
       entries: async () => ({ items: [] }),
