@@ -9,6 +9,7 @@ import {
   mayRun,
   modelOf,
   runName,
+  vaultOf,
   wholeRounds,
   workingOn,
 } from "./distill";
@@ -143,6 +144,13 @@ describe("the landing step's line", () => {
     expect(
       landed("pc-distill-land outcome=landed sha=ab files=0 where=machine"),
     ).toEqual({ outcome: "landed", sha: "ab", files: "0", where: "machine" });
+  });
+
+  it("names the vault that was found, spaces and all", () => {
+    expect(
+      vaultOf("x\npc-distill-land outcome=on every=9 vault=/home/x/My notes\n"),
+    ).toBe("/home/x/My notes");
+    expect(vaultOf("pc-distill-land outcome=on every=9")).toBeUndefined();
   });
 
   it("keeps a base64 value's padding", () => {
