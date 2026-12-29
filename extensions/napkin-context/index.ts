@@ -33,14 +33,7 @@ import {
 } from "../shared/custom-types";
 import { readNotes } from "../shared/folder-notes";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
-import {
-  autoVaultSetting,
-  awaySentence,
-  makeVault,
-  namedVault,
-  nameHint,
-  unreadableSentence,
-} from "./auto-vault";
+import { autoVaultSetting, makeVault, nameHint } from "./auto-vault";
 
 /**
  * The vault this machine makes for itself when it has none (auto-vault.ts).
@@ -60,6 +53,7 @@ import {
 function makeVaultFromSettings(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
+  say?: (line: string) => void,
 ): VaultInfo | null {
   if (ctx.mode !== "tui") return null;
   let raw: unknown;
@@ -70,7 +64,10 @@ function makeVaultFromSettings(
   } catch {
     // A settings file pi cannot read is not a reason to leave the machine without notes.
   }
-  return makeVault(autoVaultSetting(raw));
+  const setting = autoVaultSetting(raw);
+  return say === undefined
+    ? makeVault(setting)
+    : makeVault(setting, undefined, say);
 }
 
 /**
@@ -110,19 +107,6 @@ function reportNoVault(
     // showStatus, or nothing explains why no vault context was injected.
     ctx.ui.setStatus("napkin", ctx.ui.theme.fg("dim", "napkin: no vault"));
   }
-}
-
-/**
- * What to say when the maker refused because of napkin's own config: the same words its one stderr line
- * used (auto-vault.ts), or nothing when the config is no reason — then napkin's message is the true one.
- */
-function refusalSentence(): string | undefined {
-  const config = namedVault();
-  if (config.kind === "unreadable")
-    return unreadableSentence(config.configPath, config.why);
-  if (config.kind === "named")
-    return `no notes folder is used right now: ${awaySentence(config.at)}`;
-  return undefined;
 }
 
 function loadShowStatus(vaultPath: string): boolean {
@@ -367,10 +351,13 @@ function overviewChildTimeoutMs(): number {
     : OVERVIEW_CHILD_TIMEOUT_MS;
 }
 
-function getNapkin(cwd: string): Napkin {
+function getNapkin(cwd: string, root?: string | null): Napkin {
   // The SDK is loaded here, on first use, not at extension load (#149).
   const { Napkin } = loadNapkinSdk();
-  return new Napkin(cwd, {
+  // THE VAULT THE SESSION RESOLVED, when there is one: napkin's own resolver follows only the ordinary
+  // `.napkin` layout and reads the config without a BOM (`findVault(cwd)` would answer "no vault" for a
+  // named nested vault or a BOM'd config, and the tools would fail while the session announced one).
+  return new Napkin(root ?? cwd, {
     searchFreshnessMs: SEARCH_FRESHNESS_MS,
     backgroundRefresh: SEARCH_BACKGROUND_REFRESH,
   });
@@ -741,21 +728,31 @@ export default function (pi: ExtensionAPI) {
       // name another place. Only "no vault found" is cured: napkin throws the
       // same VaultNotFoundError for a refused legacy layout, which is a fact
       // about a vault that already exists, so the message is what says which.
+      // THE MAKER'S OWN LINE IS WHAT AN AGENT SHOULD READ WHEN IT REFUSED. napkin's sentence sends an agent
+      // to `napkin init`, and that init writes the machine's default when it makes a vault
+      // (napkin's commands/init.ts) — the very line a refusal may just have kept. A refusal that said
+      // nothing (two vaults beside the place, a folder inside a vault) leaves napkin's message alone.
+      const said: string[] = [];
       const made =
         e instanceof Error &&
         e.name === "VaultNotFoundError" &&
         e.message.startsWith("No napkin vault found")
-          ? makeVaultFromSettings(pi, ctx)
+          ? makeVaultFromSettings(pi, ctx, (line) => said.push(line))
           : null;
       if (made === null) {
         hasVault = false;
         vaultRoot = null;
         vaultConfigPath = null;
-        // A REFUSAL THAT IS NOT "NO VAULT" GETS WORDS OF ITS OWN. When napkin's config names a vault that
-        // is away right now, or cannot be read at all, the maker refuses (auto-vault.ts) — and napkin's own
-        // sentence would tell the agent to run `napkin init`, which writes the machine's default when it
-        // makes a vault: the very line that was just refused. So the agent is told what is true instead.
-        reportNoVault(pi, ctx, e, refusalSentence());
+        reportNoVault(
+          pi,
+          ctx,
+          e,
+          said.length
+            ? said
+                .map((line) => line.replace(/^\[napkin-context\] /, ""))
+                .join("\n")
+            : undefined,
+        );
         return;
       }
       vault = made;
@@ -1042,7 +1039,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd);
+      const n = getNapkin(ctx.cwd, vaultRoot);
       const page = params.page ?? 1;
       // Async: on a large vault a sync search holds pi's event loop for
       // seconds (UI and timers frozen). Same results, same options; the
@@ -1125,7 +1122,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd);
+      const n = getNapkin(ctx.cwd, vaultRoot);
       const result = n.read(params.file, {
         section: params.section,
         page: params.page,
@@ -1164,7 +1161,7 @@ export default function (pi: ExtensionAPI) {
       file: Type.String({ description: "File name or path" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd);
+      const n = getNapkin(ctx.cwd, vaultRoot);
       let headings: { level: number; text: string; line: number }[];
       try {
         headings = n.outline(params.file);

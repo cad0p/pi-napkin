@@ -268,12 +268,90 @@ test("a link at the vault's name whose target is away is not deleted: nothing ma
   }
   expect(fs.existsSync(path.join(home, ".config"))).toBe(false);
 
-  // And once the disk is there, the vault behind the link is the machine's, used as it is: the link
-  // is the name, so nothing is made beside it.
+  // And once the disk is there and it is the only vault in the home, the vault behind the link is the
+  // machine's, used as it is: the link is the name, so nothing is made beside it.
+  fs.rmSync(path.join(home, "Garden"), { recursive: true, force: true });
   vaultAt(away);
   const used = makeVault(autoVaultSetting(undefined));
   expect(used?.contentPath).toBe(link);
   expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+});
+
+test("a config nothing can be resolved from never throws out of the maker: one line, nothing made", () => {
+  // "vault": "~" is refused by napkin's own resolver (home is never a vault), and a stray ~/.napkin makes
+  // findVault throw; a named nested vault whose config has no "vault.root" is the legacy layout, which it
+  // refuses too. Both used to be able to throw out of a session start.
+  const configDir = path.join(home, ".config", "napkin");
+  fs.mkdirSync(configDir, { recursive: true });
+  const config = path.join(configDir, "config.json");
+  const said: string[] = [];
+  const before = console.error;
+  console.error = (...args: unknown[]) => {
+    said.push(args.join(" "));
+  };
+  try {
+    fs.mkdirSync(path.join(home, ".napkin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".napkin", "config.json"),
+      JSON.stringify({ vault: { root: ".." } }),
+    );
+    fs.writeFileSync(config, JSON.stringify({ vault: "~" }));
+    expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+
+    fs.rmSync(path.join(home, ".napkin"), { recursive: true, force: true });
+    const legacy = path.join(home, "Notes");
+    fs.mkdirSync(path.join(legacy, ".obsidian", "napkin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(legacy, ".obsidian", "napkin", "config.json"),
+      "{}",
+    );
+    fs.writeFileSync(config, JSON.stringify({ vault: legacy }));
+    expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+  } finally {
+    console.error = before;
+  }
+  expect(said.length).toBeGreaterThan(0);
+  expect(fs.existsSync(path.join(home, DEFAULT_VAULT_NAME))).toBe(false);
+});
+
+test("a config that is itself a link to a disk that is not mounted is somebody's config, not an absent one", () => {
+  const configDir = path.join(home, ".config", "napkin");
+  fs.mkdirSync(configDir, { recursive: true });
+  const away = path.join(home, "mnt", "config.json");
+  const config = path.join(configDir, "config.json");
+  fs.symlinkSync(away, config);
+  const said: string[] = [];
+  const before = console.error;
+  console.error = (...args: unknown[]) => {
+    said.push(args.join(" "));
+  };
+  try {
+    expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+  } finally {
+    console.error = before;
+  }
+  expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
+  expect(fs.existsSync(path.join(home, DEFAULT_VAULT_NAME))).toBe(false);
+  expect(said.join("\n")).toContain(config);
+});
+
+test("a vault at the name itself does not stop two beside it from leaving nothing, and a plain folder there does not hide one", () => {
+  // Back to 0.8.0's order: the folder's listing answers first, the taken name second. A ~/kb that is a
+  // vault with a second vault beside it is still two — nothing is picked. A plain ~/kb folder beside one
+  // vault does not hide that vault.
+  vaultAt(path.join(home, DEFAULT_VAULT_NAME));
+  const other = vaultAt(path.join(home, "Garden"));
+  expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+  fs.rmSync(other, { recursive: true, force: true });
+
+  fs.rmSync(path.join(home, DEFAULT_VAULT_NAME), {
+    recursive: true,
+    force: true,
+  });
+  fs.mkdirSync(path.join(home, DEFAULT_VAULT_NAME));
+  fs.writeFileSync(path.join(home, DEFAULT_VAULT_NAME, "mine.md"), "# mine\n");
+  const garden = vaultAt(path.join(home, "Garden"));
+  expect(makeVault(autoVaultSetting(undefined))?.contentPath).toBe(garden);
 });
 
 test("two vaults beside each other leave nothing, and never a vault inside a vault", () => {

@@ -195,7 +195,12 @@ export function namedVault(homeDir: string = os.homedir()): ConfigVault {
       fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, ""),
     );
   } catch (error) {
-    if ((error as { code?: unknown }).code === "ENOENT")
+    // A config that is itself a LINK to a file on a disk that is not mounted answers ENOENT too — and that
+    // is somebody's config, not an absent one: `lstat` tells them apart.
+    if (
+      (error as { code?: unknown }).code === "ENOENT" &&
+      !nameTaken(configPath)
+    )
       return { kind: "none" };
     return {
       kind: "unreadable",
@@ -302,63 +307,56 @@ function useVault(dir: string, homeDir: string): VaultInfo {
  * away right now (see {@link namedVault}): the person's notes are elsewhere, not missing.
  *
  * Returns the resolved vault, or null when nothing was made. Never throws: a session that cannot make
- * a vault goes on as before, with napkin's own message, and the reason is one line on stderr — a
- * silent nothing is what leaves a person with three dead tools and no idea why.
+ * a vault goes on as before, with napkin's own message, and the reason is one line — a silent nothing is
+ * what leaves a person with three dead tools and no idea why. `say` is where that line goes (stderr by
+ * default; a caller that answers a person or an agent passes its own, so the two say the same words).
  */
 export function makeVault(
   setting: AutoVaultSetting,
   homeDir: string = os.homedir(),
+  say: (line: string) => void = (line) => console.error(line),
 ): VaultInfo | null {
   const place = expandHome(setting.place, homeDir);
   const target = path.join(place, setting.name);
-  // A VAULT THIS MACHINE NAMES IS NOT ONE TO MAKE BESIDE. Named by this package, by `napkin init`, or
-  // by the person by hand, the `vault` line is the one thing that says where somebody's notes are.
-  const config = namedVault(homeDir);
-  // A config that cannot be told from is not an empty one: making a vault here would end with napkin's
-  // writer replacing the file it could not parse (it starts from {}), taking every other key with it.
-  if (config.kind === "unreadable") {
-    console.error(
-      `[napkin-context] no notes vault was made: ${unreadableSentence(config.configPath, config.why)}`,
-    );
-    return null;
-  }
-  if (config.kind === "named") {
-    // Named and THERE — in either layout — is the machine's vault, and nothing is made beside it. (napkin's
-    // own resolver only follows the ordinary layout, so a nested one arrives here.)
-    if (isVaultRoot(config.at)) return useVault(config.at, homeDir);
-    // Named and AWAY is not absent: a disk that is not mounted, a folder that moved. Nothing is made,
-    // nothing is written — the line that names them stays exactly as it is.
-    console.error(
-      `[napkin-context] no notes vault was made: ${awaySentence(config.at, homeDir)}`,
-    );
-    return null;
-  }
   // Set only while a folder this call made is not yet a whole vault: that one is
   // this call's to remove again if the scaffolder breaks halfway.
   let halfMade = false;
   try {
+    // A VAULT THIS MACHINE NAMES IS NOT ONE TO MAKE BESIDE. Named by this package, by `napkin init`, or
+    // by the person by hand, the `vault` line is the one thing that says where somebody's notes are.
+    const config = namedVault(homeDir);
+    // A config that cannot be told from is not an empty one: making a vault here would end with napkin's
+    // writer replacing the file it could not parse (it starts from {}), taking every other key with it.
+    if (config.kind === "unreadable") {
+      say(
+        `[napkin-context] no notes vault was made: ${unreadableSentence(config.configPath, config.why)}`,
+      );
+      return null;
+    }
+    if (config.kind === "named") {
+      // Named and THERE — in either layout — is the machine's vault, and nothing is made beside it.
+      // (napkin's own resolver follows only the ordinary layout, so a nested one arrives here.)
+      if (isVaultRoot(config.at)) return useVault(config.at, homeDir);
+      // Named and AWAY is not absent: a disk that is not mounted, a folder that moved. Nothing is made,
+      // nothing is written — the line that names them stays exactly as it is.
+      say(
+        `[napkin-context] no notes vault was made: ${awaySentence(config.at, homeDir)}`,
+      );
+      return null;
+    }
     // Inside a vault that already exists, nothing is made: an inner vault would answer for everything
     // under it, and the outer one would keep answering for everything else. A place that is itself a
     // symlink hides that from the walk, so both the path and what it points at are asked.
     if (findAncestorVault(place) || findAncestorVault(realOr(place)))
       return null;
-    // A name that is already taken is somebody's: taken names are never written into, and a vault
-    // that is already one is used as it is. `lstat` and not `exists`: a LINK whose target is away (a
-    // disk that is not mounted) is a taken name too, and the scaffolder's failure below used to delete
-    // it — the person's link to their notes, gone, on a machine where the notes were only unplugged.
-    // Asked BEFORE the folder is listed, because a link that is away is not in that listing (nothing
-    // under it can be read) and the vault beside it would then be picked as the machine's instead.
-    if (nameTaken(target)) {
-      if (isVaultRoot(target)) return useVault(target, homeDir);
-      const away = linkAway(target);
-      if (away !== null) {
-        console.error(
-          `[napkin-context] no notes vault was made: ${awaySentence(away, homeDir)} (${target} is a link to that folder)`,
-        );
-        return null;
-      }
-      console.error(
-        `[napkin-context] no notes vault was made in ${place}: ${target} is already a folder, and it is not a vault`,
+    // A LINK at the vault's name whose target is away is this machine's own way to its notes, and the
+    // listing below cannot see it (nothing under it can be read). Asked for FIRST, so that a vault
+    // beside it is not picked as the machine's instead. `lstat` and not `exists`, always: `exists`
+    // answers "no" for a link into a disk that is not mounted.
+    const awayLink = linkAway(target);
+    if (awayLink !== null) {
+      say(
+        `[napkin-context] no notes vault was made: ${awaySentence(awayLink, homeDir)} (${target} is a link to that folder)`,
       );
       return null;
     }
@@ -367,6 +365,16 @@ export function makeVault(
     // Two vaults beside each other make every reader's "which one" answer ambiguous; a third made here
     // would be one more of them.
     if (existing.many) return null;
+    // A name that is already taken is somebody's: taken names are never written into, and a vault that
+    // is already one is used as it is. `lstat`, so a file, a folder and a link whose target is there all
+    // count (the link whose target is away was answered above).
+    if (nameTaken(target)) {
+      if (isVaultRoot(target)) return useVault(target, homeDir);
+      say(
+        `[napkin-context] no notes vault was made in ${place}: ${target} is already a folder, and it is not a vault`,
+      );
+      return null;
+    }
     const { Napkin } = loadNapkinSdk();
     fs.mkdirSync(place, { recursive: true });
     // The folder this call makes is the only one it may remove again. `mkdir` without `recursive`
@@ -378,7 +386,7 @@ export function makeVault(
     } catch (error) {
       if ((error as { code?: unknown }).code !== "EEXIST") throw error;
       if (isVaultRoot(target)) return useVault(target, homeDir);
-      console.error(
+      say(
         `[napkin-context] no notes vault was made in ${place}: ${target} was taken while this was making one, and it is not a vault`,
       );
       return null;
@@ -399,9 +407,7 @@ export function makeVault(
       }
     }
     const why = error instanceof Error ? error.message : String(error);
-    console.error(
-      `[napkin-context] no notes vault was made in ${place}: ${why}`,
-    );
+    say(`[napkin-context] no notes vault was made in ${place}: ${why}`);
     return null;
   }
 }
