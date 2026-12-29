@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 ### 🚀 Features
 
 - *(roam)* A chat with no notes makes one for the machine, as the pi CLI does (closes #311)
+- *(napkin-context)* The machine's default follows a renamed vault (closes #320)
 
 
 ## [0.8.1] - 2026-12-29
