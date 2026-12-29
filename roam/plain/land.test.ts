@@ -55,7 +55,12 @@ const notes = (text: string): string => {
 };
 
 it("says in words why there is nothing to save into", () => {
-  expect(landed(landing(["--check"], dir)).say).toContain("napkin init");
+  // A SAVE MAKES NOTHING, so its sentence says what is missing, not that a making was tried: the chat's own
+  // answer (with the maker's reason) is vaultHere's.
+  const said = landed(landing(["--check"], dir)).say;
+  expect(said).toContain("no notes folder");
+  expect(said).toContain("vault");
+  expect(said).not.toContain("one was not made");
   expect(ask("--check")).toMatchObject({ outcome: "refused" });
   expect(ask("--check").say).toContain("isn't a git repository");
   git("init", "-q", "-b", "main");
@@ -194,19 +199,101 @@ it("lets only so many runs go at once, and takes no path for a name", () => {
   expect(fs.existsSync(path.join(vault, ".git", "config"))).toBe(true);
 });
 
+it("a chat makes its vault where pi's own setting says, and a save never makes one", async () => {
+  // pi's setting is the pi CLI's, and it is the SAME file: a piercloud's terminal pi and this chat must not make
+  // two vaults in two places.
+  const place = path.join(dir, "personal", "github");
+  fs.mkdirSync(path.join(place, "Garden", ".napkin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(place, "Garden", ".napkin", "config.json"),
+    '{"vault":{"root":".."}}',
+  );
+  fs.writeFileSync(
+    path.join(place, "Garden", "a.md"),
+    "# A\n\nthe garden one\n",
+  );
+  const settings = path.join(dir, ".pi", "agent");
+  fs.mkdirSync(settings, { recursive: true });
+  // The app finds pi's settings folder the way pi itself does.
+  vi.stubEnv("PI_CODING_AGENT_DIR", settings);
+  fs.writeFileSync(
+    path.join(settings, "settings.json"),
+    JSON.stringify({ napkin: { autoVault: { place: "~/personal/github" } } }),
+  );
+  await answerHere({ op: "call", tool: "kb_read", params: {} }, dir);
+  // NOTHING WAS MADE BESIDE IT (the vault in pi's place is the machine's), and the machine now points there:
+  // that is where every later call — the CLI's too — reads its notes.
+  expect(fs.existsSync(path.join(dir, "kb"))).toBe(false);
+  const config = path.join(dir, "config", "napkin", "config.json");
+  expect(fs.existsSync(config)).toBe(true);
+  expect(fs.readFileSync(config, "utf-8")).toContain(
+    path.join(place, "Garden"),
+  );
+  const read = await answerHere(
+    { op: "call", tool: "kb_read", params: { file: "a" } },
+    path.join(place, "Garden"),
+  );
+  expect(JSON.stringify(read)).toContain("the garden one");
+});
+
+it("a save on a machine with no notes at all writes nothing, and a chat there makes one", async () => {
+  // THE SAVE FIRST, on the empty home of beforeEach (the only vault is the one beforeEach itself made, two
+  // folders down where nothing looks): no config, no ~/kb, and a sentence that says what is missing.
+  const said = landed(landing(["--check"], dir)).say;
+  expect(said).toContain("no notes folder");
+  expect(said).not.toContain("one was not made");
+  expect(fs.existsSync(path.join(dir, "config", "napkin", "config.json"))).toBe(
+    false,
+  );
+  expect(fs.existsSync(path.join(dir, "kb"))).toBe(false);
+  // THEN A CHAT, on a machine that truly has none: it makes ~/kb — the same maker, the same default, the same
+  // name — and reads from it.
+  const empty = path.join(dir, "empty");
+  fs.mkdirSync(empty);
+  // An absolute place, because os.homedir() is the machine's real home even here: the setting is what says where.
+  const settings = path.join(dir, ".pi", "agent");
+  fs.mkdirSync(settings, { recursive: true });
+  fs.writeFileSync(
+    path.join(settings, "settings.json"),
+    JSON.stringify({ napkin: { autoVault: { place: empty, name: "kb" } } }),
+  );
+  vi.stubEnv("PI_CODING_AGENT_DIR", settings);
+  const read = await answerHere(
+    { op: "call", tool: "kb_read", params: {} },
+    empty,
+  );
+  expect(fs.existsSync(path.join(empty, "kb", ".napkin", "config.json"))).toBe(
+    true,
+  );
+  expect(JSON.stringify(read)).not.toContain("no notes folder");
+}, 30_000);
+
 it("answers a chat without notes in one sentence, and a chat with them as the CLI does", async () => {
-  expect(
-    await answerHere({ op: "call", tool: "kb_read", params: {} }, dir),
-  ).toEqual({
+  // A MACHINE THAT CANNOT MAKE ONE: ~/kb is a folder that is not a vault, and the home's only vault sits two
+  // levels down, where this listing (the home's top level, as the CLI's is) does not look.
+  fs.mkdirSync(path.join(dir, "kb"));
+  fs.writeFileSync(path.join(dir, "kb", "mine.md"), "# mine\n");
+  const deeper = path.join(dir, "personal", "github");
+  fs.mkdirSync(deeper, { recursive: true });
+  const moved = path.join(deeper, "my notes");
+  fs.renameSync(vault, moved);
+  const said = await answerHere(
+    { op: "call", tool: "kb_read", params: {} },
+    dir,
+  );
+  expect(said).toEqual({
     content: [
       { type: "text", text: expect.stringContaining("no notes folder") },
     ],
   });
+  // The maker's own reason is in it, so nobody is sent to run `napkin init` (that init writes the machine's
+  // default when it makes a vault, which is the line a refusal may just have kept).
+  expect(JSON.stringify(said)).toContain("is not a vault");
   expect(await answerHere({ op: "prompt" }, dir)).toEqual({});
   expect(await answerHere({ op: "message" }, dir)).toEqual({ messages: [] });
   const read = await answerHere(
     { op: "call", tool: "kb_read", params: { file: "a" } },
-    vault,
+    moved,
   );
   expect(JSON.stringify(read)).toContain("one");
 }, 30_000);

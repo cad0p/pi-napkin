@@ -33,7 +33,12 @@ import {
 } from "../shared/custom-types";
 import { readNotes } from "../shared/folder-notes";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
-import { autoVaultSetting, makeVault, nameHint } from "./auto-vault";
+import {
+  autoVaultFromSettingsFiles,
+  autoVaultSetting,
+  makeVault,
+  nameHint,
+} from "./auto-vault";
 
 /**
  * The vault this machine makes for itself when it has none (auto-vault.ts).
@@ -64,6 +69,9 @@ function makeVaultFromSettings(
   } catch {
     // A settings file pi cannot read is not a reason to leave the machine without notes.
   }
+  // AN APP THAT HAS NO PI TO ASK READS PI'S OWN SETTINGS FILE (Pi Roam's one call per process): the same place,
+  // so the two apps cannot make two vaults in two folders on one machine.
+  if (raw === undefined) raw = autoVaultFromSettingsFiles();
   const setting = autoVaultSetting(raw);
   return say === undefined
     ? makeVault(setting)

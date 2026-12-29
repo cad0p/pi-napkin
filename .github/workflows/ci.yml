@@ -160,6 +160,14 @@ jobs:
           printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
           cd "$smoke"
           export XDG_CONFIG_HOME="$smoke/config" XDG_STATE_HOME="$smoke/state"
+          # A chat asks and MAKES one when the machine has none (vaultHere): this smoke asks what a chat is TOLD when
+          # nothing can be made, so its home has a ~/kb that is not a vault and its place is pi's own setting.
+          export HOME="$smoke/home"
+          mkdir -p "$HOME/kb" && printf '# mine\n' > "$HOME/kb/mine.md"
+          # HOME is this smoke's own, so git has no identity of its own here — and land.mjs asks for one through
+          # `git var GIT_COMMITTER_IDENT`, so the COMMITTER variables are what it needs, not a -c on one commit.
+          export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@localhost
+          export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost
           node plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_read","params":{"file":"x"}}' | tee /dev/stderr | grep -q 'no notes folder'
           node plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=refused'
           cd vault
@@ -168,7 +176,8 @@ jobs:
           node ../plugins/notes/notes-tool.mjs '{"op":"notes"}' | tee /dev/stderr | grep -q zebracorn
           node ../plugins/notes/notes-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q animals
           node ../plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_search","params":{"query":"zebracorn"}}' | tee /dev/stderr | grep -q NAPKIN
-          git init -q && git add -A && git commit -qm notes
+          # HOME is the smoke's own (above), so git has no identity of its own here.
+          git init -q && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm notes
           node ../plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=ask'
       # What a slice lays: a file missing from its list, or an import that does not resolve, shows here.
       - name: Build the plugin folder for Pi Roam
