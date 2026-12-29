@@ -1,7 +1,10 @@
 // The vault of a chat in a plain Pi Roam, by the pi CLI's rule, and why there is none in words a person can act on.
 import * as os from "node:os";
 import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
-import { autoVaultSetting, makeVault } from "../../extensions/napkin-context/auto-vault.ts";
+import {
+  autoVaultSetting,
+  makeVault,
+} from "../../extensions/napkin-context/auto-vault.ts";
 
 /** What a chat's vault is, or why it has none. `missing` tells apart the one reason that a vault may be MADE for: no vault
  *  anywhere. A vault that is there and cannot be opened is the person's to repair, and making another one beside it is the
@@ -25,12 +28,11 @@ export function vaultOf(cwd: string): VaultHere {
           up +
           '"}}',
       };
-    // NO VAULT AT ALL, on a machine that may not have one yet: the chat that asks is the moment it is made (below), so this
-    // sentence is the answer only when making one did not work.
+    // NO VAULT AT ALL. this is the SAVE's answer (land.ts keeps vaultOf; a save never makes one), so it must not claim
+    // that making one was tried and failed. The chat's own answer, with the maker's reason in it, is vaultHere's.
     return {
       missing: true,
-      why:
-        'there is no notes folder this chat can use, and one was not made: either two folders here already look like notes, or making one did not work. Name the one you mean in ~/.config/napkin/config.json as {"vault": "/path/to/notes"}',
+      why: 'there is no notes folder for these notes yet: a chat makes one when it opens, and a save writes into the folder the machine then has. To use one you already have, name it as "vault" in ~/.config/napkin/config.json',
     };
   }
 }
@@ -50,6 +52,21 @@ export function vaultOf(cwd: string): VaultHere {
 export function vaultHere(cwd: string): VaultHere {
   const found = vaultOf(cwd);
   if (!("missing" in found) || found.missing !== true) return found;
-  const made = makeVault(autoVaultSetting(undefined), os.homedir());
-  return made ?? found;
+  // The maker's own reason, not a second guess at it: it says one line about why nothing was made (the notes
+  // are named and away, the name is taken, the config cannot be read), and a chat that answers "no notes"
+  // without that line sends the person to run `napkin init`, which writes the machine's default when it makes
+  // a vault — the very line a refusal may just have kept.
+  const said: string[] = [];
+  const made = makeVault(autoVaultSetting(undefined), os.homedir(), (line) =>
+    said.push(
+      line.replace(/^\[napkin-context\] no notes vault was made: /, ""),
+    ),
+  );
+  if (made !== null) return made;
+  return {
+    missing: true,
+    why:
+      "there is no notes folder this chat can use, and one was not made" +
+      (said.length ? `: ${said.join("; ")}` : ""),
+  };
 }
