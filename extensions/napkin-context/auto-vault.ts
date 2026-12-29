@@ -119,7 +119,9 @@ export function autoVaultFromSettingsFiles(
       : path.join(homeDir, ".pi", "agent");
   const file = path.join(agentDir, "settings.json");
   try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""));
+    const raw = JSON.parse(
+      fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""),
+    );
     if (raw === null || typeof raw !== "object" || Array.isArray(raw))
       return undefined;
     return (raw as { napkin?: { autoVault?: unknown } }).napkin?.autoVault;
@@ -313,8 +315,7 @@ export function pointDefaultAt(
     };
   // The same folder under two names (a link, a relative path) is the same vault: asked here and at the real path.
   const same = (one: string, other: string) =>
-    path.resolve(one) === path.resolve(other) ||
-    realOr(one) === realOr(other);
+    path.resolve(one) === path.resolve(other) || realOr(one) === realOr(other);
   if (!same(config.at, from))
     return {
       moved: false,
