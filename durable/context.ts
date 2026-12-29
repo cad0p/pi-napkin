@@ -12,7 +12,7 @@
 // along stands in front of the person's first words in every request of that run; what comes later waits for the chat to
 // be idle, so the model has it from the person's next message on. (The CLI places a late overview after the turn.)
 //
-// WITHOUT A VAULT the model is told nothing: the tools say it when they are called.
+// WITHOUT A VAULT napkin's own words for that come in place of the notes, as in the CLI, and in front like them.
 //
 // THE FOLDERS' NOTES ARE IN THE FIRST REQUEST, as in the CLI. An app may make a chat together with its first message, and
 // what is written into a chat at work lands behind the answer: the first request waits for them and takes them along,
@@ -204,16 +204,6 @@ export function contextExtension(app: App) {
       checkpointWhen: () => true,
     },
   };
-  /** What the person was told of a notes folder that can't be opened: each line is said once in a store. */
-  const ToldDoc = {
-    definition: {
-      kind: app.name + ":told",
-      version: 1,
-      scope: "session",
-      initial: (): { lines: string[] } => ({ lines: [] }),
-      checkpointWhen: () => true,
-    },
-  };
   const first = new Map<string, First>();
   /** The chats whose task was started, or found, since the app started. */
   const asked = new Set<string>();
@@ -399,8 +389,6 @@ export function contextExtension(app: App) {
     coming?.came(op);
     // Too late for it: not into work that is going on. A run that begins in the moment after is the one it can meet.
     if (model.length > 0 && !early) await chat?.waitForIdle(context);
-    // A notes folder that is set and can't be opened: the person's to know, once, and never the model's.
-    let tell = "";
     const expected = old
       ? {}
       : { expected: (task.state.checkpoint.expected ?? 0) + (early ? 1 : 0) };
@@ -442,17 +430,6 @@ export function contextExtension(app: App) {
             model,
           },
         });
-      else if (typeof got.person === "string") {
-        const told = await tx.doc(ToldDoc);
-        tell = told.lines.includes(got.person) ? "" : got.person;
-        if (tell !== "") {
-          told.lines.push(tell);
-          await chat?.admit(tx, {
-            type: "write",
-            entry: { kind: app.name + ":failed", data: { line: tell } },
-          });
-        }
-      }
       return op === "notes"
         ? {
             status: "running",
@@ -463,7 +440,7 @@ export function contextExtension(app: App) {
             checkpoint: { phase: "fold", failed: 0, fold: 0, ...expected },
           };
     }, context);
-    if (say !== "" || tell !== "") app.told?.(id, say || tell);
+    if (say !== "") app.told?.(id, say);
   };
   const Bring: Any = {
     definition: {

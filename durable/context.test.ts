@@ -267,22 +267,14 @@ it("lets a new chat's first request wait for the folders' notes, and keeps them 
 /** A chat's task and hook against a store that keeps what is written; `idle` is asked before a late text is. */
 async function chat(answers: Record<string, object>, items: any[] = []) {
   const { tx } = store();
-  const told: string[] = [];
-  const lines: { lines: string[] } = { lines: [] };
-  const both = {
-    ...tx,
-    doc: async (token: any) =>
-      token.definition.scope === "session" ? lines : tx.doc(),
-  };
   const napkin = contextExtension({
     name: "pc.napkin",
     command: () => ["tool"],
     tools: declared,
     commit: () => undefined,
     log: () => {},
-    told: (_id, line) => told.push(line),
   });
-  await napkin.start(both, 7);
+  await napkin.start(tx, 7);
   const did: any[] = [];
   const run = async (phase: string, checkpoint: object, id = 7) => {
     let state: any;
@@ -312,7 +304,7 @@ async function chat(answers: Record<string, object>, items: any[] = []) {
       { conversationId: id, entries: async () => ({ items }) },
       {},
     );
-  return { napkin, tx: both, did, told, run, before };
+  return { napkin, tx, did, run, before };
 }
 
 it("puts an overview that is ready in time in front with the notes, and folds both", async () => {
@@ -582,18 +574,6 @@ it("still helps a chat when many others began after it", async () => {
       {},
     ),
   ).toEqual({ messages: [note, hello, answer] });
-});
-
-it("tells a person once that the notes folder is gone, and the model nothing", async () => {
-  const { did, told, run } = await chat({
-    message: { messages: [], person: "It is gone." },
-  });
-  await run("message", {});
-  await run("message", {});
-  expect(told).toEqual(["It is gone."]);
-  expect(did).toEqual([
-    { kind: "pc.napkin:failed", data: { line: "It is gone." } },
-  ]);
 });
 
 it("tries a failed overview again, and gives up after four times", async () => {
