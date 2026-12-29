@@ -183,7 +183,9 @@ Where nobody can run `napkin init` — a managed machine whose notes folder is n
 
 On the first session that finds no vault, the extension runs napkin's own scaffolder (`Napkin.scaffold`, the function behind `napkin init`) at `place/name`, writes `NAPKIN.md` if the scaffolder left none, and makes it the global default when no other vault is configured. It looks in `place` first: **one** vault there is used as it is, **two or more** are left alone (a third would make every reader's "which folder is the vault" ambiguous), and a folder that is already there and is not a vault is never written into.
 
-While the vault still carries the name it was made with (`kb`), the prompt section both apps read adds one sentence: suggest a name of the person's own once — one word, no spaces — and rename the vault when they say yes. A `.napkin/keep-name` file inside the vault ends that for good, and a vault under any other name never sees the sentence.
+Whoever makes such a vault leaves `.napkin/name-suggested-by-machine` in it — this extension when the setting makes one, and a managed machine's own release step when it makes one — and **only a vault carrying that file is asked for a name**. Every vault that exists today carries no marker, so a person who simply called their vault `kb` is never asked, and the setting being off changes nothing for anybody.
+
+While that file is there and the vault still carries the name it was made with (`kb`), the prompt section both apps read adds one sentence: suggest a name of the person's own once — one word, no spaces — and rename the vault with the machine's own rename step, never a bare `mv` (which leaves the default vault pointing at nothing). Deleting `.napkin/name-suggested-by-machine` ends the sentence for good: that is also what a person who would rather keep `kb` does.
 
 ## Steering integration
 

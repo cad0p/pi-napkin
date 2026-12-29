@@ -23,9 +23,14 @@
  *   - a folder that is already there and is not a vault is never written into.
  *
  * The name. Until the person gives their own, the vault is called `kb`
- * (Pier, 2026-12-29). While it is still that name, {@link nameHint} gives the
- * one sentence an agent is told to act on; a person who says "not now" leaves
- * `<vault>/.napkin/keep-name` behind and the sentence stops for good.
+ * (Pier, 2026-12-29). Whoever MAKES such a vault — this module, and a
+ * piercloud's own release step — leaves `<vault>/.napkin/name-suggested-by-machine`
+ * in it, and only a vault carrying that file is asked for a name
+ * ({@link nameHint}). The marker is what keeps every vault that exists today
+ * out of it, his own included: a person who called their vault `kb` on purpose
+ * carries no marker and is never asked. Renaming the vault deletes the marker,
+ * and so does a person who would rather keep `kb` — one file, three meanings,
+ * no second rule (main, 2026-12-29).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -41,11 +46,12 @@ import { loadNapkinSdk } from "../shared/napkin-sdk";
 export const DEFAULT_VAULT_NAME = "kb";
 
 /**
- * In `<vault>/.napkin/`: this vault keeps its name, and no agent suggests
- * another. Written by `pc-notes-new --not-now` on a piercloud; a person can
- * leave it by hand.
+ * In `<vault>/.napkin/`: a machine made this vault and nobody has named it
+ * yet. Written by whoever makes one ({@link makeVault} here, and a piercloud's
+ * own release step); deleted when the vault is renamed and when its person says
+ * they would rather keep the name — after that, no agent suggests another.
  */
-export const KEEP_NAME_MARKER = "keep-name";
+export const MACHINE_MADE_MARKER = "name-suggested-by-machine";
 
 /** What the setting in pi's settings.json names. */
 export interface AutoVaultSetting {
@@ -156,6 +162,9 @@ export function makeVault(
         `# ${setting.name}\n\nThe notes of this machine. What stands on this page is read at the start of every chat.\n`,
       );
     }
+    // The one thing that makes this vault ask for a name (nameHint): a vault
+    // this machine made, under the name it made it with.
+    fs.writeFileSync(path.join(target, ".napkin", MACHINE_MADE_MARKER), "");
     // The same thing `napkin init` does: the first vault on a machine answers
     // from any folder. An existing choice is never overwritten.
     setGlobalVaultIfUnset(target, homeDir);
@@ -166,18 +175,26 @@ export function makeVault(
 }
 
 /**
- * The one sentence an agent is told while the vault is still called `kb`:
- * suggest a name of the person's own, once, at a fitting moment. Null once the
- * vault has another name, and null after `keep-name` says the person declined.
+ * The one sentence an agent is told about a vault this machine made and nobody
+ * has named yet: suggest a name of the person's own, once, at a fitting moment.
+ *
+ * Null for every vault that carries no {@link MACHINE_MADE_MARKER} — every
+ * vault that exists before this file did, his included, and a person who
+ * simply called theirs `kb`. Null too once the vault has another name, so a
+ * rename that kept the file by accident still ends the question.
  */
 export function nameHint(
   vault: Pick<VaultInfo, "contentPath" | "configPath">,
 ): string | null {
+  if (!fs.existsSync(path.join(vault.configPath, MACHINE_MADE_MARKER)))
+    return null;
   if (path.basename(vault.contentPath) !== DEFAULT_VAULT_NAME) return null;
-  if (fs.existsSync(path.join(vault.configPath, KEEP_NAME_MARKER))) return null;
+  const marker = path.join(vault.configPath, MACHINE_MADE_MARKER);
   return (
-    `This notes vault is still called "${DEFAULT_VAULT_NAME}". At a fitting moment — not in the middle of a task — ` +
-    "suggest once that the person give it a name of their own: one word, no spaces. " +
-    "If they say yes, rename it before you save anything else; if they say no, do not ask again."
+    `This notes vault was made by this machine and nobody has named it yet: it is still called "${DEFAULT_VAULT_NAME}". ` +
+    "At a fitting moment — not in the middle of a task — suggest that the person give it a name of their own: one word, no spaces. " +
+    "Rename it only with this machine's own rename step: a bare `mv` leaves this machine's default vault pointing at nothing, and where the vault is published, its address dead. " +
+    "If this machine has no such step, say so and change nothing. " +
+    `If the person would rather keep "${DEFAULT_VAULT_NAME}", delete ${marker} and never ask again.`
   );
 }

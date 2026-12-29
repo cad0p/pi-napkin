@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import {
   autoVaultSetting,
   DEFAULT_VAULT_NAME,
-  KEEP_NAME_MARKER,
+  MACHINE_MADE_MARKER,
   makeVault,
   nameHint,
 } from "./auto-vault";
@@ -99,17 +99,35 @@ test("a vault already in the place wins, two are left alone, and a folder that i
   fs.rmSync(other, { recursive: true, force: true });
 });
 
-test("the sentence asks for a name only while the vault is still called kb, and a no ends it", () => {
+test("the sentence belongs to a vault this machine made, only while its name is still kb, and a no ends it", () => {
+  // A vault a person made and called kb on purpose carries no marker: silence,
+  // in every session, for every vault that existed before this file did.
+  const handMade = path.join(home, "kb");
+  fs.mkdirSync(path.join(handMade, NAPKIN_MARKER), { recursive: true });
+  fs.writeFileSync(
+    path.join(handMade, NAPKIN_MARKER, "config.json"),
+    JSON.stringify({ vault: { root: ".." } }),
+  );
+  expect(nameHint(findVault(handMade))).toBeNull();
+
   const made = makeVault(setting);
   expect(made).not.toBeNull();
   if (made === null) return;
+  expect(fs.existsSync(path.join(made.configPath, MACHINE_MADE_MARKER))).toBe(
+    true,
+  );
   const hint = nameHint(made);
   expect(hint).toContain(DEFAULT_VAULT_NAME);
   expect(hint).toContain("no spaces");
+  expect(hint).toContain(MACHINE_MADE_MARKER);
+
+  // Renamed, with the marker still there by accident: the question stops
+  // anyway. A rename done properly deletes the marker.
   expect(
     nameHint({ ...made, contentPath: path.join(home, "Notes") }),
   ).toBeNull();
 
-  fs.writeFileSync(path.join(made.configPath, KEEP_NAME_MARKER), "");
+  // A no: the person would rather keep kb, so the file goes.
+  fs.rmSync(path.join(made.configPath, MACHINE_MADE_MARKER));
   expect(nameHint(made)).toBeNull();
 });
