@@ -120,7 +120,7 @@ type Standing =
 
 /** Waits for `what`, no longer than `ms` and not past an abort. */
 async function within(
-  what: Promise<void>,
+  what: Promise<unknown>,
   ms: number,
   context: Any,
 ): Promise<void> {
