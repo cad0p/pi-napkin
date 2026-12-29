@@ -101,8 +101,9 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
  * that an agent started from its shell carries the `PI_SESSION_ID` pi puts
  * there. A person's terminal that was opened from an agent's shell (a tmux
  * server started there) carries it too, so a `pi -p` typed in it isn't saved.
- * An extension that starts `pi -p` itself and keeps its session looks like a
- * person, and is saved.
+ * A script, cron, an extension or another program's agent that starts
+ * `pi -p` looks like a person, and is saved, as in 0.7.3;
+ * `NAPKIN_DISTILL_AUTO=off` is how such a caller refuses it.
  *
  * A host that writes no role entry and binds a child with an explicit
  * non-"print" mode would still pass this gate; that is exactly why the mode
