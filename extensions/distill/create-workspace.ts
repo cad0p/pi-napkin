@@ -69,7 +69,6 @@ import {
 import {
   type BoundaryAnchor,
   createDistillScratchDir,
-  firstUserMessage,
   type PreviousDistill,
   readBoundaryAnchor,
   readSessionBoundary,
@@ -812,23 +811,16 @@ function previousBoundaryAnchor(
 }
 
 /**
- * What the commit says of the chat its notes came from (Distill-Chat). The
- * name is the parent's own, as it handed it over for the child's (#223); a
- * nameless chat is called by the first words a person wrote in it. Never a
- * reason for a run to fail.
+ * What the commit says of the chat its notes came from (Distill-Chat): the
+ * parent's own name, as it handed it over for the child's (#223), or "".
  */
 function chatOf(req: DistillRunState): string {
   const child = req.distillSessionName ?? "";
-  const name = child.endsWith(DISTILL_SESSION_NAME_SUFFIX)
-    ? child.slice(0, -DISTILL_SESSION_NAME_SUFFIX.length)
-    : child;
-  const own = chatName(name);
-  if (own !== "") return own;
-  try {
-    return chatName(undefined, firstUserMessage(req.sessionForkPath));
-  } catch {
-    return "";
-  }
+  return chatName(
+    child.endsWith(DISTILL_SESSION_NAME_SUFFIX)
+      ? child.slice(0, -DISTILL_SESSION_NAME_SUFFIX.length)
+      : child,
+  );
 }
 
 /** Emit shell-quoted assignments the wrapper evals in --request mode. */

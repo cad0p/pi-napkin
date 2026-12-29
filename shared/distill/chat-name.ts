@@ -2,15 +2,12 @@
 // (Distill-Chat, Distill-Chat-Id). napkin land writes them, from NAPKIN_DISTILL_CHAT and NAPKIN_DISTILL_CHAT_ID;
 // every host of the distill takes the name from here. Docs shows it beside the text.
 //
-// A commit stays when a note is corrected, so a name that looks like it holds a secret isn't used, and the first
-// words of a nameless chat leave out every word with a path in it.
+// A commit stays when a note is corrected, so a name that looks like it holds a secret isn't used. A chat without a
+// name gives its id alone: its first words can say anything ("the wifi password is ..."), and no check finds it all.
 import { titleHoldsSecret } from "../../extensions/steering/note-rules.ts";
 
-const NAME_MAX = 60;
-const FIRST_WORDS = 8;
-
 /** One line, no path sign, nothing that starts like an option, and "" when nothing is left or it may be a secret. */
-export function plainName(name: string, max = 80): string {
+function plainName(name: string, max: number): string {
   const plain = name
     .replace(/[^\p{L}\p{N} .,:()_-]+/gu, " ")
     .replace(/\.{2,}/g, ".")
@@ -21,20 +18,13 @@ export function plainName(name: string, max = 80): string {
   return titleHoldsSecret(name) || titleHoldsSecret(plain) ? "" : plain;
 }
 
-/** The chat's name for a reader: its own, else the first words a person wrote in it, else "". */
-export function chatName(
-  name: string | undefined,
-  firstMessage?: string,
-): string {
-  const own = plainName(name ?? "", NAME_MAX);
-  if (own !== "") return own;
-  const words = (firstMessage ?? "")
-    .slice(0, 2000)
-    .split(/\s+/)
-    .filter((word) => word !== "" && !/[/\\~@]/.test(word));
-  const said = words.slice(0, FIRST_WORDS).join(" ");
-  // The whole message is asked too: "the password is" may stand just behind the words that are shown.
-  return titleHoldsSecret(words.slice(0, FIRST_WORDS * 3).join(" "))
-    ? ""
-    : plainName(said, NAME_MAX);
+/** From here on a name holds a path of this machine or a web address. A path can have spaces, so where it ends is unknown. */
+const PLACE =
+  /(?:^|[^\p{L}\p{N}])(?:~|\/|\\\\|[a-z]:[\\/]|[a-z][a-z0-9+.-]*:\/\/)[^\s].*$/isu;
+
+/** The name a chat was given, as a reader may see it: up to a path or a web address, without mail addresses; else "". */
+export function chatName(name: string | undefined, max = 60): string {
+  const own = name ?? "";
+  if (titleHoldsSecret(own)) return "";
+  return plainName(own.replace(PLACE, "").replace(/\S*@\S*/g, " "), max);
 }

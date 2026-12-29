@@ -139,32 +139,6 @@ function messageText(content: unknown): string | undefined {
   return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
-/** The first thing a person wrote in a session file, or undefined. Stops there: a session can be 448 MB. */
-export function firstUserMessage(sessionFile: string): string | undefined {
-  const found = new Error("found");
-  let text: string | undefined;
-  try {
-    forEachSessionLine(sessionFile, (line) => {
-      if (!line.includes('"user"')) return;
-      let entry: {
-        type?: unknown;
-        message?: { role?: unknown; content?: unknown };
-      };
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (entry.type !== "message" || entry.message?.role !== "user") return;
-      text = messageText(entry.message.content)?.trim();
-      if (text) throw found;
-    });
-  } catch (error) {
-    if (error !== found) throw error;
-  }
-  return text || undefined;
-}
-
 /**
  * Read where a boundary entry sits in the conversation the child can see
  * (issue #195): the entry's timestamp and the nearest user message at or
