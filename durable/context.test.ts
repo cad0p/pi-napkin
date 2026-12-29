@@ -290,7 +290,7 @@ async function chat(answers: Record<string, object>, items: any[] = []) {
           waitForIdle: async () => did.push("idle"),
         }),
         commit: async (change: (tx: unknown) => unknown) => {
-          state = await change(both);
+          state = await change(tx);
         },
         now: () => 1,
       },
