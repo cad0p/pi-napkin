@@ -1,6 +1,7 @@
 /**
  * One call of this extension without a pi session (one-call.ts): what
- * Pi Roam and bb run. It must say what a pi session is told, word for word.
+ * Pi Roam and bb run. It must say what a pi session is told, word for word,
+ * but for a chat without a vault, where only its tools say so.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -113,12 +114,50 @@ test("searches and reads", async () => {
   expect(JSON.stringify(read.content)).toContain("the zebracorn lives here");
 });
 
-test("says what a pi session says without a vault, and refuses an unknown call", async () => {
+test("without a vault gives the model nothing, but each tool says it; refuses an unknown call", async () => {
   expect((await answer({ op: "prompt" }, bare)).section).toBeUndefined();
-  expect(String((await answer({ op: "message" }, bare)).messages)).toContain(
-    "No napkin vault found",
-  );
+  expect(await answer({ op: "message" }, bare)).toEqual({ messages: [] });
+  for (const [tool, params] of [
+    ["kb_search", { query: "x" }],
+    ["kb_read", { file: "x" }],
+    ["kb_outline", { file: "x" }],
+  ] as const)
+    expect(
+      (await answer({ op: "call", tool, params }, bare)).error,
+      tool,
+    ).toMatch(/No napkin vault found[\s\S]*napkin init/);
   expect(await answer({ op: "call", tool: "bash" }, vault)).toEqual({
     error: "no such call",
   });
+});
+
+test("tells the person, not the model, of a notes folder that is set and gone", async () => {
+  const file = path.join(bare, ".config", "napkin", "config.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const gone = path.join(bare, "moved-away");
+  fs.writeFileSync(file, JSON.stringify({ vault: gone }));
+  try {
+    const { messages, person } = await answer({ op: "message" }, bare);
+    expect(messages).toEqual([]);
+    expect(person).toContain(gone);
+    expect(person).toContain(file);
+  } finally {
+    fs.rmSync(file);
+  }
+});
+
+test("tells the person of a vault of an old napkin, and the tool says the repair", async () => {
+  const old = fs.mkdtempSync(path.join(bare, "old-"));
+  fs.mkdirSync(path.join(old, NAPKIN_MARKER));
+  const { messages, person } = await answer({ op: "message" }, old);
+  expect(messages).toEqual([]);
+  expect(person).toContain("an old napkin");
+  expect(
+    (
+      await answer(
+        { op: "call", tool: "kb_search", params: { query: "x" } },
+        old,
+      )
+    ).error,
+  ).toContain("legacy embedded layout");
 });
