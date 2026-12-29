@@ -1,0 +1,14 @@
+name: macOS
+
+# Once a day and by hand, not per change: GitHub sometimes has no Mac for 15
+# minutes and then cancels the job, which must not hold up a merge.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  macos:
+    uses: ./.github/workflows/ci.yml
+    with:
+      os: macos-latest

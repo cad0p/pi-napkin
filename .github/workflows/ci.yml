@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # macos.yml runs the same job on a Mac.
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
 
 jobs:
   test:
@@ -12,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ["${{ inputs.os || 'ubuntu-latest' }}"]
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
@@ -57,8 +63,115 @@ jobs:
           git config --global init.defaultBranch main
       - run: pnpm install --frozen-lockfile
       - name: Lint
-        run: ./node_modules/.bin/biome check extensions/
+        run: ./node_modules/.bin/biome check --diagnostic-level=error extensions/ shared/ durable/ roam/ bb/context/
       - name: Type check
         run: ./node_modules/.bin/tsc --noEmit
+      # The detached workspace-build helper ships as a prebuilt ESM bundle
+      # (extensions/distill/create-workspace.mjs, gitignored). Building it
+      # in CI is what proves the bundle entry point still compiles for
+      # every PR — a broken helper would otherwise only surface at the
+      # first real distill on a user's machine (issue #173).
+      - name: Build the distill build-helper bundle
+        run: node scripts/build-helper.mjs
+      # The helper runs OUTSIDE pi, in a plain node process. pi installs
+      # extensions with peer resolution disabled, so
+      # @earendil-works/pi-coding-agent is NOT resolvable there; a static
+      # import of it would kill the helper at module load, before any
+      # forensic code runs. Two assertions: the bundle must not mention the
+      # peer at all, and it must start under a node_modules tree that holds
+      # only the real runtime dependency (@cad0p/napkin) — usage errors are
+      # fine, module-resolution death is not.
+      - name: Assert the helper bundle has no unresolvable peer import
+        run: |
+          set -euo pipefail
+          grep -q "earendil-works" extensions/distill/create-workspace.mjs && {
+            echo "::error::create-workspace.mjs references @earendil-works/*, which is unresolvable in production installs"
+            exit 1
+          } || true
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/node_modules/@cad0p"
+          ln -s "$PWD/node_modules/@cad0p/napkin" "$smoke/node_modules/@cad0p/napkin"
+          cp extensions/distill/create-workspace.mjs "$smoke/helper.mjs"
+          cp extensions/distill/distill-prompt.md "$smoke/distill-prompt.md" 2>/dev/null || true
+          set +e
+          out="$(cd "$smoke" && node helper.mjs 2>&1)"
+          rc=$?
+          set -e
+          echo "$out"
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::the helper ran without arguments; the peerless smoke test proves nothing"
+            exit 1
+          fi
+          case "$out" in
+            *ERR_MODULE_NOT_FOUND*|*Cannot\ find\ module*|*Cannot\ find\ package*)
+              echo "::error::the helper bundle cannot resolve its runtime imports in a peerless tree"
+              exit 1
+              ;;
+          esac
+      # The same for the napkin-context extension's one-call form, which Pi
+      # Roam and bb run with plain node: it must answer in such a tree too.
+      - name: Ask the context tool in a tree without pi, and build its plugin folder
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/node_modules/@cad0p" "$smoke/vault/.napkin"
+          ln -s "$PWD/node_modules/@cad0p/napkin" "$smoke/node_modules/@cad0p/napkin"
+          cp extensions/napkin-context/context-tool.mjs extensions/napkin-context/overview-child.mjs "$smoke/"
+          echo '{"vault":{"root":".."}}' > "$smoke/vault/.napkin/config.json"
+          printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
+          mkdir "$smoke/vault/animals"
+          printf '# Quokka\n\nquokkas live here\n' > "$smoke/vault/animals/quokka.md"
+          cd "$smoke/vault"
+          node ../context-tool.mjs '{"op":"notes"}' | tee /dev/stderr | grep -q zebracorn
+          node ../context-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q animals
+          node ../context-tool.mjs '{"op":"call","tool":"kb_search","params":{"query":"zebracorn"}}' | tee /dev/stderr | grep -q NAPKIN
+          cd "$GITHUB_WORKSPACE"
+          node scripts/build-context.mjs "$smoke/pc-napkin"
+          grep -q kb_search "$smoke/pc-napkin/context.js"
+      # The bundle must also be in the published tarball: `files` covers
+      # extensions/**/*.mjs, and this pins it so a future files/ignore edit
+      # cannot silently ship a package whose helper is missing.
+      # The same for shared/: the CLI's extension imports it by path.
+      - name: Assert the packed tarball contains the build helper and shared/
+        run: |
+          packed="$(npm pack --dry-run --json 2>/dev/null)"
+          for file in extensions/distill/create-workspace.mjs extensions/napkin-context/context-tool.mjs shared/distill/prompt.ts dist/pi-roam/notes/notes-tool.mjs dist/pi-roam/distill/land.mjs; do
+            grep -q "$file" <<< "$packed" || {
+              echo "::error::the packed tarball is missing $file"
+              exit 1
+            }
+          done
+      # What an ordinary Pi Roam installs: the two programs answer in a tree without pi, and nothing is written unasked.
+      - name: Build the two plugins for Pi Roam and ask their programs
+        run: |
+          set -euo pipefail
+          node scripts/build-npm.mjs
+          for file in dist/pi-roam/*/README.md dist/pi-roam/*/plugin.json dist/pi-roam/*/worker.ts; do echo "$file"; done
+          test ! -e dist/pi-roam/notes/package.json
+          test ! -e dist/pi-roam/distill/package.json
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/node_modules/@cad0p" "$smoke/vault/.napkin"
+          ln -s "$PWD/node_modules/@cad0p/napkin" "$smoke/node_modules/@cad0p/napkin"
+          cp -r dist/pi-roam "$smoke/plugins"
+          echo '{"vault":{"root":".."}}' > "$smoke/vault/.napkin/config.json"
+          printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
+          cd "$smoke"
+          export XDG_CONFIG_HOME="$smoke/config" XDG_STATE_HOME="$smoke/state"
+          node plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_read","params":{"file":"x"}}' | tee /dev/stderr | grep -q 'no notes folder'
+          node plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=refused'
+          cd vault
+          mkdir animals
+          printf '# Quokka\n\nquokkas live here\n' > animals/quokka.md
+          node ../plugins/notes/notes-tool.mjs '{"op":"notes"}' | tee /dev/stderr | grep -q zebracorn
+          node ../plugins/notes/notes-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q animals
+          node ../plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_search","params":{"query":"zebracorn"}}' | tee /dev/stderr | grep -q NAPKIN
+          git init -q && git add -A && git commit -qm notes
+          node ../plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=ask'
+      # What a slice lays: a file missing from its list, or an import that does not resolve, shows here.
+      - name: Build the plugin folder for Pi Roam
+        run: node scripts/build-durable.mjs "$(mktemp -d)/pc-distill"
       - name: Run tests
         run: ./node_modules/.bin/vitest run

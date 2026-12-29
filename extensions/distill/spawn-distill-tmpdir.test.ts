@@ -150,6 +150,24 @@ describe("spawnDistill (tmpdir argv-based path, SEC-1)", () => {
     expect(calls[0].args[1]).not.toContain("claude-sonnet-4-5");
   });
 
+  test("prompt opens with the copy-not-yours paragraph (#111)", () => {
+    // Same fence as the worktree prompt: the tmpdir child runs on a fork
+    // of the parent session too, so it must be told the transcript above is
+    // a copy before it is told what the distill is.
+    const { spawnFn, calls } = makeMockSpawn();
+    const tmpDir = spawnDistill(
+      sessionFile,
+      cwd,
+      { enabled: true, intervalMinutes: 60, onShutdown: true },
+      spawnFn,
+    );
+    if (tmpDir) tmpDirs.push(tmpDir);
+
+    const prompt = calls[0].args[6];
+    expect(prompt.split("\n\n")[0]).toMatch(/copy of another live session/i);
+    expect(prompt.split("\n\n")[0]).toMatch(/only task is the distill below/i);
+  });
+
   test("prompt does NOT contain the worktree-isolation prefix (R7-CC-11)", () => {
     // POST-R6-CACHE moved the worktree-isolation framing into
     // `distill-prompt.md`, used only by the worktree spawn path. The
@@ -222,6 +240,48 @@ describe("spawnDistill (tmpdir argv-based path, SEC-1)", () => {
     for (const arg of calls[0].args) {
       expect(arg).not.toContain("sh -c");
     }
+  });
+
+  test("names the child <parent>-distill when the parent session is named (#223)", () => {
+    // The fork carries the parent's session_info entry, so without --name the
+    // child is listed under the parent's name. The suffix is decided by
+    // distillSessionName (distill-session-name.test.ts) and arrives here as
+    // the 6th positional; the template turns it into `pi --name`.
+    const { spawnFn, calls } = makeMockSpawn();
+    const tmpDir = spawnDistill(
+      sessionFile,
+      cwd,
+      {
+        enabled: true,
+        intervalMinutes: 60,
+        onShutdown: true,
+      },
+      spawnFn,
+      "tenant-day-mode",
+    );
+    if (tmpDir) tmpDirs.push(tmpDir);
+
+    expect(calls[0].args[1]).toContain('pi_args+=(--name "$NAME")');
+    expect(calls[0].args[8]).toBe("tenant-day-mode-distill");
+  });
+
+  test("an unnamed parent passes an empty name, so no --name is built (#223)", () => {
+    const { spawnFn, calls } = makeMockSpawn();
+    const tmpDir = spawnDistill(
+      sessionFile,
+      cwd,
+      {
+        enabled: true,
+        intervalMinutes: 60,
+        onShutdown: true,
+      },
+      spawnFn,
+    );
+    if (tmpDir) tmpDirs.push(tmpDir);
+
+    // The template's `[ -n "$NAME" ]` guard is what keeps the argv identical
+    // to the pre-#223 shape for an unnamed session.
+    expect(calls[0].args[8]).toBe("");
   });
 
   test("respects NAPKIN_DISTILL_PI_BIN override (test hook)", () => {

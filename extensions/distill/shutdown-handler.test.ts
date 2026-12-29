@@ -12,19 +12,22 @@ import {
   withNapkinOnPath,
 } from "./_test-helpers";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 
 /**
  * Tests for the session_shutdown handler (Phase B Item 8). Verifies that
  * the handler spawns an auto-distill worktree iff `shouldDistillOnShutdown`
  * returns true, and never blocks shutdown regardless of inner failures.
  *
- * Approach: observe the filesystem for worktree directories under the vault's
- * XDG cache (`$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<suffix>/`) as a
- * proxy for "spawnDistillInWorktree was invoked". The workspace is created
- * synchronously by `spawnDistillInWorktree` before the detached process
- * exec, so we can assert immediately after the handler returns without
- * racing the wrapper's cleanup trap.
+ * Approach: observe the filesystem for run-state request files under the
+ * vault's XDG cache (`$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<suffix>.request.json`)
+ * as a proxy for "spawnDistillInWorktree was invoked". Since #173 the parent
+ * no longer builds the workspace synchronously — it writes the run-state
+ * request file and spawns the detached wrapper whose helper builds the
+ * worktree. The state file is written synchronously before the spawn and is
+ * never deleted by the wrapper (the sweep garbage-collects terminal records
+ * after an hour), so we can assert immediately after the handler returns
+ * without racing the detached build.
  *
  * `shouldDistillOnShutdown` itself has direct unit-test coverage in
  * should-distill-on-shutdown.test.ts \u2014 these tests cover the WIRING (the
@@ -213,11 +216,19 @@ function makeCaptureUI(): {
   return { ui, notifies };
 }
 
-/** Count worktrees present under the vault's XDG distill cache dir. */
-function countWorktrees(vault: string): number {
+/**
+ * Count distill spawn requests under the vault's XDG distill cache dir.
+ * Since #173 a spawn is synchronous-and-cheap: the parent writes exactly
+ * one `<suffix>.request.json` run-state file per spawn, and the detached
+ * wrapper transitions it through its lifecycle without deleting it (the
+ * sweep reclaims records older than an hour). Counting these files is the
+ * race-free proxy for "a distill was spawned"; actual worktree directories
+ * only appear later, inside the detached helper.
+ */
+function countSpawnRequests(vault: string): number {
   const d = resolveCacheRoot(vault);
   if (!fs.existsSync(d)) return 0;
-  return fs.readdirSync(d).length;
+  return fs.readdirSync(d).filter((e) => e.endsWith(".request.json")).length;
 }
 
 describe("session_shutdown handler (Item 8)", () => {
@@ -310,16 +321,14 @@ describe("session_shutdown handler (Item 8)", () => {
   ): Promise<number> {
     const { api, captured } = makeMockAPI();
     distillExtension(api as never);
+    // An interactive session (issue #116): auto-distill is only eligible for
+    // the user's top-level TUI/RPC session — a headless or subagent ctx never
+    // arms the interval and never spawns here.
     // biome-ignore lint/suspicious/noExplicitAny: partial ctx
-    const ctx: any = {
-      cwd: vaultPath,
-      sessionManager,
-      hasUI: false,
-      ui: null,
-    };
+    const ctx: any = makeUICtx(sessionManager, vaultPath, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
     await captured.handlers.session_shutdown({ reason: shutdownReason }, ctx);
-    return countWorktrees(vaultPath);
+    return countSpawnRequests(vaultPath);
   }
 
   test("spawns on normal quit with enabled config + git vault + content", async () => {
@@ -402,7 +411,10 @@ describe("session_shutdown handler (Item 8)", () => {
 
   test("shutdown never blocks when vault resolution fails", async () => {
     // Point ctx.cwd at a directory that Napkin can't resolve to a vault.
-    // The handler's outer try/catch must swallow the error and still\u00a0complete.
+    // The handler's outer try/catch must swallow the error and still complete.
+    // Headless ctx on purpose (issue #116): a non-interactive host is not
+    // auto-distill eligible, so nothing can spawn even if a global-config
+    // fallback resolves some vault from `bogusCwd`.
     const bogusCwd = fs.mkdtempSync(path.join(os.tmpdir(), "no-vault-"));
     try {
       const { api, captured } = makeMockAPI();
@@ -455,16 +467,13 @@ describe("session_shutdown handler (Item 8)", () => {
     sm = createSession(vault);
     const { api, captured } = makeMockAPI();
     distillExtension(api as never);
+    // Interactive session (issue #116 gate) — this test pins the
+    // `lastSpawnedSize` bookkeeping of the real spawn path.
     // biome-ignore lint/suspicious/noExplicitAny: partial ctx
-    const ctx: any = {
-      cwd: vault,
-      sessionManager: sm,
-      hasUI: false,
-      ui: null,
-    };
+    const ctx: any = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
     await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
-    const first = countWorktrees(vault);
+    const first = countSpawnRequests(vault);
     expect(first).toBe(1);
 
     // Re-register & run again without adding new content. The new closure has
@@ -476,7 +485,7 @@ describe("session_shutdown handler (Item 8)", () => {
     // behavior is already unit-tested via shouldDistillOnShutdown; here we
     // just confirm the successful-spawn path writes lastSpawnedSize.
     await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
-    const second = countWorktrees(vault);
+    const second = countSpawnRequests(vault);
     // Second call in same closure should NOT create a new worktree \u2014
     // currentSize matches lastSpawnedSize from the first call. The first
     // worktree is still on disk until the detached wrapper's trap runs.
@@ -521,7 +530,7 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
 
   /**
    * Captured intervals registered during session_start / runDistillWith.
-   * The auto-distill tick is the one with `ms === intervalMinutes*60_000`;
+   * The auto-distill tick is the one with `ms === AUTO_DISTILL_TICK_MS`;
    * poll-loop intervals (runDistillWith's pollHandle, 500 ms) land here too
    * but we don't drive them — we only need to simulate the auto tick.
    */
@@ -597,15 +606,17 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    // Locate the auto-distill interval. intervalMinutes=1 → ms=60_000.
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    // Locate the auto-distill interval.
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
 
     // Fire it: `runAutoDistill` spawns worktree A and records
     // `lastSpawnedSize = <sessionFile size at this tick>`.
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    const afterInterval = countWorktrees(vault);
+    const afterInterval = countSpawnRequests(vault);
     expect(afterInterval).toBe(1);
 
     // Grow the session between the interval tick and the quit. Must grow
@@ -623,7 +634,7 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     // Shutdown. currentSize (S2) > lastSpawnedSize (S1) → guard 8 passes,
     // the handler spawns worktree B to capture the (S1 → S2) delta.
     await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
-    expect(countWorktrees(vault)).toBe(2);
+    expect(countSpawnRequests(vault)).toBe(2);
   });
 
   test("interval fires at S1, no new content, shutdown does NOT spawn duplicate", async () => {
@@ -638,16 +649,18 @@ describe("session_shutdown handler — interval-fires-before-shutdown race (G5)"
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
 
     // No new content between interval and quit → currentSize ===
     // lastSpawnedSize, guard 8 trips, shutdown is a no-op.
     await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
   });
 });
 
@@ -666,10 +679,19 @@ describe("session_start handler — legacy-embedded vault is refused (silent ski
   const _savedRecurse = process.env.NAPKIN_DISTILL_NO_RECURSE;
   const _savedXdgCache = process.env.XDG_CACHE_HOME;
 
+  /**
+   * PATH augmentation restoring `napkin` for the full-level health check
+   * (the subdir regression test spawns on shutdown). CI runs
+   * `./node_modules/.bin/vitest` directly, so the suite must add
+   * node_modules/.bin itself.
+   */
+  let _napkinPath: { restore: () => void } | null = null;
+
   beforeEach(() => {
     delete process.env.NAPKIN_DISTILL_NO_RECURSE;
     xdgCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-xdg-"));
     process.env.XDG_CACHE_HOME = xdgCacheDir;
+    _napkinPath = withNapkinOnPath();
     originalSetInterval = globalThis.setInterval;
     globalThis.setInterval = ((
       _cb: () => void,
@@ -687,6 +709,8 @@ describe("session_start handler — legacy-embedded vault is refused (silent ski
       process.env.NAPKIN_DISTILL_NO_RECURSE = _savedRecurse;
     else delete process.env.NAPKIN_DISTILL_NO_RECURSE;
     globalThis.setInterval = originalSetInterval;
+    _napkinPath?.restore();
+    _napkinPath = null;
     if (vault) {
       cleanupDistillWorktrees(vault);
       fs.rmSync(vault, { recursive: true, force: true });
@@ -731,7 +755,7 @@ describe("session_start handler — legacy-embedded vault is refused (silent ski
     expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
 
     // And no worktree spawned on shutdown.
-    expect(countWorktrees(vault)).toBe(0);
+    expect(countSpawnRequests(vault)).toBe(0);
   });
 
   test("subdir-layout vault: normal path still works (regression check)", async () => {
@@ -754,6 +778,6 @@ describe("session_start handler — legacy-embedded vault is refused (silent ski
     await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
 
     // Shutdown spawned a worktree normally.
-    expect(countWorktrees(vault)).toBe(1);
+    expect(countSpawnRequests(vault)).toBe(1);
   });
 });

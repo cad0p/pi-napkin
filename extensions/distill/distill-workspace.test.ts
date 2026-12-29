@@ -13,16 +13,25 @@ import {
   DISTILL_SUBDIR,
   DistillError,
   type DistillMeta,
+  gcRunStateFiles,
   generateDistillBranchName,
   getActiveDistills,
   getDistillState,
   getUnmergedDistillBranches,
   parseWorktreeList,
+  RUN_STATE_RETENTION_MS,
+  RUNSTATE_LIVE_PID_MAX_AGE_MS,
   readDistillMeta,
+  readSessionId,
   removeDistillWorktree,
   resolveCacheRoot,
+  runStateHasLivePid,
+  runStatePath,
   STALE_META_AGE_MS,
   STALE_WORKTREE_MINUTES,
+  sweepStaleWorktrees,
+  validateRunState,
+  writeRunStateAtomic,
 } from "./distill-workspace";
 
 /**
@@ -702,18 +711,118 @@ describe("parseWorktreeList", () => {
   });
 });
 
+describe("readSessionId", () => {
+  test("reads only the header line even when the session file exceeds the string limit", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "session-header-"));
+    try {
+      const file = path.join(dir, "session.jsonl");
+      const header = JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "01JTESTSESSION",
+        timestamp: new Date().toISOString(),
+        cwd: dir,
+      });
+      fs.writeFileSync(file, `${header}\n`);
+      // Sparse truncation makes the file larger than V8's maximum string
+      // length without allocating half a gigabyte on disk. The pre-fix
+      // implementation used readFileSync(..., "utf-8") and threw
+      // ERR_STRING_TOO_LONG before the wrapper was ever spawned.
+      fs.truncateSync(file, 540 * 1024 * 1024);
+      expect(fs.statSync(file).size).toBeGreaterThan(536_870_888);
+      expect(readSessionId(file)).toBe("01JTESTSESSION");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("returns undefined for a missing or malformed header", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "session-header-bad-"));
+    try {
+      const missing = path.join(dir, "missing.jsonl");
+      expect(readSessionId(missing)).toBeUndefined();
+      const malformed = path.join(dir, "malformed.jsonl");
+      fs.writeFileSync(malformed, "not json\n");
+      expect(readSessionId(malformed)).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("cleanupStaleWorktrees", () => {
   let vault: string;
   let sessionDir: string;
   let sourceSession: string;
+  // Issue #196: the sweep reclaims a worktree but not the per-vault cache dir
+  // that held it, so these tests used to drop (empty) vault-hash dirs into the
+  // developer's real `~/.cache/napkin-distill`. Each test now pins
+  // `XDG_CACHE_HOME` inside its own temp dir; the value is restored in the
+  // afterEach and the dir goes away with `sessionDir`.
+  let savedXdgCacheHome: string | undefined;
 
   beforeEach(() => {
+    savedXdgCacheHome = process.env.XDG_CACHE_HOME;
     vault = createGitVault();
     sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "stale-wt-src-"));
+    // realpath keeps the cache root on the same spelling `git worktree list`
+    // reports: on macOS `os.tmpdir()` is the `/var` symlink, and a raw
+    // `/var/…` cache root would disagree with git's `/private/var/…`.
+    process.env.XDG_CACHE_HOME = path.join(
+      fs.realpathSync(sessionDir),
+      "cache",
+    );
     sourceSession = createSeededSessionFile(sessionDir, sessionDir);
   });
 
+  function runGitChecked(cwd: string, args: string[]): void {
+    const r = spawnSync("git", args, {
+      cwd,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      },
+    });
+    if (r.status !== 0) {
+      throw new Error(`git ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
+    }
+  }
+
+  function prepareSquashIntegratedWorkspace(): ReturnType<
+    typeof createDistillWorkspace
+  > {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.writeFileSync(path.join(w.worktreePath, "unique.md"), "unique\n");
+    runGitChecked(w.worktreePath, ["add", "unique.md"]);
+    runGitChecked(w.worktreePath, ["commit", "-q", "-m", "unique"]);
+
+    // Landing through a squash commit copies the content to main without
+    // making the distill branch tip an ancestor of main.
+    fs.writeFileSync(path.join(vault, "unique.md"), "unique\n");
+    runGitChecked(vault, ["add", "unique.md"]);
+    runGitChecked(vault, ["commit", "-q", "-m", "squash unique"]);
+    const ancestry = spawnSync(
+      "git",
+      ["-C", vault, "merge-base", "--is-ancestor", w.branchName, "main"],
+      { encoding: "utf-8" },
+    );
+    expect(ancestry.status).not.toBe(0);
+
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    meta.pid = findDeadPid();
+    meta.finishedAt = new Date().toISOString();
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+    return w;
+  }
+
   afterEach(() => {
+    if (savedXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = savedXdgCacheHome;
     fs.rmSync(sessionDir, { recursive: true, force: true });
     fs.rmSync(vault, { recursive: true, force: true });
   });
@@ -756,24 +865,368 @@ describe("cleanupStaleWorktrees", () => {
     expect(branches).not.toContain(w.branchName);
   });
 
-  test("removes a worktree whose meta.json is missing", () => {
+  test("keeps a fresh worktree whose meta.json is missing (create race), removes it when old", () => {
     const w = createDistillWorkspace(vault, sourceSession, sessionDir);
     fs.rmSync(w.metaPath);
 
-    const removed = cleanupStaleWorktrees({ contentPath: vault });
-    expect(removed).toBe(1);
-    expect(fs.existsSync(w.worktreePath)).toBe(false);
+    try {
+      // A concurrent spawn-time sweep can observe the interval after
+      // git worktree add but before createDistillWorkspace writes meta.json.
+      // Freshness must protect that in-progress creation.
+      expect(cleanupStaleWorktrees({ contentPath: vault })).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+
+      const old = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+      fs.utimesSync(w.worktreePath, old, old);
+      expect(cleanupStaleWorktrees({ contentPath: vault })).toBe(1);
+      expect(fs.existsSync(w.worktreePath)).toBe(false);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
   });
 
-  test("removes a worktree whose meta.json mtime is beyond the stale threshold", () => {
+  // #173: since the workspace build runs in the detached helper, a missing
+  // meta.json is the NORMAL state of a build in progress — the sweep
+  // consults the run-state file before the freshness fallback. A
+  // non-terminal state naming a live pid is an owned build (never reaped);
+  // the same state with every recorded pid dead is a crashed build the
+  // sweep reclaims immediately, without waiting out the 60-minute fallback.
+
+  function writeBuildInProgressState(
+    w: ReturnType<typeof createDistillWorkspace>,
+    pids: { wrapperPid: number; buildPid: number; spawnedByPid: number },
+  ): string {
+    const stateFile = runStatePath(resolveCacheRoot(vault), w.branchName);
+    writeRunStateAtomic(stateFile, {
+      version: 1,
+      state: "building",
+      vault,
+      configPath: vault,
+      errorDir: vault,
+      branchName: w.branchName,
+      worktreePath: w.worktreePath,
+      sessionForkPath: w.sessionForkPath,
+      sessionFile: sourceSession,
+      snapshotBytes: 0,
+      parentCwd: sessionDir,
+      maxDurationSecs: 600,
+      cacheRoot: resolveCacheRoot(vault),
+      queuedAt: new Date().toISOString(),
+      spawnedByPid: pids.spawnedByPid,
+      buildPid: pids.buildPid,
+      wrapperPid: pids.wrapperPid,
+    });
+    return stateFile;
+  }
+
+  test("missing-meta worktree with a crashed build (all state pids dead) is reaped even when fresh", () => {
     const w = createDistillWorkspace(vault, sourceSession, sessionDir);
-    // Backdate meta.json by ~2 hours.
+    fs.rmSync(w.metaPath);
+    const stateFile = writeBuildInProgressState(w, {
+      wrapperPid: findDeadPid(),
+      buildPid: findDeadPid(),
+      spawnedByPid: findDeadPid(),
+    });
+
+    try {
+      // No mtime backdating: the pre-#173 freshness rule would keep this
+      // entry for an hour. The dead-pids run-state is the stale-lock
+      // recovery path that reclaims it immediately.
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(1);
+      expect(fs.existsSync(w.worktreePath)).toBe(false);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+      fs.rmSync(stateFile, { force: true });
+    }
+  });
+
+  test("missing-meta worktree whose run-state names a live pid is kept as a build in progress", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.rmSync(w.metaPath);
+    const stateFile = writeBuildInProgressState(w, {
+      wrapperPid: process.pid, // the live test process stands in for the wrapper
+      buildPid: findDeadPid(),
+      spawnedByPid: findDeadPid(),
+    });
+
+    try {
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      expect(result.kept).toEqual([
+        {
+          path: w.worktreePath,
+          branch: w.branchName,
+          reason: "workspace build in progress (state building)",
+        },
+      ]);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+      fs.rmSync(stateFile, { force: true });
+    }
+  });
+
+  test("removes a never-started worktree whose meta.json is beyond the wrapper-start grace", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    // Backdate meta.json by ~2 hours. There is no wrapper-installed napkin
+    // shim, which is the incident shape: meta + fork only, pid still parent.
     const old = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
     fs.utimesSync(w.metaPath, old, old);
 
     const removed = cleanupStaleWorktrees({ contentPath: vault });
     expect(removed).toBe(1);
     expect(fs.existsSync(w.worktreePath)).toBe(false);
+  });
+
+  test("keeps an old live-pid worktree once the wrapper shim exists", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    // The wrapper installs this shim before invoking pi. Once present, age
+    // alone must not clobber a slow-but-live distill whose configured duration
+    // exceeds the legacy one-hour fallback.
+    const shimDir = path.join(w.worktreePath, DISTILL_SUBDIR, "bin");
+    fs.mkdirSync(shimDir, { recursive: true });
+    fs.writeFileSync(path.join(shimDir, "napkin"), "#!/bin/sh\n");
+    const old = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+    fs.utimesSync(w.metaPath, old, old);
+
+    try {
+      const removed = cleanupStaleWorktrees({ contentPath: vault });
+      expect(removed).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  test("removes a merged worktree when meta says finished, even if its recorded pid is alive", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    // Keep the pid live (this test process) to pin the requirement that a
+    // still-live parent session must not protect a finished distill.
+    meta.pid = process.pid;
+    meta.finishedAt = new Date().toISOString();
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+
+    const removed = cleanupStaleWorktrees({ contentPath: vault });
+    expect(removed).toBe(1);
+    expect(fs.existsSync(w.worktreePath)).toBe(false);
+  });
+
+  test("removes a merged worktree with only the race-proof finished marker", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    // Keep the pid live and omit meta.finishedAt: this is the lost-update
+    // shape if the parent-side pid rewrite races the wrapper's meta write.
+    meta.pid = process.pid;
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+    fs.writeFileSync(`${w.metaPath}.finished`, `${new Date().toISOString()}\n`);
+
+    expect(cleanupStaleWorktrees({ contentPath: vault })).toBe(1);
+    expect(fs.existsSync(w.worktreePath)).toBe(false);
+  });
+
+  test("never removes a worktree whose distill branch has unmerged commits", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    // Put a unique commit on the distill branch. Squash-merging does not make
+    // a branch an ancestor either, so the sweep's ancestry gate is
+    // deliberately conservative: unique ref tips are never sacrificed.
+    fs.writeFileSync(path.join(w.worktreePath, "unique.md"), "unique\n");
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    for (const args of [
+      ["add", "unique.md"],
+      ["commit", "-q", "-m", "unique"],
+    ]) {
+      const r = spawnSync("git", args, {
+        cwd: w.worktreePath,
+        env,
+        encoding: "utf-8",
+      });
+      if (r.status !== 0) throw new Error(r.stderr);
+    }
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    meta.pid = findDeadPid();
+    meta.finishedAt = new Date().toISOString();
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+
+    try {
+      const removed = cleanupStaleWorktrees({ contentPath: vault });
+      expect(removed).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      const branch = spawnSync(
+        "git",
+        [
+          "-C",
+          vault,
+          "branch",
+          "--list",
+          w.branchName,
+          "--format=%(refname:short)",
+        ],
+        { encoding: "utf-8" },
+      ).stdout.trim();
+      expect(branch).toBe(w.branchName);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  test("never removes a finished ancestral worktree with untracked distill output", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.writeFileSync(
+      path.join(w.worktreePath, "uncommitted-note.md"),
+      "only copy\n",
+    );
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    meta.pid = findDeadPid();
+    meta.finishedAt = new Date().toISOString();
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+
+    try {
+      expect(cleanupStaleWorktrees({ contentPath: vault })).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      expect(
+        fs.existsSync(path.join(w.worktreePath, "uncommitted-note.md")),
+      ).toBe(true);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  test("never removes a finished ancestral worktree with modified tracked output", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    fs.appendFileSync(path.join(w.worktreePath, "seed.md"), "distill edit\n");
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    meta.pid = findDeadPid();
+    meta.finishedAt = new Date().toISOString();
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+
+    try {
+      expect(cleanupStaleWorktrees({ contentPath: vault })).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      expect(
+        fs.readFileSync(path.join(w.worktreePath, "seed.md"), "utf-8"),
+      ).toContain("distill edit");
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  test("keeps a finished, clean squash-integrated branch and reports it", () => {
+    // The conservative removal proof is ancestry only. A squash-merged
+    // branch tip is deliberately not an ancestor of main, so the sweep must
+    // keep it (a follow-up issue tracks proving squash integration).
+    const w = prepareSquashIntegratedWorkspace();
+
+    try {
+      const result = sweepStaleWorktrees({ contentPath: vault });
+      expect(result.removed).toBe(0);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      expect(result.kept).toEqual([
+        {
+          path: w.worktreePath,
+          branch: w.branchName,
+          reason:
+            "branch head is not an ancestor of the default branch (unmerged or squash-merged)",
+        },
+      ]);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  test("dry run reports what it would remove without deleting anything", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    const meta = readDistillMeta(w.worktreePath);
+    if (!meta) throw new Error("meta expected");
+    meta.pid = findDeadPid();
+    fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+
+    try {
+      const result = sweepStaleWorktrees(
+        { contentPath: vault },
+        { dryRun: true },
+      );
+      expect(result.removed).toBe(1);
+      expect(result.removedPaths).toEqual([w.worktreePath]);
+      expect(fs.existsSync(w.worktreePath)).toBe(true);
+      const branch = spawnSync(
+        "git",
+        ["-C", vault, "branch", "--list", w.branchName],
+        { encoding: "utf-8" },
+      ).stdout;
+      expect(branch).toContain(w.branchName);
+    } finally {
+      cleanupDistillWorkspace(vault, w);
+    }
+  });
+
+  test("sweeps through a symlinked cache root (macOS /var → /private/var shape)", () => {
+    // git records the physical path of a worktree, while the cache root is
+    // built from the configured (possibly symlinked) $XDG_CACHE_HOME. macOS
+    // tmpdirs are exactly this shape: /var/folders/… is recorded by git as
+    // /private/var/folders/…, so a lexical containment check keeps every
+    // entry. The sweep must canonicalise both sides before comparing.
+    const realCache = fs.mkdtempSync(
+      path.join(os.tmpdir(), "stale-wt-cache-real-"),
+    );
+    const linkCache = `${realCache}-link`;
+    fs.symlinkSync(realCache, linkCache, "dir");
+    const savedXdg = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = linkCache;
+    let w: ReturnType<typeof createDistillWorkspace> | undefined;
+    try {
+      w = createDistillWorkspace(vault, sourceSession, sessionDir);
+      // The worktree was requested through the symlinked root; git reports
+      // the physical one. The two spellings must still be recognised.
+      expect(w.worktreePath.startsWith(linkCache)).toBe(true);
+      const meta = readDistillMeta(w.worktreePath);
+      if (!meta) throw new Error("meta expected");
+      meta.pid = findDeadPid();
+      fs.writeFileSync(w.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+
+      expect(cleanupStaleWorktrees({ contentPath: vault })).toBe(1);
+      expect(fs.existsSync(w.worktreePath)).toBe(false);
+    } finally {
+      // Assigning `undefined` to process.env stores the string "undefined",
+      // which would poison every later test's cache root.
+      if (savedXdg === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = savedXdg;
+      if (w && fs.existsSync(w.worktreePath)) cleanupDistillWorkspace(vault, w);
+      fs.rmSync(linkCache, { force: true });
+      fs.rmSync(realCache, { recursive: true, force: true });
+    }
+  });
+
+  test("prunes a registration whose worktree directory is gone and deletes its branch", () => {
+    const w = createDistillWorkspace(vault, sourceSession, sessionDir);
+    // Out-of-band deletion (manual cache cleanup, earlier partial sweep).
+    fs.rmSync(w.worktreePath, { recursive: true, force: true });
+
+    const result = sweepStaleWorktrees({ contentPath: vault });
+    expect(result.removed).toBe(1);
+    expect(result.kept).toEqual([]);
+    const list = spawnSync("git", ["-C", vault, "worktree", "list"], {
+      encoding: "utf-8",
+    }).stdout;
+    expect(list).not.toContain(w.worktreePath);
+    const branch = spawnSync(
+      "git",
+      ["-C", vault, "branch", "--list", w.branchName],
+      { encoding: "utf-8" },
+    ).stdout;
+    expect(branch.trim()).toBe("");
   });
 
   test("ignores non-distill-branch worktrees", () => {
@@ -806,9 +1259,11 @@ describe("cleanupStaleWorktrees", () => {
     if (!meta) throw new Error("meta expected");
     meta.pid = findDeadPid();
     fs.writeFileSync(deadPid.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
-    // missing-meta
+    // missing-meta, old enough not to be the concurrent-create race window
     const missing = createDistillWorkspace(vault, sourceSession, sessionDir);
     fs.rmSync(missing.metaPath);
+    const old = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+    fs.utimesSync(missing.worktreePath, old, old);
     // feature-branch (not touched)
     const feat = path.join(vault, "feat-wt");
     const addRes = spawnSync(
@@ -1259,5 +1714,223 @@ describe("R2-4: getActiveDistills skips branch listing", () => {
     } finally {
       cleanupDistillWorkspace(vault, w);
     }
+  });
+});
+
+/**
+ * Liveness and validation contracts the detached helper and the parent
+ * poller both depend on (issue #173 review round 1).
+ */
+describe("run-state liveness and validation (#173)", () => {
+  function state(over: Record<string, unknown> = {}) {
+    return {
+      version: 1,
+      state: "building",
+      vault: "/v",
+      configPath: "/v/.napkin",
+      errorDir: "/v/.napkin/distill/errors",
+      branchName: "distill/abc123-1796341778",
+      worktreePath: "/c/abc123-1796341778",
+      sessionForkPath: "/c/abc123-1796341778/.napkin/distill/session.jsonl",
+      sessionFile: "/v/s.jsonl",
+      snapshotBytes: 10,
+      parentCwd: "/v",
+      maxDurationSecs: 600,
+      cacheRoot: "/c",
+      queuedAt: "2026-12-03T00:00:00.000Z",
+      spawnedByPid: process.pid,
+      ...over,
+    } as Parameters<typeof runStateHasLivePid>[0];
+  }
+
+  function deadPid(): number {
+    for (let pid = 999_999; pid > 1000; pid -= 1) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") return pid;
+      }
+    }
+    throw new Error("no dead pid found");
+  }
+
+  test("a live wrapper or build pid keeps the run alive", () => {
+    expect(runStateHasLivePid(state({ wrapperPid: process.pid }))).toBe(true);
+    expect(runStateHasLivePid(state({ buildPid: process.pid }))).toBe(true);
+  });
+
+  test("the spawning pi pid is deliberately NOT a liveness token", () => {
+    // Ownership passes to the detached wrapper at spawn time — that is the
+    // shutdown-distill survival contract. Counting the parent's pid would
+    // keep a crashed build "live" for the whole lifetime of a long-lived
+    // orchestrator, so the sweep could never reclaim it.
+    expect(
+      runStateHasLivePid(
+        state({ spawnedByPid: process.pid, buildPid: deadPid() }),
+      ),
+    ).toBe(false);
+  });
+
+  test("a dead owner and no pid at all both read as not-live", () => {
+    expect(runStateHasLivePid(state({ wrapperPid: deadPid() }))).toBe(false);
+    expect(runStateHasLivePid(state())).toBe(false);
+  });
+
+  test("validation rejects a record whose paths disagree with the recomputed ones", () => {
+    // The dead-code hole this test was written for: the validator used to
+    // return early when branchName was not an absolute path (it never is),
+    // skipping every recomputed-path check.
+    const violations = validateRunState(state());
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.join(" | ")).toMatch(
+      /cacheRoot mismatch|worktreePath mismatch/,
+    );
+  });
+
+  test("validation rejects a non-generated branch name and an out-of-vault error dir", () => {
+    // A REAL vault: validateRunState asks napkin to resolve configPath, and
+    // napkin falls back to the user's global config when the directory has
+    // none. Locally that fallback exists (so this test passed here); on a CI
+    // runner with no global config it does not, and the record failed for a
+    // different reason — the assertion below then tested the wrong thing.
+    // Building the vault makes the case environment-independent.
+    const vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), "dw-validate-"));
+    fs.mkdirSync(path.join(vaultDir, ".napkin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultDir, ".napkin", "config.json"),
+      JSON.stringify({ vault: { root: ".." } }),
+    );
+    const realVault = () => {
+      const base = state({});
+      const cacheRoot = resolveCacheRoot(vaultDir);
+      const suffix = base.branchName.slice("distill/".length);
+      const worktreePath = path.join(cacheRoot, suffix);
+      return state({
+        vault: vaultDir,
+        configPath: path.join(vaultDir, ".napkin"),
+        cacheRoot,
+        worktreePath,
+        sessionForkPath: path.join(
+          worktreePath,
+          DISTILL_SUBDIR,
+          "session.jsonl",
+        ),
+        sessionFile: path.join(vaultDir, "s.jsonl"),
+        parentCwd: vaultDir,
+      });
+    };
+    try {
+      expect(
+        validateRunState({ ...realVault(), branchName: "distill/zzz" }).join(
+          " ",
+        ),
+      ).toMatch(/does not match the generated shape/);
+      expect(
+        validateRunState({ ...realVault(), errorDir: "/etc" }).join(" "),
+      ).toMatch(/errorDir must live inside the vault's config dir/);
+    } finally {
+      fs.rmSync(vaultDir, { recursive: true, force: true });
+    }
+  });
+
+  test("validation refuses a child session name that cannot ride argv (#223)", () => {
+    // The name reaches `pi --name` (argv) and emit-env (a shell variable),
+    // so a record must not carry a blank or multi-line value: a NUL would
+    // make the spawn throw, the rest is a display defect passed through.
+    for (const bad of ["", "   ", "a\nb", "a\u0000b", "a\u009fb"]) {
+      expect(
+        validateRunState(state({ distillSessionName: bad })).join(" "),
+      ).toMatch(/distillSessionName/);
+    }
+    // Absent and well-formed values are fine (the rest of this synthetic
+    // record's violations are the path mismatches the tests above pin).
+    for (const good of [undefined, "tenant-day-mode-distill"]) {
+      expect(
+        validateRunState(state({ distillSessionName: good })).join(" "),
+      ).not.toMatch(/distillSessionName/);
+    }
+  });
+
+  test("validation rejects a zero or absurd agent budget", () => {
+    expect(validateRunState(state({ maxDurationSecs: 0 })).join(" ")).toMatch(
+      /maxDurationSecs/,
+    );
+    expect(
+      validateRunState(state({ maxDurationSecs: 48 * 3600 })).join(" "),
+    ).toMatch(/maxDurationSecs/);
+  });
+});
+
+describe("run-state GC (PR #185 review, F8)", () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "distill-gc-"));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function write(
+    name: string,
+    record: Record<string, unknown>,
+    ageMs: number,
+  ): string {
+    const file = path.join(root, `${name}.request.json`);
+    fs.writeFileSync(file, JSON.stringify(record));
+    const t = new Date(Date.now() - ageMs);
+    fs.utimesSync(file, t, t);
+    return file;
+  }
+
+  const base = () => ({
+    version: 1,
+    vault: "/vault",
+    configPath: "/vault/.napkin",
+    errorDir: "/vault/.napkin/distill/errors",
+    branchName: "distill/abcdef-1700000000",
+    worktreePath: path.join(root, "abcdef-1700000000"),
+    sessionForkPath: path.join(root, "abcdef-1700000000", "session.jsonl"),
+    sessionFile: "/sessions/s.jsonl",
+    snapshotBytes: 1,
+    parentCwd: "/work",
+    maxDurationSecs: 600,
+    cacheRoot: root,
+    queuedAt: new Date().toISOString(),
+    spawnedByPid: 1,
+  });
+
+  test("keeps fresh records and live owners, reclaims old dead and expired ones", () => {
+    const fresh = write(
+      "aaaaaa-1700000001",
+      { ...base(), state: "running" },
+      5_000,
+    );
+    const terminalFresh = write(
+      "bbbbbb-1700000002",
+      { ...base(), state: "finished", terminalClass: "no-content" },
+      60 * 60 * 1000,
+    );
+    const terminalOld = write(
+      "cccccc-1700000003",
+      { ...base(), state: "finished" },
+      RUN_STATE_RETENTION_MS + 60_000,
+    );
+    const deadOld = write(
+      "dddddd-1700000004",
+      { ...base(), state: "running", wrapperPid: 999_999_999 },
+      RUNSTATE_LIVE_PID_MAX_AGE_MS + 60_000,
+    );
+    const liveOld = write(
+      "eeeeee-1700000005",
+      { ...base(), state: "running", wrapperPid: process.pid },
+      RUNSTATE_LIVE_PID_MAX_AGE_MS + 60_000,
+    );
+    const removed = gcRunStateFiles(root);
+    expect(removed).toBe(2);
+    expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.existsSync(terminalFresh)).toBe(true);
+    expect(fs.existsSync(liveOld)).toBe(true);
+    expect(fs.existsSync(terminalOld)).toBe(false);
+    expect(fs.existsSync(deadOld)).toBe(false);
   });
 });

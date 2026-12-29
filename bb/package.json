@@ -1,0 +1,23 @@
+{
+  "name": "bb-plugin-napkin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "napkin's bb half: what your agent remembers, and your knowledge base",
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.51.1-nightly.48446888482.1 <0.53.0",
+    "bbPluginSdk": ">=0.6.132"
+  },
+  "bb": {
+    "name": "Memory",
+    "description": "What your agent remembers, and your knowledge base.",
+    "branding": {
+      "icon": "Brain"
+    },
+    "server": "./src/server.js",
+    "app": "./src/app.js"
+  }
+}

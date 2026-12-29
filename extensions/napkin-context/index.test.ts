@@ -19,7 +19,12 @@ import * as path from "node:path";
 import { NAPKIN_MARKER, Napkin } from "@cad0p/napkin";
 import type { Text } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import napkinContext from "./index";
+import napkinContext, {
+  __overviewBuildsPending,
+  __overviewChildPid,
+  OVERVIEW_CHILD_ENV,
+  OVERVIEW_CHILD_EXEC_ARGV,
+} from "./index";
 
 const SEARCH_CONFIG = {
   // vault.root mirrors the real Goldmine config: sibling layout, content
@@ -110,13 +115,15 @@ interface RegisteredTool {
   ) => Text;
 }
 
-function loadExtension(): {
+function loadExtension(
+  options: { sendMessage?: (message: unknown, options?: unknown) => void } = {},
+): {
   tools: Map<string, RegisteredTool>;
   handlers: Map<string, (event: unknown, ctx: never) => unknown>;
 } {
   const tools = new Map<string, RegisteredTool>();
   const handlers = new Map<string, (event: unknown, ctx: never) => unknown>();
-  const pi = {
+  const pi: Record<string, unknown> = {
     registerTool: (t: RegisteredTool) => {
       tools.set(t.name, t);
     },
@@ -125,6 +132,10 @@ function loadExtension(): {
       handlers.set(event, handler);
     },
   };
+  // The delivery path only exists when the caller supplies sendMessage.
+  // Without it the shared helper's fallback (appendCustomMessageEntry) is
+  // exercised, which is what the overview-content tests assert on.
+  if (options.sendMessage) pi.sendMessage = options.sendMessage;
   napkinContext(pi as never);
   return { tools, handlers };
 }
@@ -177,6 +188,19 @@ function renderResult(
   return render(result, options, identityTheme, context)
     .render(200)
     .map((line) => line.trimEnd());
+}
+
+// session_start defers the overview build via setImmediate, then runs it on
+// a forked child process (#139). Drain the deferral, then wait out the child
+// round-trip via the extension's pending-build counter before asserting on
+// the injected message/status.
+async function flushBackgroundWork(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const deadline = Date.now() + 15_000;
+  while (__overviewBuildsPending.count > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 function makeContext(overrides: Partial<RenderContext> = {}): RenderContext {
@@ -405,24 +429,43 @@ describe("vault overview (session context)", () => {
   // injected custom message, mirroring the other suites' real-SDK pattern.
   // With hasUI the fake UI captures setStatus calls (identity theme, so
   // content is ANSI-free).
-  async function runSessionStart(
-    vault: string,
-    opts: { hasUI?: boolean } = {},
-  ): Promise<{
+  interface SessionStartCapture {
     injected: string[];
     types: string[];
     calls: number;
     setStatusCalls: { id: string; content: string }[];
-  }> {
-    const { handlers } = loadExtension();
+    notifyCalls: { message: string; level: string }[];
+    handlers: Map<string, (event: unknown, ctx: never) => unknown>;
+  }
+
+  interface SessionStartOptions {
+    hasUI?: boolean;
+    /** Session history probe; mutable so a test can add an entry mid-build. */
+    entries?: () => unknown[];
+    /** Fake run state. Delivery must not branch on it (no steer, no turn). */
+    isIdle?: () => boolean;
+    sendMessage?: (message: unknown, options?: unknown) => void;
+  }
+
+  // Invokes session_start and returns as soon as the handler resolves — the
+  // overview build is still pending. Tests that assert on its delivery use
+  // runSessionStart (which flushes) or flushBackgroundWork themselves.
+  async function invokeSessionStart(
+    vault: string,
+    opts: SessionStartOptions = {},
+  ): Promise<SessionStartCapture> {
+    const { handlers } = loadExtension({
+      sendMessage: opts.sendMessage,
+    });
     const injected: string[] = [];
     const types: string[] = [];
     const setStatusCalls: { id: string; content: string }[] = [];
+    const notifyCalls: { message: string; level: string }[] = [];
     let calls = 0;
     const ctx = {
       cwd: vault,
       sessionManager: {
-        getEntries: () => [],
+        getEntries: opts.entries ?? (() => []),
         appendCustomMessageEntry: (type: string, text: string) => {
           calls++;
           types.push(type);
@@ -430,10 +473,13 @@ describe("vault overview (session context)", () => {
         },
       },
       hasUI: opts.hasUI ?? false,
+      isIdle: opts.isIdle ?? (() => true),
       ui: opts.hasUI
         ? {
             theme: identityTheme,
-            notify: () => {},
+            notify: (message: string, level: string) => {
+              notifyCalls.push({ message, level });
+            },
             setStatus: (id: string, content: string) => {
               setStatusCalls.push({ id, content });
             },
@@ -443,7 +489,27 @@ describe("vault overview (session context)", () => {
     const handler = handlers.get("session_start");
     if (!handler) throw new Error("session_start handler not registered");
     await handler(undefined, ctx as never);
-    return { injected, types, calls, setStatusCalls };
+    return {
+      injected,
+      types,
+      // Getter, not a snapshot: the deferred build appends after the
+      // handler (and before runSessionStart returns).
+      get calls() {
+        return calls;
+      },
+      setStatusCalls,
+      notifyCalls,
+      handlers,
+    };
+  }
+
+  async function runSessionStart(
+    vault: string,
+    opts: SessionStartOptions = {},
+  ): Promise<SessionStartCapture> {
+    const capture = await invokeSessionStart(vault, opts);
+    await flushBackgroundWork();
+    return capture;
   }
 
   test("renders homogeneous sibling subfolders as a collapsed row with count", async () => {
@@ -492,7 +558,7 @@ describe("vault overview (session context)", () => {
     expect(injected[0]).toContain("notes: 1");
   });
 
-  test("injects the NAPKIN.md content directly with no preamble or vault root line", async () => {
+  test("sends NAPKIN.md as a message of its own, before the overview", async () => {
     const vault = makeVault({
       "NAPKIN.md": "# My vault\n\n## What is this?\nfixture context",
     });
@@ -500,24 +566,14 @@ describe("vault overview (session context)", () => {
     const { injected, calls } = await runSessionStart(vault);
 
     expect(calls).toBe(1);
-    // the message starts directly with the NAPKIN.md CONTENT wrapped in the
-    // self-describing tag — the preamble sentence and the "Vault root:" line
-    // are gone (the root now lives in the before_agent_start system prompt
-    // mandate)
-    expect(injected[0]).not.toContain("Vault root:");
-    expect(injected[0]).not.toContain("## Napkin vault context");
-    expect(injected[0]).toContain("fixture context");
-    expect(
-      injected[0].startsWith(
-        "<napkin-context>\n# My vault\n\n## What is this?\nfixture context\n</napkin-context>",
-      ),
-    ).toBe(true);
-    // NAPKIN.md-only vault: the SDK returns { context, overview: [] }, so no
-    // listing block is injected
-    expect(injected[0]).not.toContain("<napkin-overview>");
+    // NAPKIN.md-only vault: no listing, so no second message.
+    expect(injected).toHaveLength(1);
+    expect(injected[0]).toContain(
+      '<napkin-note path="NAPKIN.md">\n# My vault\n\n## What is this?\nfixture context\n</napkin-note>',
+    );
   });
 
-  test("wraps the NAPKIN.md content and folder listing in separate self-describing blocks, context first", async () => {
+  test("the notes go first, the folder listing follows", async () => {
     const vault = makeVault({
       "NAPKIN.md": "# My vault\n\n## What is this?\nfixture context",
       "notes/a.md": "# A\n\nnote content about fixture notes\n",
@@ -525,22 +581,147 @@ describe("vault overview (session context)", () => {
 
     const { injected, calls } = await runSessionStart(vault);
 
-    expect(calls).toBe(1);
-    // context block comes first, listing block second, joined by a blank line
-    expect(injected[0]).toContain("<napkin-context>");
-    expect(injected[0].startsWith("<napkin-context>\n# My vault")).toBe(true);
-    expect(injected[0]).toContain("</napkin-context>\n\n<napkin-overview>");
-    expect(injected[0].endsWith("</napkin-overview>")).toBe(true);
-    expect(injected[0]).toContain("notes/");
+    expect(calls).toBe(2);
+    expect(injected[0]).toContain('<napkin-note path="NAPKIN.md">');
+    expect(injected[1].startsWith("<napkin-overview>")).toBe(true);
+    expect(injected[1].endsWith("</napkin-overview>")).toBe(true);
+    expect(injected[1]).toContain("notes/");
   });
 
-  test("injects nothing for an empty vault (no root-only message)", async () => {
+  test("injects nothing for an empty vault and keeps the no-NAPKIN.md status", async () => {
     const vault = makeVault({});
 
-    const { injected, calls } = await runSessionStart(vault);
+    const { injected, calls, setStatusCalls } = await runSessionStart(vault, {
+      hasUI: true,
+    });
 
     expect(calls).toBe(0);
     expect(injected).toEqual([]);
+    // The build resolved to null (empty vault): status still says there is
+    // no NAPKIN.md, as it did before the background build.
+    expect(setStatusCalls).toContainEqual({
+      id: "napkin",
+      content: "napkin: no NAPKIN.md",
+    });
+  });
+
+  test("skips the build when the session already carries an overview", async () => {
+    const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+    const overview = vi.spyOn(Napkin.prototype, "overview");
+    try {
+      const { injected, calls, setStatusCalls } = await runSessionStart(vault, {
+        entries: () => [
+          { type: "custom_message", customType: "napkin-context" },
+        ],
+        hasUI: true,
+      });
+
+      expect(overview).not.toHaveBeenCalled();
+      expect(calls).toBe(0);
+      expect(injected).toEqual([]);
+      expect(setStatusCalls).toContainEqual({
+        id: "napkin",
+        content: "📜 napkin",
+      });
+    } finally {
+      overview.mockRestore();
+    }
+  });
+
+  test("session_start resolves before the overview is built", async () => {
+    const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+    // The overview runs in a child process by default (#139), where a
+    // main-thread prototype spy cannot see it — pin this deferral-semantics
+    // test to the in-thread path so the spy stays meaningful.
+    vi.stubEnv("NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER", "1");
+    const overview = vi.spyOn(Napkin.prototype, "overview");
+    try {
+      const capture = await invokeSessionStart(vault);
+
+      // The handler has resolved, but the deferred build has not started.
+      expect(overview).not.toHaveBeenCalled();
+      expect(capture.calls).toBe(0);
+
+      await flushBackgroundWork();
+
+      expect(overview).toHaveBeenCalledTimes(1);
+      expect(capture.calls).toBe(1);
+      expect(capture.types).toEqual(["napkin-context"]);
+    } finally {
+      overview.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("idle delivery stores the overview without starting a turn", async () => {
+    const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+    const sendMessage = vi.fn();
+    const { calls } = await runSessionStart(vault, {
+      sendMessage,
+      isIdle: () => true,
+    });
+
+    expect(calls).toBe(0);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const [message, options] = sendMessage.mock.calls[0];
+    expect(message).toMatchObject({
+      customType: "napkin-context",
+      display: true,
+    });
+    expect(options).toEqual({ triggerTurn: false });
+    expect(options).not.toHaveProperty("deliverAs");
+  });
+
+  test("mid-run delivery never steers or triggers a turn", async () => {
+    // The background build can resolve while the first prompt is already
+    // running. Steer would keep pi's agent loop alive for an extra LLM
+    // call, so busy delivery must stay triggerTurn:false too.
+    const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+    const sendMessage = vi.fn();
+    const { calls } = await runSessionStart(vault, {
+      sendMessage,
+      isIdle: () => false,
+    });
+
+    expect(calls).toBe(0);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const options = sendMessage.mock.calls[0][1];
+    expect(options).toEqual({ triggerTurn: false });
+    expect(options).not.toHaveProperty("deliverAs");
+  });
+
+  test("a shutdown before the build finishes drops the overview", async () => {
+    const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+    const sendMessage = vi.fn();
+    const capture = await invokeSessionStart(vault, { sendMessage });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    const shutdown = capture.handlers.get("session_shutdown");
+    if (!shutdown) throw new Error("session_shutdown handler not registered");
+    await shutdown(undefined, {} as never);
+    await flushBackgroundWork();
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(capture.calls).toBe(0);
+    expect(capture.injected).toEqual([]);
+  });
+
+  test("an overview appearing while building is not duplicated", async () => {
+    const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+    const entries: unknown[] = [];
+    const sendMessage = vi.fn();
+    const capture = await invokeSessionStart(vault, {
+      sendMessage,
+      entries: () => entries,
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    // e.g. a fork/resume replaced the history while the build was running.
+    entries.push({ type: "custom_message", customType: "napkin-context" });
+    await flushBackgroundWork();
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(capture.calls).toBe(0);
   });
 
   test.skipIf(!napkinThrowsWithoutVault)(
@@ -644,9 +825,330 @@ describe("vault overview (session context)", () => {
       injected[0].indexOf("big/topic-000/"),
     );
   });
+
+  describe("child process (#139)", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      __overviewChildPid.pid = null;
+    });
+
+    /** Writes a fixture child .mjs to a temp dir and returns its path. */
+    function writeFixtureChild(name: string, body: string): string {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-ctx-child-"));
+      const p = path.join(dir, name);
+      fs.writeFileSync(p, body);
+      return p;
+    }
+
+    /** Resolves once the pid is fully gone (ESRCH — killed AND reaped). */
+    async function waitForPidExit(pid: number, ms = 5_000): Promise<boolean> {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return false;
+    }
+
+    /** Waits until the deferred build has forked its child; returns the pid. */
+    async function waitForChildSpawn(): Promise<number> {
+      const deadline = Date.now() + 5_000;
+      while (__overviewChildPid.pid === null && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const pid = __overviewChildPid.pid;
+      if (pid === null) throw new Error("overview child never spawned");
+      return pid;
+    }
+
+    test("the child path injects text identical to the in-thread build", async () => {
+      const vault = makeVault({
+        "NAPKIN.md": "# My vault\n\n## What is this?\nfixture context",
+        "notes/a.md": "# A\n\nnote content about fixture notes\n",
+        "notes/b.md": "# B\n\nmore note content about fixture widgets\n",
+      });
+
+      // Default path: real forked child builds the overview.
+      const childRun = await runSessionStart(vault);
+
+      // Escape hatch: same session flow with the child disabled.
+      vi.stubEnv("NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER", "1");
+      const inThreadRun = await runSessionStart(vault);
+
+      expect(childRun.calls).toBe(2);
+      expect(inThreadRun.calls).toBe(2);
+      // Formatting lives on the main thread in both paths, so the injected
+      // text must be byte-identical.
+      expect(childRun.injected).toEqual(inThreadRun.injected);
+      expect(childRun.injected[1]).toContain("<napkin-overview>");
+    });
+
+    test("the child runs with only the overview heap flags and its malloc env (#147, #155)", async () => {
+      // The fixture child reports its own execArgv and MALLOC_ARENA_MAX as
+      // a folder's path, so the injected text shows exactly what the fork
+      // passed.
+      const entry = writeFixtureChild(
+        "argv.mjs",
+        "process.send({ overview: { overview: [{ notes: 1, path: 'ARGV=' + JSON.stringify(process.execArgv) + ' ARENA=' + process.env.MALLOC_ARENA_MAX + ' PATH=' + (process.env.PATH ? 'set' : 'unset') }] } });\n",
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+
+      const { injected, calls } = await runSessionStart(vault);
+
+      expect(calls).toBe(1);
+      expect(OVERVIEW_CHILD_EXEC_ARGV).toEqual(["--max-semi-space-size=2"]);
+      expect(OVERVIEW_CHILD_ENV).toEqual({ MALLOC_ARENA_MAX: "1" });
+      expect(injected[0]).toContain(
+        `ARGV=${JSON.stringify(OVERVIEW_CHILD_EXEC_ARGV)} ARENA=1 PATH=set`,
+      );
+    });
+
+    // A failed child skips the overview: no in-thread build, a distinct
+    // status and one warning (#161).
+    async function expectSkipped(vault: string) {
+      const overview = vi.spyOn(Napkin.prototype, "overview");
+      const capture = await runSessionStart(vault, { hasUI: true });
+      expect(overview).not.toHaveBeenCalled();
+      expect(capture.calls).toBe(0);
+      expect(capture.injected).toEqual([]);
+      expect(capture.setStatusCalls.at(-1)?.content).toBe(
+        "napkin: overview unavailable",
+      );
+      expect(capture.notifyCalls).toHaveLength(1);
+      expect(capture.notifyCalls[0].level).toBe("warning");
+      expect(capture.notifyCalls[0].message).toContain(
+        "vault overview skipped this session",
+      );
+      return capture;
+    }
+
+    test("a child that cannot start skips the overview (no in-thread build)", async () => {
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      // An entry file that does not exist makes the child process exit
+      // non-zero before posting (spawn failure surfaces via 'exit', not
+      // 'error').
+      vi.stubEnv(
+        "NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY",
+        path.join(vault, "missing-child.mjs"),
+      );
+
+      const { notifyCalls } = await expectSkipped(vault);
+      expect(notifyCalls[0].message).toContain("overview child exited");
+    });
+
+    test("a child that errors mid-build skips the overview (no in-thread build)", async () => {
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      const entry = writeFixtureChild(
+        "boom.mjs",
+        'throw new Error("fixture child exploded");\n',
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+
+      await expectSkipped(vault);
+    });
+
+    test("a child that posts an error skips the overview (no in-thread build)", async () => {
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      const entry = writeFixtureChild(
+        "posts-error.mjs",
+        'process.send({ error: "fixture build failed" });\n',
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+
+      const { notifyCalls } = await expectSkipped(vault);
+      expect(notifyCalls[0].message).toContain("fixture build failed");
+    });
+
+    test("a failed database is told once per session, and the overview still comes", async () => {
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      const withProblem = (state: string) =>
+        vi.stubEnv(
+          "NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY",
+          writeFixtureChild(
+            `${state}.mjs`,
+            `process.send({ overview: { overview: [{ path: "a", notes: 1 }], problem: { state: "${state}", reason: "why\\nstack" } } });\n`,
+          ),
+        );
+
+      withProblem("rebuilt");
+      const { injected, notifyCalls, handlers } = await runSessionStart(vault, {
+        hasUI: true,
+      });
+      expect(injected).toEqual([
+        "<napkin-overview>\na/\n  notes: 1\n</napkin-overview>",
+      ]);
+      expect(notifyCalls).toEqual([
+        {
+          level: "warning",
+          message:
+            "napkin-context: the vault overview's database was unusable and has been rebuilt (why)",
+        },
+      ]);
+
+      // A rewind builds it again in the same session.
+      const rewind = async () => {
+        await handlers.get("session_tree")?.(
+          { fromExtension: true, summaryEntry: { parentId: null } },
+          {
+            cwd: vault,
+            hasUI: true,
+            ui: {
+              notify: (message: string, level: string) =>
+                notifyCalls.push({ message, level }),
+            },
+            sessionManager: {
+              buildSessionProjection: () => ({ entries: [] }),
+              appendCustomMessageEntry: (_type: string, text: string) =>
+                injected.push(text),
+            },
+          } as never,
+        );
+        await flushBackgroundWork();
+      };
+      await rewind();
+      expect(notifyCalls).toHaveLength(1);
+
+      withProblem("outdated");
+      await rewind();
+      expect(notifyCalls).toHaveLength(2);
+      expect(notifyCalls[1].message).toContain("may be out of date (why)");
+      expect(injected.at(-1)).toContain(
+        "  notes: 1\n\n(This overview may be out of date: its database was in use.)\n</napkin-overview>",
+      );
+    });
+
+    test("a child that fails without a UI skips silently", async () => {
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      const entry = writeFixtureChild(
+        "boom.mjs",
+        'throw new Error("fixture child exploded");\n',
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+      const overview = vi.spyOn(Napkin.prototype, "overview");
+
+      const capture = await runSessionStart(vault);
+
+      expect(overview).not.toHaveBeenCalled();
+      expect(capture.calls).toBe(0);
+      expect(capture.notifyCalls).toEqual([]);
+    });
+
+    test("the disabled-child opt-in still builds in-thread", async () => {
+      vi.stubEnv("NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER", "1");
+      // A child entry that would fail proves the child is not used.
+      vi.stubEnv(
+        "NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY",
+        path.join(os.tmpdir(), "napkin-context-no-such-child.mjs"),
+      );
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+
+      const { injected, calls, notifyCalls } = await runSessionStart(vault, {
+        hasUI: true,
+      });
+
+      expect(calls).toBe(1);
+      expect(injected[0]).toContain("<napkin-overview>");
+      expect(notifyCalls).toEqual([]);
+    });
+
+    test("a session replaced while the child builds drops the result", async () => {
+      // Slow child: posts a valid-shaped overview ~200 ms in, so the
+      // session_shutdown below lands while the build is still in flight.
+      const entry = writeFixtureChild(
+        "slow.mjs",
+        "setTimeout(() => {\n" +
+          '  process.send({ overview: { context: "late", overview: [] } });\n' +
+          "}, 200);\n",
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+      const sendMessage = vi.fn();
+      // Once the session is gone the child error must NOT trigger the
+      // in-thread fallback — that would freeze pi mid-teardown on a large
+      // vault for a result the generation guard drops anyway.
+      const overview = vi.spyOn(Napkin.prototype, "overview");
+
+      const capture = await invokeSessionStart(vault, { sendMessage });
+      // Let the deferred build spawn the child, then replace the session.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const shutdown = capture.handlers.get("session_shutdown");
+      if (!shutdown) throw new Error("session_shutdown handler not registered");
+      await shutdown(undefined, {} as never);
+
+      // Wait past the child's post time; the generation guard must drop it.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await flushBackgroundWork();
+
+      expect(overview).not.toHaveBeenCalled();
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(capture.calls).toBe(0);
+      expect(capture.injected).toEqual([]);
+    });
+
+    test("session_shutdown kills the in-flight child (no live orphan)", async () => {
+      // Child that never posts: without a kill it would burn a process for a
+      // minute. The only kill possible here is the shutdown handler's (the
+      // build never settles) — prove it by the pid being fully dead.
+      const entry = writeFixtureChild(
+        "hang.mjs",
+        "setTimeout(() => {}, 60_000);\n",
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+
+      const capture = await invokeSessionStart(vault);
+      const pid = await waitForChildSpawn();
+
+      const shutdown = capture.handlers.get("session_shutdown");
+      if (!shutdown) throw new Error("session_shutdown handler not registered");
+      await shutdown(undefined, {} as never);
+
+      expect(await waitForPidExit(pid)).toBe(true);
+      await flushBackgroundWork();
+      expect(capture.calls).toBe(0);
+    });
+
+    test("a timed-out child is SIGKILLed (no orphan) and the overview is skipped", async () => {
+      const entry = writeFixtureChild(
+        "hang.mjs",
+        "setTimeout(() => {}, 60_000);\n",
+      );
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY", entry);
+      vi.stubEnv("NAPKIN_CONTEXT_OVERVIEW_TIMEOUT_MS", "100");
+      const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
+
+      const overview = vi.spyOn(Napkin.prototype, "overview");
+
+      const capture = await invokeSessionStart(vault, { hasUI: true });
+      const pid = await waitForChildSpawn();
+      await flushBackgroundWork();
+
+      // Timeout rejected the child build; nothing was built in-thread.
+      expect(overview).not.toHaveBeenCalled();
+      expect(capture.calls).toBe(0);
+      expect(capture.notifyCalls).toHaveLength(1);
+      expect(capture.notifyCalls[0].message).toContain(
+        "overview child timed out",
+      );
+      expect(capture.setStatusCalls.at(-1)?.content).toBe(
+        "napkin: overview unavailable",
+      );
+      // And the wedged child did not survive its timeout kill.
+      expect(await waitForPidExit(pid)).toBe(true);
+    });
+  });
 });
 
 describe("before_agent_start (system prompt mandate)", () => {
+  const mandate = (vault: string) =>
+    `A napkin obsidian vault with the user context is available at ${vault}. Before answering, you must consult it via kb_search.`;
+
   // session_start and before_agent_start must come from the SAME
   // loadExtension() call — hasVault/vaultRoot live in the extension
   // closure and only session_start sets them. Run session_start first,
@@ -655,6 +1157,7 @@ describe("before_agent_start (system prompt mandate)", () => {
     injected: string[];
     calls: number;
     res: unknown;
+    sections: Record<string, string>;
   }> {
     const { handlers } = loadExtension();
     const injected: string[] = [];
@@ -669,6 +1172,7 @@ describe("before_agent_start (system prompt mandate)", () => {
         },
       },
       hasUI: false,
+      isIdle: () => true,
     };
     const sessionStart = handlers.get("session_start");
     const beforeAgentStart = handlers.get("before_agent_start");
@@ -676,35 +1180,43 @@ describe("before_agent_start (system prompt mandate)", () => {
       throw new Error("session_start/before_agent_start not registered");
     }
     await sessionStart(undefined, ctx as never);
+    // before_agent_start runs while the deferred overview build is still
+    // pending, proving the mandate no longer waits for the overview.
+    const sections: Record<string, string> = {};
     const res = await beforeAgentStart(
-      { systemPrompt: "base prompt", systemPromptOptions: {} },
-      undefined as never,
+      { systemPrompt: "base prompt", systemPromptOptions: { sections } },
+      ctx as never,
     );
-    return { injected, calls, res };
+    await flushBackgroundWork();
+    return { injected, calls, res, sections };
   }
 
-  test("appends the vault mandate to the system prompt when a vault is present", async () => {
+  test("sets the vault mandate as a napkin section when a vault is present", async () => {
     const vault = makeVault({ "note.md": "# Note\n\nbody\n" });
 
-    const { calls, res } = await runMandate(vault);
+    const { calls, res, sections } = await runMandate(vault);
 
     expect(calls).toBe(1);
-    // overview.root === the fixture dir (proven here via the mandate string)
-    expect(res).toEqual({
-      systemPrompt:
-        "base prompt\n\nA napkin obsidian vault with the user context is available at " +
-        `${vault}. Before answering, you must consult it via kb_search.`,
-    });
+    // vault.contentPath === the fixture dir (proven here via the mandate
+    // string); the root does not depend on the overview build.
+    expect(sections).toEqual({ napkin: mandate(vault) });
+    // Never a returned systemPrompt: that forces the whole prompt and drops
+    // the sections later extensions write (pi's codemode section).
+    expect(res).toBeUndefined();
   });
 
-  test("empty vault: no overview injected and the mandate is empty", async () => {
+  test("empty vault: no overview injected, but the mandate is still set", async () => {
     const vault = makeVault({});
 
-    const { injected, calls, res } = await runMandate(vault);
+    const { injected, calls, res, sections } = await runMandate(vault);
 
     expect(calls).toBe(0);
     expect(injected).toEqual([]);
-    expect(res).toEqual({});
+    // Vault presence now comes from resolution, not from a non-empty
+    // overview, so the first prompt knows the vault even on a fresh/empty
+    // vault.
+    expect(sections).toEqual({ napkin: mandate(vault) });
+    expect(res).toBeUndefined();
   });
 });
 

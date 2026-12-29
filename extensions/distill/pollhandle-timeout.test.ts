@@ -3,10 +3,13 @@
  *
  * Background. When auto-distill spawns a worktree, we start a 2-second
  * poll loop (`pollHandle = setInterval(...)`) that watches for the
- * detached wrapper to clean up its worktree. If the wrapper takes longer
- * than `getMaxDistillDurationMs()` (10 minutes in prod), we abandon it:
- * clear the timer, call the strategy's `cleanup`, reset `isRunning`,
- * and paint a "timed out" status. Before this test, that branch was
+ * detached wrapper to clean up its worktree. If the run takes longer than
+ * `getMaxDistillDurationMs()` (10 minutes in prod), we stop watching:
+ * clear the timer, reset `isRunning`, and paint a "timed out" status.
+ * Since #173 the poller deliberately does NOT delete the worktree — the
+ * run is detached and may still be alive, and its workspace is the only
+ * copy of its output; the wrapper's own timeout(1) ends the agent and the
+ * sweep reclaims what is left. Before this test, that branch was
  * unreached by the suite — a production regression would go unseen until
  * a real 10-minute hang, which is exactly the kind of tail event we care
  * about.
@@ -33,14 +36,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MARKER } from "@cad0p/napkin";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   cleanupDistillWorktrees,
   makeFakeUI,
   makeUICtx,
+  withNapkinOnPath,
 } from "./_test-helpers";
 import { resolveCacheRoot } from "./distill-workspace";
-import distillExtension from "./index";
+import distillExtension, { AUTO_DISTILL_TICK_MS } from "./index";
 
 interface CapturedAPI {
   // biome-ignore lint/suspicious/noExplicitAny: opaque handlers
@@ -139,7 +143,70 @@ function createVault(
 function countWorktrees(vault: string): number {
   const d = resolveCacheRoot(vault);
   if (!fs.existsSync(d)) return 0;
-  return fs.readdirSync(d).length;
+  // #173: the cache root also holds `<suffix>.request.json` run-state
+  // records alongside the worktree directories — count only the
+  // worktree-shaped entries (the bare `<hex>-<epoch>` branch suffix).
+  return fs.readdirSync(d).filter((n) => /^[0-9a-f]{6}-\d+$/.test(n)).length;
+}
+
+/** Count the queued/in-flight run-state request files in the cache root. */
+function countRequestFiles(vault: string): number {
+  const d = resolveCacheRoot(vault);
+  if (!fs.existsSync(d)) return 0;
+  return fs.readdirSync(d).filter((n) => n.endsWith(".request.json")).length;
+}
+
+/**
+ * Wait for the detached build helper + wrapper (issue #173) to finish
+ * building the workspace AND halt at the NAPKIN_DISTILL_HALT_AFTER_META
+ * test hook. Deterministic signal: the worktree's meta.json exists and
+ * the wrapper pid it records is dead — the helper writes meta.json with
+ * the wrapper shell's pid while the wrapper is still alive, so a dead
+ * pid means the wrapper exited (at the halt hook, which clears the EXIT
+ * trap and leaves the worktree on disk for the test to observe).
+ *
+ * Throws after `timeoutMs` so a genuinely broken build surfaces as a
+ * test failure instead of a silent hang.
+ */
+async function waitForHaltedBuild(
+  vault: string,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const cacheRoot = resolveCacheRoot(vault);
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (fs.existsSync(cacheRoot)) {
+      for (const entry of fs.readdirSync(cacheRoot)) {
+        if (!/^[0-9a-f]{6}-\d+$/.test(entry)) continue;
+        const metaPath = path.join(
+          cacheRoot,
+          entry,
+          NAPKIN_MARKER,
+          "distill",
+          "meta.json",
+        );
+        try {
+          if (!fs.existsSync(metaPath)) continue;
+          const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as {
+            pid?: number;
+          };
+          if (typeof meta.pid !== "number" || meta.pid <= 0) continue;
+          try {
+            process.kill(meta.pid, 0);
+            // Wrapper still alive — keep waiting.
+          } catch {
+            return; // ESRCH — wrapper exited at the halt hook.
+          }
+        } catch {
+          // meta.json mid-write — retry next tick.
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(
+    `build helper/wrapper did not reach the HALT_AFTER_META hook within ${timeoutMs}ms`,
+  );
 }
 
 describe("runDistillWith pollHandle timeout (G8)", () => {
@@ -157,9 +224,16 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
   };
 
   /**
+   * PATH augmentation restoring `napkin` for the full-level health check.
+   * CI runs `./node_modules/.bin/vitest` directly (no pnpm PATH
+   * augmentation), so the suite must add node_modules/.bin itself.
+   */
+  let _napkinPath: { restore: () => void } | null = null;
+
+  /**
    * Every `setInterval(cb, ms)` call made during extension registration +
    * session_start + runAutoDistill lands here. The auto-distill tick has
-   * `ms === intervalMinutes*60_000`, the pollHandle has `ms === 2000`.
+   * `ms === AUTO_DISTILL_TICK_MS`, the pollHandle has `ms === 2000`.
    */
   let capturedIntervals: Array<{ cb: () => void; ms: number }> = [];
 
@@ -180,8 +254,12 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     // with the test's clock (e.g. the POST-R6-CACHE `napkin --version`
     // smoke test alone is ~155ms vs the test's 100ms timeout window),
     // leading to a half-cleaned worktree the next auto-tick can't
-    // overwrite cleanly.
+    // overwrite cleanly. The full-level health check still probes
+    // `napkin` BEFORE the spawn, so PATH must resolve it even with
+    // HALT_AFTER_META set (CI runs vitest without pnpm's PATH
+    // augmentation).
     process.env.NAPKIN_DISTILL_HALT_AFTER_META = "1";
+    _napkinPath = withNapkinOnPath();
 
     capturedIntervals = [];
     originalSetInterval = globalThis.setInterval;
@@ -213,6 +291,8 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       else process.env[key] = val;
     }
     globalThis.setInterval = originalSetInterval;
+    _napkinPath?.restore();
+    _napkinPath = null;
     if (vault) {
       cleanupDistillWorktrees(vault);
       fs.rmSync(vault, { recursive: true, force: true });
@@ -222,7 +302,37 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     else process.env.XDG_CACHE_HOME = _savedXdgCache;
   });
 
-  test("timeout branch: removes worktree, resets isRunning, allows next distill", async () => {
+  test("a session at work is saved after intervalMinutes, also in a tool call", async () => {
+    vault = createVault(/* intervalMinutes */ 30);
+    const sm = SessionManager.create(vault, vault);
+    sm.appendMessage({ role: "user", content: "hello" });
+    sm.appendMessage({ role: "assistant", content: "hi" });
+    const { api, captured } = makeMockAPI();
+    distillExtension(api as never);
+    const ctx = {
+      ...makeUICtx(sm, vault, makeFakeUI().ui),
+      isIdle: () => false,
+    };
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      await captured.handlers.session_start({ reason: "new" }, ctx);
+      const tick = capturedIntervals.find((i) => i.ms === AUTO_DISTILL_TICK_MS);
+      captured.handlers.turn_start({}, ctx);
+      // Quiet for long, but only because a tool call is running.
+      clock.mockReturnValue(start + 29 * 60_000);
+      tick?.cb();
+      expect(countRequestFiles(vault)).toBe(0);
+      clock.mockReturnValue(start + 31 * 60_000);
+      tick?.cb();
+      expect(countRequestFiles(vault)).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+    await waitForHaltedBuild(vault);
+  });
+
+  test("timeout branch: leaves the live worktree alone, resets isRunning, allows next distill", async () => {
     // Shrink the production 10-minute cap to ~100 ms (1/600 of a minute)
     // via the vault config so we can tick past it without real-time
     // delay. Production reads this via `getMaxDistillDurationMs(config)`.
@@ -230,6 +340,17 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       /* intervalMinutes */ 1,
       /* maxDurationMinutes */ 100 / 60_000,
     );
+    // No least time between two runs: this test spawns two.
+    fs.mkdirSync(path.join(vault, ".pi"));
+    fs.writeFileSync(
+      path.join(vault, ".pi", "background-work.json"),
+      '{"maxBackgroundWait":0.0001}',
+    );
+    // The parent's pre-agent watchdog is derived from the helper's own queue
+    // bound plus the whole agent budget (PR #185 review, F4). Pin both to
+    // zero here so the 100 ms budget below is what fires, not a real wait.
+    process.env.NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS = "0";
+    process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = "0";
     const sm = SessionManager.create(vault, vault);
     sm.appendMessage({ role: "user", content: "hello" });
     sm.appendMessage({ role: "assistant", content: "hi" });
@@ -242,12 +363,19 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
     const ctx = makeUICtx(sm, vault, makeFakeUI().ui);
     await captured.handlers.session_start({ reason: "new" }, ctx);
 
-    // Fire the auto-distill tick → spawns worktree A + registers pollHandle.
-    const autoInterval = capturedIntervals.find((i) => i.ms === 60_000);
+    // Fire the auto-distill tick → writes the run-state request and
+    // spawns the detached wrapper (which registers pollHandle).
+    const autoInterval = capturedIntervals.find(
+      (i) => i.ms === AUTO_DISTILL_TICK_MS,
+    );
     expect(autoInterval).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
+    // #173: the spawn is non-blocking — the only synchronous artifact is
+    // the queued run-state request file. The worktree is built later by
+    // the detached helper inside the wrapper's process.
+    expect(countRequestFiles(vault)).toBe(1);
+    expect(countWorktrees(vault)).toBe(0);
 
     // The 2-second poll loop starts immediately after spawn. It's the
     // LAST captured interval with ms === 2000.
@@ -255,6 +383,17 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
       .reverse()
       .find((i) => i.ms === 2000);
     expect(pollInterval).toBeDefined();
+
+    // Wait for the detached build to finish and the wrapper to halt at
+    // the HALT_AFTER_META hook: the worktree then exists on disk and the
+    // wrapper is no longer running — the deterministic mid-run state the
+    // timeout branch needs (pre-#173 the worktree existed synchronously
+    // at spawn time; the build now happens in the wrapper's own process).
+    // Without this wait the poll ticks below race the helper's
+    // `git worktree add`, and the timeout cleanup would race a
+    // half-built checkout.
+    await waitForHaltedBuild(vault);
+    expect(countWorktrees(vault)).toBe(1);
 
     // Tick #1: target still exists, no timeout yet — poll callback paints
     // status and returns (observable via the elapsed-seconds math not
@@ -264,25 +403,44 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
 
     // Wait out the 100 ms override so the next poll tick sees
     // Date.now() - startTime > getMaxDistillDurationMs().
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 300));
 
-    // Tick #2: timeout branch fires. `spawnCleanup` runs and tears down
-    // the worktree, isRunning flips back to false.
+    // Tick #2: timeout branch fires. isRunning flips back to false and the
+    // status bar reports the timeout — but the worktree is NOT removed.
+    // #173: the run is detached and may still be alive (a long agent task
+    // is exactly what a short budget looks like), so destroying the
+    // workspace here would delete the only copy of its output. The
+    // wrapper's own timeout(1) ends the agent and the sweep reclaims the
+    // finished worktree; pi never deletes a live run's workspace.
     // biome-ignore lint/style/noNonNullAssertion: verified above
     pollInterval!.cb();
 
-    // Cleanup ran → the XDG cache worktree dir is empty (or gone). The
-    // production path calls `cleanupDistillWorkspace` which removes the
-    // worktree via `git worktree remove --force`.
-    expect(countWorktrees(vault)).toBe(0);
+    expect(countWorktrees(vault)).toBe(1);
 
     // After timeout, isRunning should be reset so a subsequent auto-tick
     // can spawn a fresh distill. Fire the auto-interval again and assert
-    // a NEW worktree appears.
+    // a NEW run-state request appears (the spawn contract post-#173 —
+    // the first request file is never removed by the timeout cleanup,
+    // so two files means the second spawn went ahead).
+    //
+    // The session gets a new assistant message first: the claim skip
+    // (r3 §9 Q6 (e)) deliberately suppresses a second run whose session has
+    // no entry after the last claim, and this test is about isRunning, not
+    // about the skip.
+    sm.appendMessage({ role: "assistant", content: "after the timeout" });
     // biome-ignore lint/style/noNonNullAssertion: verified above
     autoInterval!.cb();
-    expect(countWorktrees(vault)).toBe(1);
-  });
+    expect(countRequestFiles(vault)).toBe(2);
+
+    // Teardown determinism: the second distill's wrapper is mid-build
+    // right now. Wait for it to reach the same halt hook so afterEach's
+    // cleanupDistillWorktrees removes a fully-built worktree instead of
+    // racing the helper's checkout (and so the helper never writes its
+    // forensic artifacts into an already-deleted vault).
+    await waitForHaltedBuild(vault);
+    delete process.env.NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS;
+    delete process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+  }, 30_000); // two sequential detached workspace builds (~2-4 s each) blow past the 5 s default; 30 s matches the routing-test precedent for wrapper-driving tests
 
   test("no config → production default is 10 minutes", async () => {
     // Sanity check: `config.maxDurationMinutes` is the only knob. With
@@ -348,5 +506,53 @@ describe("runDistillWith pollHandle timeout (G8)", () => {
         maxDurationMinutes: 100 / 60_000,
       }),
     ).toBeCloseTo(100, 0);
+  });
+});
+
+describe("the pre-agent watchdog covers the helper's legal window (round 2, R2-F2)", () => {
+  test("the budget is at least the queue wait bound plus the agent budget", async () => {
+    const {
+      preRunBudgetMs,
+      getMaxDistillDurationMs,
+      getMaxDistillDurationSecs,
+      DEFAULT_DISTILL,
+    } = await import("./index");
+    const { queueTimeoutFor } = await import("./distill-queue");
+    // Both sides read the same env hooks, so a leaked override cancels out.
+    for (const maxDurationMinutes of [10, 1, 0.5, 60]) {
+      const config = { ...DEFAULT_DISTILL, maxDurationMinutes };
+      const legalWindow =
+        queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+        getMaxDistillDurationMs(config);
+      expect(preRunBudgetMs(config)).toBeGreaterThanOrEqual(legalWindow);
+      // ...and the slack is the named build/land grace, not a second
+      // budget: the old "budget + 5 minutes" margin fails the bound above.
+      expect(preRunBudgetMs(config) - legalWindow).toBeLessThanOrEqual(
+        5 * 60 * 1000,
+      );
+    }
+  });
+
+  test("a grace of zero still leaves the whole legal window, never less", async () => {
+    const { preRunBudgetMs, DEFAULT_DISTILL } = await import("./index");
+    const { queueTimeoutFor } = await import("./distill-queue");
+    const { getMaxDistillDurationMs, getMaxDistillDurationSecs } = await import(
+      "./index"
+    );
+    const saved = process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+    process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = "0";
+    try {
+      const config = { ...DEFAULT_DISTILL, maxDurationMinutes: 10 };
+      expect(preRunBudgetMs(config)).toBe(
+        queueTimeoutFor(getMaxDistillDurationSecs(config)) +
+          getMaxDistillDurationMs(config),
+      );
+    } finally {
+      if (saved === undefined) {
+        delete process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS;
+      } else {
+        process.env.NAPKIN_DISTILL_PRE_RUN_GRACE_MS = saved;
+      }
+    }
   });
 });

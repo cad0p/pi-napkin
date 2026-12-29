@@ -13,7 +13,11 @@ import * as path from "node:path";
 
 import { NAPKIN_MARKER } from "@cad0p/napkin";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createDistillWorkspace, resolveCacheRoot } from "./distill-workspace";
+import {
+  copySessionWritesToWorktree,
+  createDistillWorkspace,
+  resolveCacheRoot,
+} from "./distill-workspace";
 import { DISTILL_WRAPPER_SCRIPT } from "./scripts-paths";
 
 /**
@@ -235,6 +239,52 @@ export function withNapkinOnPath(): { restore: () => void } {
   };
 }
 
+/**
+ * Hide the `napkin` binary from PATH so tests can exercise the
+ * missing-CLI paths (session-start LLM notice, full-level
+ * `napkin-cli-available` loud error) without uninstalling anything.
+ *
+ * Drops no PATH entries: a directory containing a `napkin` entry is
+ * replaced by a temp shadow directory with symlinks to every other
+ * entry in it. This keeps co-located binaries resolvable (e.g. `git`
+ * in a Homebrew prefix that also carries a user-installed `napkin`).
+ * Other binaries (notably `git`) keep resolving from the remaining
+ * entries. Returns a restore handle; call in a `try/finally`.
+ */
+export function withoutNapkinOnPath(): { restore: () => void } {
+  const saved = process.env.PATH;
+  const shadowRoot = fs.mkdtempSync(path.join(os.tmpdir(), "no-napkin-path-"));
+  const rebuilt = (process.env.PATH ?? "").split(path.delimiter).map((dir) => {
+    if (dir.length === 0) return dir;
+    if (!fs.existsSync(path.join(dir, "napkin"))) return dir;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return dir;
+    }
+    const shadow = fs.mkdtempSync(path.join(shadowRoot, "entry-"));
+    for (const name of names) {
+      if (name === "napkin") continue;
+      try {
+        fs.symlinkSync(path.join(dir, name), path.join(shadow, name));
+      } catch {
+        // Best-effort: an unlinkable entry just stays absent from the
+        // shadow; the tests only assert that `napkin` is hidden.
+      }
+    }
+    return shadow;
+  });
+  process.env.PATH = rebuilt.join(path.delimiter);
+  return {
+    restore() {
+      if (saved === undefined) delete process.env.PATH;
+      else process.env.PATH = saved;
+      fs.rmSync(shadowRoot, { recursive: true, force: true });
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Wrapper-spawning test scaffolding (CLEAN-A-6)
 //
@@ -352,7 +402,8 @@ export function writePiStub(
  *
  * The wrapper's argv shape (PR #12 A2): vault, worktree, branch,
  * sessionFork, prompt, errorDir, model, defaultBranch, parentCwd,
- * maxDurationSecs.
+ * maxDurationSecs, expectedCacheRoot, and (since #223) the child's own
+ * session name.
  *
  * Returns:
  *   - exitCode / stderr  — the wrapper process's status & stderr
@@ -385,6 +436,18 @@ export function runWrapperWithStub(
     extraEnv?: Record<string, string>;
     maxDurationSecs?: string;
     fixturePath?: string;
+    /**
+     * Vault-local paths the parent session wrote directly, copied into the
+     * worktree before the wrapper starts. Mirrors spawnDistillInWorktree's
+     * production pre-spawn handoff.
+     */
+    sessionTouchedFiles?: readonly string[];
+    /**
+     * The distill child's own session name (#223), passed as the wrapper's
+     * 12th positional and then to the child as `pi --name`. Omitted means
+     * "unnamed parent": the wrapper builds no `--name`.
+     */
+    distillSessionName?: string;
   } = {},
 ): {
   exitCode: number;
@@ -401,6 +464,14 @@ export function runWrapperWithStub(
     scaffold.parentCwd,
   );
   const branch = workspace.branchName;
+  if (opts.sessionTouchedFiles && opts.sessionTouchedFiles.length > 0) {
+    copySessionWritesToWorktree({
+      vaultPath: scaffold.vault,
+      worktreePath: workspace.worktreePath,
+      parentCwd: scaffold.parentCwd,
+      touchedFiles: opts.sessionTouchedFiles,
+    });
+  }
   const preSha = spawnSync("git", ["-C", scaffold.vault, "rev-parse", "main"], {
     encoding: "utf-8",
   }).stdout.trim();
@@ -447,6 +518,8 @@ export function runWrapperWithStub(
       // hard-fails at startup if this 11th positional arg is empty;
       // safe_rm_worktree's descendant check requires it.
       path.dirname(workspace.worktreePath),
+      // #223: optional 12th positional — the distill child's own name.
+      opts.distillSessionName ?? "",
     ],
     {
       cwd: scaffold.parentCwd,
@@ -543,20 +616,47 @@ export function makeFakeUI(): {
 }
 
 /**
- * Build a UI-enabled session_start ctx (`hasUI: true`) around the given
- * session manager and ui stub. The distill extension arms its countdown
- * repaint — and, before the issue #100 arm gate, only ever armed the
- * auto-distill interval at all — for interactive sessions with a persisted
- * session file, so interval-firing tests need this ctx shape (`makeFakeUI()`
- * supplies the `ui` object). Shared by stale-ctx-race, pollhandle-timeout,
- * routing, and shutdown-handler suites.
+ * Build a UI-enabled session_start ctx around the given session manager and
+ * ui stub. The distill extension arms its countdown repaint — and, before the
+ * issue #100 arm gate, only ever armed the auto-distill interval at all — for
+ * interactive sessions with a persisted session file, so interval-firing
+ * tests need this ctx shape (`makeFakeUI()` supplies the `ui` object).
+ * Shared by stale-ctx-race, pollhandle-timeout, routing, and shutdown-handler
+ * suites.
+ *
+ * `mode` defaults to `"tui"`, which is what pi's interactive host binds via
+ * `session.bindExtensions({ mode: "tui", ... })`. The issue #116 role gate
+ * (`./session-eligibility.ts`) requires an interactive session, so a ctx
+ * without a mode — or with `mode: "print"`, the value every subagent child
+ * keeps — must never be built here. Pass `"rpc"` for the RPC host, and
+ * `"print"` only when a test deliberately models a subagent child.
  */
 export function makeUICtx(
   sm: SessionManager,
   cwd: string,
   ui: unknown,
+  mode: "tui" | "rpc" | "print" | "json" = "tui",
 ): Record<string, unknown> {
-  return { cwd, sessionManager: sm, hasUI: true, ui };
+  return { cwd, sessionManager: sm, hasUI: true, mode, ui };
+}
+
+/**
+ * Build a subagent-child ctx: exactly what an in-process child `AgentSession`
+ * sees under pi-subagents (issue #116).
+ *
+ * pi-subagents binds a child UI proxy
+ * (`bindExtensions({ uiContext: createChildUIProxy(...) })`), so
+ * `ctx.hasUI === true` — `hasUI` cannot identify a child. It passes no
+ * `mode`, so the session keeps pi's default `_extensionMode = "print"` and
+ * every ctx getter reports `mode === "print"`. The child's session file has
+ * `parentSession` set to the parent session (passed to `SessionManager.create`).
+ */
+export function makeSubagentCtx(
+  sm: SessionManager,
+  cwd: string,
+  ui: unknown,
+): Record<string, unknown> {
+  return makeUICtx(sm, cwd, ui, "print");
 }
 
 /**
@@ -572,6 +672,16 @@ export interface CapturedExtensionAPI {
     // biome-ignore lint/suspicious/noExplicitAny: opaque command handlers
     { handler: (args: string, ctx: any) => Promise<void> | void }
   >;
+  /**
+   * Custom messages delivered through `pi.sendMessage` — used by tests
+   * that assert on context injections (setup notice, vault overview,
+   * overlap notices).
+   */
+  messages: Array<{
+    customType?: string;
+    content?: unknown;
+    display?: boolean;
+  }>;
 }
 
 /**
@@ -584,7 +694,11 @@ export function makeMockExtensionAPI(): {
   api: unknown;
   captured: CapturedExtensionAPI;
 } {
-  const captured: CapturedExtensionAPI = { handlers: {}, commands: {} };
+  const captured: CapturedExtensionAPI = {
+    handlers: {},
+    commands: {},
+    messages: [],
+  };
   const api = {
     // biome-ignore lint/suspicious/noExplicitAny: match ExtensionAPI shape loosely
     on(event: string, handler: any) {
@@ -601,7 +715,13 @@ export function makeMockExtensionAPI(): {
       return undefined;
     },
     registerMessageRenderer() {},
-    sendMessage() {},
+    sendMessage(message: {
+      customType?: string;
+      content?: unknown;
+      display?: boolean;
+    }) {
+      captured.messages.push(message);
+    },
     sendUserMessage() {},
     appendEntry() {},
     setSessionName() {},

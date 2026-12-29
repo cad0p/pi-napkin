@@ -1,9 +1,14 @@
+import { type ChildProcess, fork } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Napkin } from "@cad0p/napkin";
+import { fileURLToPath } from "node:url";
+import type { Napkin, VaultOverview } from "@cad0p/napkin";
+import type { OverviewProblem } from "@cad0p/napkin/overview";
+import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
 import {
   type AgentToolResult,
   type ExtensionAPI,
+  type ExtensionContext,
   keyHint,
   type SessionManager,
   type Theme,
@@ -11,7 +16,23 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
-import { sendCustomMessageWithFallback } from "../shared/custom-message";
+import {
+  OUTDATED,
+  refresh,
+  renderNotes,
+  type Shown,
+} from "../shared/context-refresh";
+import {
+  hasCustomMessage,
+  sendCustomMessageOnce,
+  sendCustomMessageWithFallback,
+} from "../shared/custom-message";
+import {
+  NAPKIN_CONTEXT_CUSTOM_TYPE,
+  NAPKIN_NOTES_CUSTOM_TYPE,
+} from "../shared/custom-types";
+import { readNotes } from "../shared/folder-notes";
+import { loadNapkinSdk } from "../shared/napkin-sdk";
 
 function loadShowStatus(vaultPath: string): boolean {
   const configPath = path.join(vaultPath, "config.json");
@@ -166,78 +187,404 @@ function kbRenderTimedResult(
   return text;
 }
 
+/**
+ * Reuse a vault walk younger than this for kb_search (napkin #93). The agent
+ * often searches several times in a row; each search would otherwise re-stat
+ * every note (~0.4 s on a 28.7k-note vault). Notes written by other processes
+ * (distill, other sessions) show up after at most this window.
+ */
+const SEARCH_FRESHNESS_MS = 5000;
+
+/**
+ * Answer a session's FIRST search from the published index and walk the vault
+ * in the background afterwards (napkin #188).
+ *
+ * The freshness window above only helps REpeat searches: a fresh process has
+ * no window yet, so the whole-vault stat walk landed on the first kb_search —
+ * measured 5.4 s of a 6.8 s first search at load 13, 14.1 s of 17.2 s at load
+ * 32, on a 48,844-note vault, against a 1.0-1.4 s query. With this the first
+ * search is 0.5 s and napkin walks in a detached child it does not wait for.
+ * The cost is bounded: a note changed by ANOTHER process (distill, another
+ * session) since the last completed walk is missing from a session's first
+ * search and shows up from the next one.
+ */
+const SEARCH_BACKGROUND_REFRESH = true;
+
+/**
+ * Bound for a stuck overview child (pi-napkin #139). A 29.5k-note cold build
+ * takes about 25–35 s on a loaded machine and a typical miss a few seconds,
+ * but a heavily loaded machine (load average 40–60 on 10 CPUs) stretched one
+ * past 120 s. A timed-out child is SIGKILLed and the overview is skipped for
+ * the session (#161) — there is no in-thread fallback any more — so a longer
+ * bound only gives a slow child more time and still ends a wedged one.
+ */
+const OVERVIEW_CHILD_TIMEOUT_MS = 300_000;
+
+/** How long a rewind waits for the overview; a later one follows by itself. */
+const REWIND_OVERVIEW_MS = 2000;
+
+/**
+ * Added to the prompt cache's lifetime before it counts as cold: pi refreshes an
+ * idle chat's cache for 30 minutes, and a distill child reads the same prefix
+ * (its claim is an entry of the session, and it ends within the margin).
+ */
+const COLD_MARGIN_MS = 60 * 60_000;
+
+/**
+ * Whether the provider can no longer have this chat in its prompt cache:
+ * nothing happened in the session for longer than the longest lifetime the
+ * model offers, and the margin. A model that gives none is never cold.
+ */
+function cacheIsCold(ctx: ExtensionContext): boolean {
+  const last = ctx.sessionManager?.getBranch?.().at(-1);
+  const lifetimes = Object.values(ctx.model?.promptCache ?? {});
+  if (last === undefined || lifetimes.length === 0) return false;
+  const idle = Date.now() - Date.parse(last.timestamp);
+  return idle > Math.max(...lifetimes) * 1000 + COLD_MARGIN_MS;
+}
+
+/**
+ * Test/debug seams. The env names predate the move from worker_thread to a
+ * forked child process (#139) and are kept unchanged so existing escape
+ * hatches keep working:
+ *  - NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER forces the in-thread build (also
+ *    a user escape hatch if forking misbehaves on an exotic runtime); it is
+ *    the only way the overview is ever built in pi's own thread (#161);
+ *  - NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY points the fork at a different
+ *    file (tests use it to inject failing/slow children);
+ *  - NAPKIN_CONTEXT_OVERVIEW_TIMEOUT_MS shortens the timeout in tests (a
+ *    real 120 s wait is untestable).
+ */
+function overviewChildDisabled(): boolean {
+  return !!process.env.NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER;
+}
+
+function overviewChildEntry(): string {
+  const override = process.env.NAPKIN_CONTEXT_OVERVIEW_WORKER_ENTRY;
+  if (override) return override;
+  // Plain .mjs next to this file: pi loads index.ts through jiti (which
+  // supports import.meta.url under jiti 2.x), but the child needs a file
+  // Node can run without a TS loader — a .ts sibling would only work on
+  // Node's type-stripping versions, not on the Node range pi supports.
+  return fileURLToPath(new URL("overview-child.mjs", import.meta.url));
+}
+
+function overviewChildTimeoutMs(): number {
+  const override = Number(process.env.NAPKIN_CONTEXT_OVERVIEW_TIMEOUT_MS);
+  return Number.isFinite(override) && override > 0
+    ? override
+    : OVERVIEW_CHILD_TIMEOUT_MS;
+}
+
 function getNapkin(cwd: string): Napkin {
-  return new Napkin(cwd);
+  // The SDK is loaded here, on first use, not at extension load (#149).
+  const { Napkin } = loadNapkinSdk();
+  return new Napkin(cwd, {
+    searchFreshnessMs: SEARCH_FRESHNESS_MS,
+    backgroundRefresh: SEARCH_BACKGROUND_REFRESH,
+  });
 }
 
-function hasInjectedContext(sm: Pick<SessionManager, "getEntries">): boolean {
-  return sm
-    .getEntries()
-    .some(
-      (e) =>
-        e.type === "custom_message" &&
-        (e as { customType?: string }).customType === "napkin-context",
-    );
+interface OverviewPayload {
+  text: string;
 }
 
-function getOverview(n: Napkin): { text: string; root: string } | null {
+/** The plain overview object the child posts back (IPC-serializable). */
+type RawOverview = (VaultOverview & { root?: string }) | null | undefined;
+
+/**
+ * Format a raw VaultOverview (built in-thread or posted back by the child)
+ * into the injectable payload. Pure: identical inputs give identical text,
+ * which is what the child-vs-in-thread equivalence test asserts.
+ */
+function formatOverview(overview: RawOverview): OverviewPayload | null {
+  if (!overview) return null;
+
+  // The tags delimit the injected block so the provider's merge of
+  // consecutive user-role turns keeps vault context distinguishable from
+  // the user's actual message. Constant tag text keeps the prompt-cache
+  // prefix stable. NAPKIN.md is not in it: it goes out before the overview is
+  // built, with the folder notes (sendNotes).
+  const blocks: string[] = [];
+  if (overview.overview && overview.overview.length > 0) {
+    let listing = "";
+    for (const folder of overview.overview) {
+      const collapsed = folder.collapsedFolders
+        ? ` (+${folder.collapsedFolders} similar subfolders)`
+        : "";
+      // The SDK reports the vault root as "/"; the CLI renders it as
+      // "./". Mirror that here — "//" looked like a broken path.
+      const path = folder.path === "/" ? "." : folder.path;
+      listing += `${path}/${collapsed}\n`;
+      if (folder.keywords && folder.keywords.length > 0) {
+        listing += `  keywords: ${folder.keywords.join(", ")}\n`;
+      }
+      listing += `  notes: ${folder.notes}\n`;
+    }
+    if (overview.truncated) {
+      // maxRows cap in the SDK dropped the tail of the sorted listing;
+      // tell the agent the vault is bigger than what's shown.
+      listing += `\n… ${overview.truncated.rows} more folders (${overview.truncated.notes} notes) — use kb_search to find specific content\n`;
+    }
+    if (overview.problem?.state === "outdated") listing += `\n${OUTDATED}\n`;
+    blocks.push(`<napkin-overview>\n${listing.trimEnd()}\n</napkin-overview>`);
+  }
+  const body = blocks.join("\n\n").trim();
+  if (!body) return null;
+  return { text: body };
+}
+
+/**
+ * Build the injectable overview payload in-thread. Only used when the user
+ * opted out of the child (NAPKIN_CONTEXT_DISABLE_OVERVIEW_WORKER). A failed
+ * child never falls back here (#161): an in-thread build on a large vault
+ * freezes pi for seconds and keeps up to ~1 GB resident, and a child most
+ * often fails on a heavily loaded machine, where that build is slowest.
+ */
+async function getOverview(cwd: string): Promise<RawOverview> {
   try {
+    const n = getNapkin(cwd);
     // napkin >= 0.12.3 ships the fork's defaults (collapseDepth 2, maxRows
     // 100) in DEFAULT_CONFIG, so the extension must not diverge from napkin —
     // it relies on napkin's defaults, overridable via the vault config.
-    const overview = n.overview();
-    if (!overview) return null;
-
-    // The tags delimit the injected blocks so the provider's merge of
-    // consecutive user-role turns keeps vault context distinguishable from
-    // the user's actual message. Constant tag text keeps the prompt-cache
-    // prefix stable.
-    const blocks: string[] = [];
-    const context = overview.context?.trim();
-    if (context) {
-      blocks.push(`<napkin-context>\n${context}\n</napkin-context>`);
-    }
-    if (overview.overview && overview.overview.length > 0) {
-      let listing = "";
-      for (const folder of overview.overview) {
-        const collapsed = folder.collapsedFolders
-          ? ` (+${folder.collapsedFolders} similar subfolders)`
-          : "";
-        // The SDK reports the vault root as "/"; the CLI renders it as
-        // "./". Mirror that here — "//" looked like a broken path.
-        const path = folder.path === "/" ? "." : folder.path;
-        listing += `${path}/${collapsed}\n`;
-        if (folder.keywords && folder.keywords.length > 0) {
-          listing += `  keywords: ${folder.keywords.join(", ")}\n`;
-        }
-        listing += `  notes: ${folder.notes}\n`;
-      }
-      if (overview.truncated) {
-        // maxRows cap in the SDK dropped the tail of the sorted listing;
-        // tell the agent the vault is bigger than what's shown.
-        listing += `\n… ${overview.truncated.rows} more folders (${overview.truncated.notes} notes) — use kb_search to find specific content\n`;
-      }
-      blocks.push(
-        `<napkin-overview>\n${listing.trimEnd()}\n</napkin-overview>`,
-      );
-    }
-    const body = blocks.join("\n\n").trim();
-    if (!body) return null;
-    return { text: body, root: overview.root };
+    return await n.overview();
   } catch {
     return null;
   }
 }
 
+/** What the user is told when the overview's database failed (#277). */
+const PROBLEMS: Record<OverviewProblem["state"], string> = {
+  rebuilt: "the vault overview's database was unusable and has been rebuilt",
+  outdated:
+    "another process holds the vault overview's database, so the overview may be out of date",
+  unsaved:
+    "the vault overview could not be saved, so every session builds it again",
+};
+
+/** An error's first line, short enough for a notification. */
+const firstLine = (message: string) => message.split("\n")[0].slice(0, 200);
+
+/**
+ * Test hook: in-flight background overview builds. The suite polls it to
+ * know when the deferred child build has settled instead of racing fixed
+ * sleeps; pi itself never reads it.
+ */
+export const __overviewBuildsPending = { count: 0 };
+
+/**
+ * Test hook: pid of the current overview child (null before the first spawn
+ * of this process). The suite uses it to prove killed children are really
+ * dead (no orphan after shutdown/timeout); pi itself never reads it.
+ */
+export const __overviewChildPid = { pid: null as number | null };
+
+/**
+ * V8 flags for the overview child (#147, #155). A small young generation
+ * makes the scavenger collect the short-lived arrays a miss allocates before
+ * they reach RSS. With napkin's folder-term rows (napkin #130) the child's
+ * working set is small, so 2 MB is enough: on a 29.5k-note vault the child
+ * peaks at 69–83 MB instead of 75–92 MB with 4 MB, and pi-memory-budget's
+ * spike is released in 0.2 s instead of 12.8 s.
+ */
+export const OVERVIEW_CHILD_EXEC_ARGV: readonly string[] = [
+  "--max-semi-space-size=2",
+];
+
+/**
+ * Extra environment for the overview child (#155). One glibc malloc arena:
+ * the child is single-threaded JS plus a few libuv/V8 helper threads, and
+ * per-thread arenas only add resident memory there. Ignored outside glibc.
+ * Merged over pi's own environment, so everything else is inherited.
+ */
+export const OVERVIEW_CHILD_ENV: Readonly<Record<string, string>> = {
+  MALLOC_ARENA_MAX: "1",
+};
+
 export default function (pi: ExtensionAPI) {
   let hasVault = false;
   let vaultRoot: string | null = null;
+  // Bumped by every session_start and session_shutdown. A background
+  // overview build captures the value and drops its result when the session
+  // it was started for is gone (/new, /resume, /fork, quit).
+  let sessionGeneration = 0;
+  // The one in-flight overview child (a build exists at most once per
+  // session). Tracked so session_shutdown can kill it — a dead session's
+  // 850 MB build must not run to completion.
+  let overviewChild: ChildProcess | null = null;
+  // The database problems this session's user has been told about: every
+  // rewind builds the overview again.
+  const told = new Set<OverviewProblem["state"]>();
 
-  pi.registerMessageRenderer(
-    "napkin-context",
-    (message, { expanded }, theme) => {
+  /**
+   * Run Napkin.overview() in a forked child process and resolve with the
+   * plain result object. Rejects on spawn failure, child error, a posted
+   * error, or the timeout; the caller then skips the overview (#161).
+   *
+   * A child process — not the #132 worker thread — because a terminated
+   * worker's freed heap stays inside pi's process (~330 MB resident after a
+   * Goldmine build), while the child's whole footprint returns to the OS on
+   * exit. The child is always SIGKILLed here once settled, so none of its
+   * memory is retained and no orphan outlives the build.
+   */
+  function runOverviewInChild(cwd: string): Promise<RawOverview> {
+    return new Promise<RawOverview>((resolve, reject) => {
+      __overviewChildPid.pid = null;
+      let child: ChildProcess;
+      try {
+        child = fork(overviewChildEntry(), [], {
+          // Same node binary, no inherited flags: --inspect/--import-style
+          // flags in execArgv would break or hijack the child. Only the
+          // child's own heap sizing goes in (OVERVIEW_CHILD_EXEC_ARGV).
+          execPath: process.execPath,
+          execArgv: [...OVERVIEW_CHILD_EXEC_ARGV],
+          env: { ...process.env, ...OVERVIEW_CHILD_ENV },
+          // "advanced" is the V8 serializer — the fork() equivalent of the
+          // worker's structured-clone postMessage, so the overview object
+          // round-trips identical to the in-thread build.
+          serialization: "advanced",
+          // stderr is piped (bounded tail below) so a child that dies before
+          // posting still explains itself; stdin/stdout are unused.
+          stdio: ["ignore", "ignore", "pipe", "ipc"],
+        });
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      overviewChild = child;
+      __overviewChildPid.pid = child.pid ?? null;
+
+      // Bounded tail of the child's stderr, appended to exit-before-result
+      // errors (a node that cannot find the entry file reports it there).
+      let stderrTail = "";
+      child.stderr?.on("data", (chunk) => {
+        stderrTail = (stderrTail + String(chunk)).slice(-8192);
+      });
+
+      const killChild = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+      };
+      // SIGKILL a live child when pi exits so no orphan outlives it. The
+      // listener is removed on settle, so listeners never pile up across
+      // sessions.
+      const killOnParentExit = () => killChild();
+
+      const settle = (ok: boolean, v: unknown) => {
+        clearTimeout(timer);
+        process.off("exit", killOnParentExit);
+        if (ok) resolve(v as RawOverview);
+        else reject(v);
+        if (overviewChild === child) overviewChild = null;
+        killChild();
+      };
+      const timer = setTimeout(() => {
+        settle(false, new Error("overview child timed out"));
+      }, overviewChildTimeoutMs());
+      // Keep the timer from holding the process open if the child dies
+      // without settling (defensive; 'exit' covers it).
+      timer.unref?.();
+      process.once("exit", killOnParentExit);
+
+      child.once(
+        "message",
+        (msg: { overview?: RawOverview; error?: string }) => {
+          if (msg && typeof msg === "object" && "error" in msg && msg.error) {
+            settle(false, new Error(`overview child failed: ${msg.error}`));
+          } else {
+            settle(true, msg?.overview ?? null);
+          }
+        },
+      );
+      child.once("error", (err) => settle(false, err));
+      child.once("exit", (code, signal) => {
+        // Any exit before a message lands is a failed build — including the
+        // SIGKILL settle() itself issues, and a child that died on its own
+        // (missing entry, throw at module scope). Settling rejects only if
+        // not already resolved (a delivered result wins).
+        const tail = stderrTail.trimEnd();
+        settle(
+          false,
+          new Error(
+            `overview child exited (code ${code}, signal ${signal}) before posting a result` +
+              (tail ? ` — stderr: ${tail}` : ""),
+          ),
+        );
+      });
+
+      try {
+        child.send({ cwd }, (err) => {
+          if (err) settle(false, err);
+        });
+      } catch (err) {
+        settle(false, err);
+      }
+    });
+  }
+
+  /**
+   * Yield once before building so a fresh session's session_start resolves
+   * without waiting for the overview (up to ~14 s / ~850 MB on a large
+   * vault), then build it in a forked child so pi's main thread never
+   * freezes and none of the build's memory is retained (pi-napkin #139).
+   *
+   * If the child cannot deliver (timeout, crash, error, cannot start), the
+   * overview is skipped for this session and `failure` says why (#161).
+   * It is never built in-thread instead: that would bring back the freeze
+   * and the memory the child exists to keep out of pi. The in-thread build
+   * only runs when the user disabled the child.
+   */
+  async function buildOverview(
+    ctx: ExtensionContext,
+    generation: number,
+  ): Promise<{ overview: OverviewPayload | null; failure?: string }> {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      const raw = overviewChildDisabled()
+        ? await getOverview(ctx.cwd)
+        : await runOverviewInChild(ctx.cwd);
+      const problem = raw?.problem;
+      if (
+        problem &&
+        generation === sessionGeneration &&
+        ctx.hasUI &&
+        !told.has(problem.state)
+      ) {
+        told.add(problem.state);
+        ctx.ui.notify(
+          `napkin-context: ${PROBLEMS[problem.state]} (${firstLine(problem.reason)})`,
+          "warning",
+        );
+      }
+      return { overview: formatOverview(raw) };
+    } catch (err) {
+      // A child killed by session_shutdown: nothing to report.
+      if (generation !== sessionGeneration) return { overview: null };
+      // One short line for the UI; the full error (with the child's stderr
+      // tail) goes to the console below.
+      const message = err instanceof Error ? err.message : String(err);
+      const failure = firstLine(message);
+      console.error(
+        "[napkin-context] overview child failed; skipping the overview this session:",
+        err,
+      );
+      return { overview: null, failure };
+    }
+  }
+
+  const registerRenderer = (
+    customType: string,
+    title: (content: string) => string,
+  ) =>
+    pi.registerMessageRenderer(customType, (message, { expanded }, theme) => {
       if (!expanded) {
-        const label = theme.fg("customMessageLabel", "📜 napkin vault context");
+        const label = theme.fg(
+          "customMessageLabel",
+          `📜 ${title(String(message.content))}`,
+        );
         const hint = theme.fg("dim", " — Ctrl+O to expand");
         return new Text(label + hint, 1, 0);
       }
@@ -276,14 +623,27 @@ export default function (pi: ExtensionAPI) {
         },
         { color: (t) => theme.fg("customMessageText", t) },
       );
-    },
+    });
+  registerRenderer(NAPKIN_CONTEXT_CUSTOM_TYPE, () => "napkin vault context");
+  registerRenderer(
+    NAPKIN_NOTES_CUSTOM_TYPE,
+    (content) =>
+      `napkin notes: ${[...content.matchAll(/^<napkin-note path="(.+)">$/gm)].map((note) => note[1]).join(", ") || "changed folders"}`,
   );
 
   pi.on("session_start", async (_event, ctx) => {
-    let n: Napkin;
+    const generation = ++sessionGeneration;
+    told.clear();
+
+    // Vault resolution only — the same findVault `new Napkin(cwd)` runs, so
+    // the same VaultNotFoundError / legacy-layout refusal — without loading
+    // the SDK into pi's main process (#149).
+    let vault: VaultInfo;
     try {
-      n = getNapkin(ctx.cwd);
+      vault = findVault(ctx.cwd);
     } catch (e) {
+      hasVault = false;
+      vaultRoot = null;
       // No usable vault (none found, or a refused legacy-layout vault).
       // Surface napkin's own actionable error to BOTH the user (TUI) and the
       // agent (context), so the first session is self-documenting: without
@@ -291,24 +651,22 @@ export default function (pi: ExtensionAPI) {
       // that never calls them never learns a vault is expected or how to
       // create/configure one.
       if (e instanceof Error && e.name === "VaultNotFoundError") {
-        if (!hasInjectedContext(ctx.sessionManager)) {
-          sendCustomMessageWithFallback({
-            poster: pi,
-            sm: ctx.sessionManager as Partial<SessionManager>,
-            customType: "napkin-context",
-            content: e.message,
-            onFallbackFailure: (err) => {
-              if (ctx.hasUI) {
-                ctx.ui.notify(
-                  `napkin-context: could not surface no-vault guidance (${
-                    err instanceof Error ? err.message : String(err)
-                  })`,
-                  "warning",
-                );
-              }
-            },
-          });
-        }
+        sendCustomMessageOnce({
+          poster: pi,
+          sm: ctx.sessionManager as Partial<SessionManager>,
+          customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
+          content: e.message,
+          onFallbackFailure: (err) => {
+            if (ctx.hasUI) {
+              ctx.ui.notify(
+                `napkin-context: could not surface no-vault guidance (${
+                  err instanceof Error ? err.message : String(err)
+                })`,
+                "warning",
+              );
+            }
+          },
+        });
         if (ctx.hasUI) {
           // Unconditional on purpose — unlike the success path it cannot
           // consult loadShowStatus(): no vault exists, so there is no vault
@@ -324,62 +682,251 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const overview = getOverview(n);
-    hasVault = !!overview;
-    vaultRoot = overview?.root ?? null;
+    // Derive vault presence/root from the resolved vault, not from the
+    // overview: the background build may be skipped (resumed history) or
+    // still running, and before_agent_start needs the root on the first
+    // prompt.
+    hasVault = true;
+    vaultRoot = vault.contentPath;
 
-    if (overview) {
-      // Check if we already injected context in this session
-      const alreadyInjected = hasInjectedContext(ctx.sessionManager);
+    const showStatus = ctx.hasUI && loadShowStatus(vault.configPath);
 
-      if (!alreadyInjected) {
-        // Send via the public message event path (message_start) so the TUI
-        // renders the custom message live. A direct sessionManager append is
-        // only picked up by the next full chat rebuild — on /new the chat is
-        // rebuilt BEFORE session_start handlers run, so a direct append would
-        // leave the vault overview invisible in the new session's chat (the
-        // stale line survives as terminal pixels until the next repaint).
-        // pi.sendMessage is fire-and-forget (void). In the idle path it
-        // appends the entry to the session manager synchronously AND pushes
-        // the message into agent state — the overview participates in LLM
-        // context by design, even where the TUI event is not subscribed yet
-        // (startup path).
-        sendCustomMessageWithFallback({
-          poster: pi,
-          sm: ctx.sessionManager as Partial<SessionManager>,
-          customType: "napkin-context",
-          content: overview.text,
-          onFallbackFailure: (err) => {
-            if (ctx.hasUI) {
-              ctx.ui.notify(
-                `napkin-context: could not inject vault overview (${
-                  err instanceof Error ? err.message : String(err)
-                })`,
-                "warning",
-              );
-            }
-          },
-        });
-      }
+    const paintStatus = (hasOverview: boolean, failed = false): void => {
+      if (!showStatus || !ctx.ui) return;
+      const theme = ctx.ui.theme;
+      ctx.ui.setStatus(
+        "napkin",
+        hasOverview
+          ? `📜${theme.fg("dim", " napkin")}`
+          : failed
+            ? theme.fg("dim", "napkin: overview unavailable")
+            : theme.fg("dim", "napkin: no NAPKIN.md"),
+      );
+    };
+
+    // Forked and resumed sessions (distill's SessionManager.forkFrom, pi
+    // --resume, pi -c) already replay the injected overview in their
+    // history. Their prompt-cache prefix is unchanged by it, so rebuilding
+    // would burn the full overview just to discard the duplicate.
+    if (hasCustomMessage(ctx.sessionManager, "napkin-context")) {
+      paintStatus(true);
+      return;
     }
 
-    if (ctx.hasUI && loadShowStatus(n.vault.configPath)) {
-      const theme = ctx.ui.theme;
-      if (hasVault) {
-        ctx.ui.setStatus("napkin", `📜${theme.fg("dim", " napkin")}`);
-      } else {
-        ctx.ui.setStatus("napkin", theme.fg("dim", "napkin: no NAPKIN.md"));
+    // Read here, not with the overview: the overview's child can answer after
+    // the first tool calls, and these few lines are what the agent needs before.
+    const notes = readNotes(ctx.cwd, vault.contentPath);
+    if (notes.length > 0) {
+      sendCustomMessageOnce({
+        poster: pi,
+        sm: ctx.sessionManager as Partial<SessionManager>,
+        customType: NAPKIN_NOTES_CUSTOM_TYPE,
+        content: renderNotes(notes),
+        sendOptions: { triggerTurn: false },
+      });
+    }
+
+    const buildAndDeliver = async (): Promise<void> => {
+      __overviewBuildsPending.count++;
+      try {
+        const { overview, failure } = await buildOverview(ctx, generation);
+
+        // The session was replaced while the overview built (session_shutdown
+        // bumped the generation). Never post into the new session from the
+        // old build, and never touch its UI.
+        if (generation !== sessionGeneration) return;
+
+        // A message may have appeared while we built; re-check rather than
+        // posting a second copy.
+        if (hasCustomMessage(ctx.sessionManager, "napkin-context")) {
+          paintStatus(true);
+          return;
+        }
+
+        if (overview) {
+          // Send via the public message event path (message_start) so the TUI
+          // renders the custom message live. A direct sessionManager append is
+          // only picked up by the next full chat rebuild — on /new the chat is
+          // rebuilt BEFORE session_start handlers run, so a direct append would
+          // leave the vault overview invisible in the new session's chat (the
+          // stale line survives as terminal pixels until the next repaint).
+          //
+          // Never steer and never ask for a turn: a steered message still
+          // pending after the final assistant response keeps pi's agent loop
+          // going (pi-agent-core getSteeringMessages → another LLM call), and
+          // this context must not cost a turn. triggerTurn:false appends it
+          // without starting or extending a run — immediately when idle,
+          // before the starting messages when a run is about to begin, and at
+          // the next turn_end (never mid tool call) when one is in flight.
+          sendCustomMessageOnce({
+            poster: pi,
+            sm: ctx.sessionManager as Partial<SessionManager>,
+            customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
+            content: overview.text,
+            sendOptions: { triggerTurn: false },
+            onFallbackFailure: (err) => {
+              if (ctx.hasUI) {
+                ctx.ui.notify(
+                  `napkin-context: could not inject vault overview (${
+                    err instanceof Error ? err.message : String(err)
+                  })`,
+                  "warning",
+                );
+              }
+            },
+          });
+        }
+
+        // A failed child skips the overview (#161): say so once, and keep
+        // the status distinct from a vault that has nothing to render.
+        if (failure !== undefined) {
+          paintStatus(false, true);
+          if (ctx.hasUI) {
+            ctx.ui.notify(
+              `napkin-context: vault overview skipped this session (${failure}); kb_search and kb_read still work`,
+              "warning",
+            );
+          }
+          return;
+        }
+
+        // An empty vault keeps the "no NAPKIN.md" status.
+        paintStatus(!!overview || notes.length > 0);
+      } finally {
+        __overviewBuildsPending.count--;
       }
+    };
+
+    void buildAndDeliver().catch((err) => {
+      // buildOverview turns overview failures into null; anything reaching
+      // here happened after session_start returned, so surfacing it there is
+      // no longer possible.
+      console.error("[napkin-context] background overview failed:", err);
+    });
+  });
+
+  /** This package's messages as the chat shows them, edits and rewinds applied. */
+  const shown = (sm: Pick<SessionManager, "buildSessionProjection">): Shown[] =>
+    sm
+      .buildSessionProjection()
+      .entries.flatMap(({ sourceEntry: entry, messages }) => {
+        if (entry.type !== "custom_message") return [];
+        const ours =
+          entry.customType === NAPKIN_CONTEXT_CUSTOM_TYPE ||
+          entry.customType === NAPKIN_NOTES_CUSTOM_TYPE;
+        const content = messages.flatMap((one) =>
+          one.role === "custom" ? [one.content] : [],
+        )[0];
+        return ours && typeof content === "string"
+          ? [{ id: entry.id, text: content }]
+          : [];
+      });
+  const typeOf = (text: string) =>
+    text.includes("<napkin-overview>")
+      ? NAPKIN_CONTEXT_CUSTOM_TYPE
+      : NAPKIN_NOTES_CUSTOM_TYPE;
+
+  // Tells the chat what changed in the vault since what it shows; see
+  // ../shared/context-refresh.ts. Written straight into the session: a sent
+  // message would wait behind a rewind's own continuation.
+  async function bringUpToDate(
+    ctx: ExtensionContext,
+    vault: string,
+    inPlace: boolean,
+  ): Promise<void> {
+    const generation = sessionGeneration;
+    // pi hands out the full manager and types it read-only.
+    const sm = ctx.sessionManager as SessionManager;
+
+    // The overview takes 0.3 s when nothing was written since it was last
+    // built, else many: the rewind doesn't wait for that.
+    let overview: string | undefined;
+    if (__overviewBuildsPending.count === 0) {
+      __overviewBuildsPending.count++;
+      let late = false;
+      const build = buildOverview(ctx, generation)
+        .then((built) => {
+          overview = built.overview?.text;
+          if (!late || generation !== sessionGeneration) return;
+          const { add } = refresh(
+            shown(sm),
+            readNotes(ctx.cwd, vault),
+            overview,
+            false,
+          );
+          if (add === undefined) return;
+          sendCustomMessageWithFallback({
+            poster: pi,
+            sm,
+            customType: typeOf(add),
+            content: add,
+            sendOptions: { triggerTurn: false },
+          });
+        })
+        .catch((err) => {
+          console.error("[napkin-context] overview after a rewind:", err);
+        })
+        .finally(() => __overviewBuildsPending.count--);
+      await Promise.race([
+        build,
+        new Promise((resolve) => setTimeout(resolve, REWIND_OVERVIEW_MS)),
+      ]);
+      late = true;
+    }
+
+    const { edits, add } = refresh(
+      shown(sm),
+      readNotes(ctx.cwd, vault),
+      overview,
+      inPlace,
+    );
+    for (const { id, content } of edits) {
+      sm.appendContextEdit(id, content === undefined ? null : { content });
+    }
+    if (add !== undefined) {
+      sm.appendCustomMessageEntry(typeOf(add), add, true);
+    }
+  }
+
+  // A rewind is pi-tree-navigator's: from an extension, with a summary.
+  pi.on("session_tree", async (event, ctx) => {
+    const { summaryEntry } = event;
+    if (!vaultRoot || !event.fromExtension || !summaryEntry) return;
+    const toStart =
+      summaryEntry.parentId !== null &&
+      ctx.sessionManager.getLabel(summaryEntry.parentId) === "anchor:start";
+    await bringUpToDate(ctx, vaultRoot, toStart);
+  });
+
+  pi.on("session_shutdown", async () => {
+    // Invalidate an in-flight build: its result belongs to the session
+    // being torn down (session replacement runs shutdown on the old
+    // extension instance before the new one starts).
+    sessionGeneration++;
+    // And kill the child carrying it: the result would be dropped by the
+    // generation guard anyway, so letting a multi-hundred-MB build finish
+    // would be pure waste.
+    if (overviewChild) {
+      try {
+        overviewChild.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      overviewChild = null;
     }
   });
 
-  pi.on("before_agent_start", async (event) => {
-    if (!hasVault || !vaultRoot) return {};
-    return {
-      systemPrompt:
-        event.systemPrompt +
-        `\n\nA napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.`,
-    };
+  // A section, not a returned `systemPrompt`: a returned prompt forces the
+  // whole prompt for the run and drops the sections that later extensions
+  // write, pi's built-in codemode section included. Custom sections render
+  // after project_context and skills, so the mandate still outranks a repo's
+  // AGENTS.md.
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!hasVault || !vaultRoot) return;
+    event.systemPromptOptions.sections.napkin = `A napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.`;
+    // The next request pays for the whole chat again: nothing is lost by
+    // replacing the first messages themselves.
+    if (cacheIsCold(ctx)) await bringUpToDate(ctx, vaultRoot, true);
   });
 
   // ── Tools ───────────────────────────────────────────────────────
@@ -401,7 +948,10 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const n = getNapkin(ctx.cwd);
       const page = params.page ?? 1;
-      const res = n.searchPaginated(params.query, { page });
+      // Async: on a large vault a sync search holds pi's event loop for
+      // seconds (UI and timers frozen). Same results, same options; the
+      // read and the CPU the reads feed are sliced and yielded.
+      const res = await n.searchPaginatedAsync(params.query, { page });
 
       if (res.results.length === 0) {
         return {

@@ -19,6 +19,25 @@ Then install the pi-napkin extension:
 pi install npm:@cad0p/pi-napkin
 ```
 
+### In Pi Roam
+
+```bash
+pi-roam plugin install npm:@cad0p/pi-napkin
+```
+
+This installs two plugins. [Notes for the agent](roam/context/README.md): the agent in a chat searches and reads the notes of the folder it works in. [Distill](roam/distill/README.md): saves what is worth keeping from a chat into those notes, after it asked you once. Both need a notes folder on the machine Pi Roam runs on: `npx @cad0p/napkin init` makes one. The two sections that follow are about the pi CLI only.
+
+Distill in Pi Roam differs from `/distill` in the pi CLI:
+
+- It asks once per notes folder before it writes there, and only the owner of the Pi can allow it.
+- It never pushes, also when the folder has a remote.
+- It makes no git repository; it says how to make one.
+- It refuses a notes folder that is a part of a larger repository, or whose `.napkin` folder is outside it.
+- The chat's own model writes the notes; `distill.model` isn't used.
+- It runs from the command menu (Cmd+K or Ctrl+K), or by itself where `distill.enabled` says so. A typed `/distill` goes to the agent.
+
+**bb:** not supported.
+
 ### Requirements
 
 - **bash 4+** — the auto-distill wrapper uses bash arrays, `local -n`, and other bash-4 features. macOS ships bash 3.2 by default; install a newer one via `brew install bash` (the wrapper resolves bash via its `#!/usr/bin/env bash` shebang, so it picks up homebrew's bash if `brew` is on `PATH`).
@@ -53,8 +72,10 @@ Two pi extensions, one skill, two slash commands, one agent tool.
 
 | Extension | What it does |
 |---|---|
-| `napkin-context` | On session start, injects the vault overview into the agent's context. Registers `kb_search` + `kb_read` tools. |
+| `napkin-context` | On session start, injects the vault overview into the agent's context. The overview is built in the background on fresh sessions, and skipped when a resumed/forked session already carries it, so startup is not blocked. When the overview's database failed, one warning per session says what happened. Registers `kb_search`, `kb_read` and `kb_outline` tools. |
 | `napkin-distill` | Automatic knowledge distillation. Runs on a timer and at shutdown, forks the conversation, and asks a cheap model to extract structured notes into the vault. |
+
+Pi Roam and bb run `napkin-context` too, one call per process: `node extensions/napkin-context/context-tool.mjs '{"op":"prompt"}'` (`tools`, `prompt`, `message`, `call`) in the folder the chat works in. `scripts/build-context.mjs` builds the plugin that asks it, so a chat there gets the same tools, overview and sentence as a pi session. Two things differ, because a message that arrives there in the middle of a task reads as the person's: an overview that isn't ready for the first request waits until the chat is idle, and without a vault the model is told nothing until it calls a tool.
 
 ### Skill
 
@@ -65,6 +86,14 @@ The [`napkin` skill](skills/napkin/SKILL.md) gives the agent a full CLI referenc
 - `/distill` — Trigger a manual distill now. Works in any vault; does not require git.
 - `/distill-auto-this-session` — Turn the automatic timer off / on for the current session. Persists across pi restarts.
 - `/distill-status` — Show active background distill processes for the current vault.
+
+## Notes an agent gets by itself
+
+A new chat starts with the vault's `NAPKIN.md` and the note of each folder on the way to the one it works in. A folder's note stands beside it: `work/shop.md` describes `work/shop/`. A chat in `~/work/shop` (or in the vault's own `work/shop/`, or in a git worktree of that repo) gets `NAPKIN.md`, `work.md` and `work/shop.md`, those that exist.
+
+Each may have 1,200 characters, or `max_chars` in its frontmatter; the frontmatter isn't counted and isn't sent.
+
+Nothing already sent changes while a chat runs. After a rewind (pi-tree-navigator) one message brings the notes and overview folders that changed since what the chat still shows; after a rewind to `start` the first messages themselves are the current ones.
 
 ## Auto-distill requires subdir vault layout
 
@@ -213,13 +242,27 @@ Or edit `<vault>/.napkin/config.json` directly:
 }
 ```
 
+### A vault that comes with a repository
+
+A cloned repository can bring its own `.napkin/` along, with auto-distill switched on. There pi-napkin asks once before anything runs by itself, says where the notes would go, and keeps your answer as pi's own trust for that folder (`~/.pi/agent/trust.json`, the same as `/trust`; a parent folder you trust counts too, and a yes covers every folder below, also what you clone there later). `/trust` saves the folder pi runs in, so type it in the folder that holds `.napkin/`. Without a yes:
+
+- no chat is summed up by itself, nothing is committed or pushed, and the status bar shows `distill: off (folder not trusted, use /trust here)`, or the folder to type it in;
+- `/distill` typed by hand still saves into that vault, on your own model: the other `distill.*` settings of that vault don't count;
+- the notes can still be read and searched.
+
+`pi -p` can't ask: in such a vault it saves nothing, and doesn't say so.
+
+The vault you named yourself in `~/.config/napkin/config.json` (`napkin init` names your first one) is never asked about.
+
 ### Config keys
 
 | Setting | Default | Description |
 |---|---|---|
 | `distill.enabled` | `false` | Master switch. When false, nothing auto-distill related happens. |
-| `distill.intervalMinutes` | `60` | Timer interval. |
+| `distill.intervalMinutes` | `60` | The longest that new words wait while the session keeps working. A session that goes quiet is saved sooner (see [How it works](#how-it-works)). |
 | `distill.maxDurationMinutes` | `10` | Maximum wall-clock duration a detached distill subprocess is allowed before the parent's poll loop declares it stuck and force-cleans its worktree. Values `<= 0` or non-finite silently fall back to the 10-minute default so a bad config can't disable the timeout entirely. Lower this for short-session vaults where a 10-minute hang is unacceptable; raise it for vaults with large merge windows or slow providers. |
+| `distill.maxParallel` | `4` | How many distill runs one vault may have in flight at once. Runs past the cap wait in line (FIFO by queue time) inside the detached helper and start when a slot frees; a crashed holder's slot is reclaimed by pid liveness, and a wait longer than the agent budget plus 3 minutes fails as `failed:queue-timeout`. Values are clamped to 1–64. The cap bounds RAM and model spend — landing stays lock-free (`napkin land`'s CAS push). |
+| `distill.pipeline` | `"ops"` | `"ops"`: the run reads the main checkout, writes its note changes as ops into a scratch directory, and `napkin land` commits and pushes them — no worktree (see [Ops pipeline](#ops-pipeline-default)). `"worktree"`: the previous pipeline (a git worktree per run, the agent integrates with git), kept for one release as the fallback while the ops pipeline is on trial (#176). Any other value means `"ops"`. |
 | `distill.onShutdown` | `true` | Also run a final distill at pi shutdown, to capture anything the interval missed. |
 | `distill.model.provider` | `"anthropic"` | Model provider for the distill subprocess. |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model ID. Prefer a cheap, fast model — distill is automated, not interactive. |
@@ -229,9 +272,18 @@ Or edit `<vault>/.napkin/config.json` directly:
 When enabled, on session start the extension:
 
 1. Runs `ensureVaultReadyForDistill` on the vault (see below) — git-inits if needed and scaffolds `.gitignore`.
-2. Sweeps stale distill worktrees left by crashed pi instances (`cleanupStaleWorktrees`).
-3. Arms a timer (`intervalMinutes`) that spawns a detached `pi -p` subprocess on tick.
+2. Sweeps stale distill worktrees left by crashed pi instances (`cleanupStaleWorktrees`). The same conservative sweep also runs immediately before each new distill spawn, so long-lived sessions do not accumulate debris between restarts. A worktree is removed only when its run is finished, its checkout has no uncommitted or untracked output, and its branch head is an ancestor of the default branch; anything else is kept and reported.
+3. Spawns a detached `pi -p` subprocess at one of two moments, whichever comes first:
+   - The session has been quiet for almost as long as its model's prompt cache lives (4.5 minutes for a five-minute cache), so the fork still reads the conversation from the cache; at most once per `maxBackgroundWait`. Both numbers come from [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work) (`background-work.json`, and the model's `promptCache`).
+   - `distill.intervalMinutes` have passed since the first request that no run has seen. A session at work is saved then too, also inside a tool call.
+
+   When the session has a name (`/name`), the subprocess is spawned with `--name <name>-distill`, so it is not listed as a second copy of your session in `ListAgents` and the session list — the fork it resumes carries your session's own name entry. An unnamed session passes no `--name`, exactly as before.
 4. On shutdown (unless `distill.onShutdown` is false or the session file is already captured), spawns one final distill.
+
+Two decisions gate a spawn, both off pi's main thread requirements:
+
+- **A claim in the session, confirmed by the vault.** Each spawn appends a hidden `napkin-distill-claim` CustomEntry (`{runId, throughEntryId}`, not in LLM context) to the session the owning pi has open, and the landed commit carries `Distill-Run: <runId>` / `Distill-Through: <entryId>`. The next run starts after the newest claim on the current branch the vault confirms; an unconfirmed claim (no-content, failed) falls back to the previous confirmed one, so nothing is skipped. The auto paths skip the spawn when the only entries after the last claim are pi-napkin's own — which is what makes a reopened, unchanged session stop re-distilling — but only when that claim's run can still land: the parent reads the run's own record, skips while it is in flight or finished with a success class, and retries on the next tick after `failed:` (one re-read after a no-content run, never a silent gap). The claim is read back by a branch walk, so a rewound-away claim never counts. The git check lives in the helper; pi's side is an in-memory `getBranch` read plus one small run-state read.
+- **A cap on concurrency.** `distill.maxParallel` runs per vault (default 4), FIFO, and one run per session at a time — the second run for the same session waits for the first to land, then starts after the boundary the first one recorded.
 
 Each distill subprocess gets its own isolated copy of the vault via `git worktree add`. See [Concurrency](#concurrency) below.
 
@@ -258,6 +310,8 @@ Auto-distill requires git **and** the subdir vault layout (see [Auto-distill req
 
 Once configured, nothing further is required: open any pi session in a directory under the vault and the timer arms automatically. You'll see a `distill: Xm..s` countdown in the status bar and a one-time notice when a distill begins, completes, or fails.
 
+Auto-distill runs only in a top-level session. Three signals decide it, in this order: a session holding a `custom` entry with `customType: "subagents:role"` is refused at any depth — `@cad0p/pi-subagents-tintinweb` writes it into every child before extensions bind, so it is visible at session start and re-read (in memory) at each auto spawn; `NAPKIN_DISTILL_AUTO=off` refuses it for the whole pi process; and as a backstop for hosts that write no marker, the session needs `ctx.hasUI` plus a host-bound mode that is not `"print"` (`"tui"`, `"rpc"`). A `pi -p` is saved once, at its end, unless a pi agent started it from its shell. One that a script, cron, an extension or another program's agent starts is saved too: set `NAPKIN_DISTILL_AUTO=off` for it when you don't want that. A `/fork`ed or cloned top-level session stays eligible: the header's `parentSession` is not a signal, and only the role entry is matched. Manual `/distill` ignores all three.
+
 To pause for the current session only (e.g., you're drafting sensitive content you don't want captured):
 
 ```
@@ -266,13 +320,29 @@ To pause for the current session only (e.g., you're drafting sensitive content y
 
 Toggles back on with `/distill-auto-this-session on`. State persists across pi restarts of that same session.
 
+To turn auto-distill off for one pi **process** — the orchestrator case, where one worker runs per `pi --mode rpc` process and an RPC session is eligible by default — set `NAPKIN_DISTILL_AUTO=off` (also `0` or `false`, case-insensitive, surrounding whitespace ignored) in that process's environment. An opted-out session arms no interval, paints no status entry and spawns no shutdown distill; unset, empty or any other value changes nothing, and manual `/distill` keeps working. Unlike `NAPKIN_DISTILL_NO_RECURSE`, it does not fence the process's tools.
+
+## Ops pipeline (default)
+
+Since #176 an auto-distill run creates no worktree. The wrapper's build helper makes a per-run scratch directory at `$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<run>/` holding only the session fork, the run's metadata, a napkin shim and, later, the ops file. The child resumes the forked session at the parent's cwd (prompt-cache parity, unchanged), reads the main checkout with napkin's read commands, and writes its note changes as one ops file (`<scratch>/ops.json`: `create`, `append`, `replace`, `daily`). It then runs `napkin land` (from the bundled `@cad0p/napkin`), which builds two commits from blobs on a fresh `origin/<default>` — (a) `autocommit:` of every uncommitted file in the main checkout, (b) `distill:` with the ops and the trailers `Distill-Run: <run>`, `Distill-Through: <entry id>`, `Distill-Chat: <the session's name>` and `Distill-Chat-Id: <its id>` (the name, cut where a usual path or web address begins; a nameless session, or a name that looks like it holds a secret, gives the id alone. Whoever can read the vault's repository can read the name) — pushes them with a plain push as the compare-and-swap, and fast-forwards the main checkout. A conflict hands the run back to the same agent (`napkin land --explain conflicts`).
+
+The prompt names the boundary by session entry id — the parent's in-memory session leaf, carried in the run-state and verified against the snapshot; an ops record without it is refused rather than guessed from the snapshot's last line — and the previous distill of this session (the newest claim the vault confirms on the session's current branch, else the newest `Distill-Through` trailer there), so the child distills only what is new.
+
+The child fence (`extensions/distill/child-guard.ts`) runs in ops mode: the scratch directory is the only writable root, the only executable is `napkin` (its read subcommands and `land`), and `napkin land` is the only command that changes the vault. `--run` and `--through` must be the wrapper's values; `--origin`, `--default-branch` and `--skip-recent-seconds` are refused, because the wrapper pins the remote and the branch through the environment and the recent-write window keeps another session's half-written note out of commit (a). After the agent exits the wrapper runs a deterministic final land: if the run has not landed and is not blocked on a conflict, it lands the child's ops file (or an empty op list, so commit (a) still lands). Outcomes: `merged-content` (origin carries the run, including a land that carried only the checkout's files), `merged-local` (no origin), `no-content` (nothing to land), `failed:land-conflict`, `failed:land-error`, `failed:land-status`, `failed:napkin-land-missing`, `failed:ops-setup`, `failed:parent-cwd-missing`, plus the agent-timeout / agent-exit-nonzero codes below. On `failed:land-conflict` the scratch directory is kept for 7 days (the session copy is dropped), the ops file is also copied next to the error log, and the outcome's hint ends with the exact `napkin land … --continue` command to run once the conflict is fixed.
+
+Set `distill.pipeline: "worktree"` to go back to the worktree pipeline described in the rest of this section for one release. Known residual of that fallback (#176 item 4): its per-flag git refusals fail open on getopt abbreviations (`sort --out=`), bundled short flags and `=` forms; the worktree arm is deleted after the trial week instead of hardened.
+
 ## Concurrency
 
 Running multiple pi sessions against the same vault (for example, autonomous agent fleets spawning many sessions in parallel) or having Obsidian open while a distill is running would race on file writes. pi-napkin uses git worktrees to make this safe.
 
+### At most N runs at a time
+
+`distill.maxParallel` (default 4, clamped 1–64) caps how many runs a vault has in flight. Every run-state request in the per-vault cache root is a queue entry: a run may start when fewer than `maxParallel` live runs are ahead of it in `queuedAt` order and no live run of the same session is ahead of it. The wait happens in the detached build helper — never in pi, so a shutdown distill still returns the shell immediately — and is visible as run-state `waiting`. A holder is live only within its own lifetime (queue wait plus agent budget plus grace) and within the sweep's 24-hour pid-evidence decay, so a crashed run whose pid was recycled never wedges the queue; a structurally invalid record contends for nothing. Terminal records are garbage-collected after 7 days and the scan skips files past the decay before parsing, so the queue's cost does not grow with a vault's history. A run that waits longer than its own agent budget plus three minutes fails as `failed:queue-timeout` with up to three blocking runs named in the hint. Both pipelines (`ops` and the `worktree` fallback) queue the same way.
+
 ### Worktree per distill
 
-Each auto-distill invocation (interval fire or shutdown) creates its own temporary branch and worktree under `$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<branch-suffix>/` (typically `~/.cache/napkin-distill/…`). pi runs at the **parent session's cwd** (not the worktree) so the system prompt's `Current working directory:` line stays byte-identical to the parent's, preserving prompt-cache hits. Vault writes from the agent's bash tool are routed back to the worktree by a per-distill napkin shim at `<worktree>/.napkin/distill/bin/napkin` that injects `--vault <worktree>` into every napkin invocation. See [Where worktrees live](#where-worktrees-live) for why the worktree dir is external to the vault.
+Each auto-distill invocation (interval fire or shutdown) creates its own temporary branch and worktree under `$XDG_CACHE_HOME/napkin-distill/<vault-hash>/<branch-suffix>/` (typically `~/.cache/napkin-distill/…`). pi runs at the **parent session's cwd** (not the worktree) so the system prompt's `<cwd>` section stays byte-identical to the parent's, preserving prompt-cache hits. Vault writes from the agent's bash tool are routed back to the worktree by a per-distill napkin shim at `<worktree>/.napkin/distill/bin/napkin` that injects `--vault <worktree>` into every napkin invocation. See [Where worktrees live](#where-worktrees-live) for why the worktree dir is external to the vault.
 
 ### How distill resolves conflicts
 
@@ -310,6 +380,7 @@ Known `failed:<reason>` codes:
 | `divergent-history` | After the agent's push, `origin/<default>` and local `<default>` diverged in a way that doesn't look like a fast-forward (unexpected; benign third-party push or — defensively — a force-push). | Inspect `origin/<default>` vs local. If a teammate landed a commit during distill, `git pull --no-rebase` to integrate. |
 | `agent-exit-nonzero` | The agent's `pi -p` invocation exited non-zero with no other diagnostic. | See the error log next to the sidecar for the agent's stderr. |
 | `agent-timeout` | `timeout(1)` killed the agent after `distill.maxDurationMinutes` minutes. | Bump `distill.maxDurationMinutes` if your conversations routinely produce long distills, or check the error log for what the agent was doing when it timed out. |
+| `queue-timeout` | The run waited longer than its agent budget plus three minutes for a distill slot (or for the same session's previous run). The hint names the live runs that were ahead of it. | Check `/distill-status` for stuck runs; raise `distill.maxParallel` if the vault legitimately runs more in parallel, or investigate the holder named in the hint. |
 
 A missing sidecar AND missing error log means the wrapper itself was killed before writing either (SIGKILL, OOM). The JS-side poller surfaces this as "distill terminated abnormally".
 
@@ -373,6 +444,8 @@ If your vault IS already a git repo (common for "vault as project"), pi-napkin j
 ## Auto-distill setup
 
 Every time pi starts a session in an auto-distill-enabled vault, pi-napkin runs a **health check** that confirms the vault is in a state the worktree-based distill can actually run against. The check is layered into two cadences so the cost of routine checks stays near-zero while the rare expensive checks only fire on the manual `/distill` path.
+
+The full check also verifies that the [`napkin` CLI](#install) is resolvable and runnable on PATH, because the worktree wrapper installs a per-distill shim that shells out to it. If the CLI is missing, session start (except in a `pi -p`) injects a `<napkin-distill-setup>` notice into the agent context (alongside the vault-context block) with the exact install command, so an agent can repair the prerequisite on its next turn; every full-level health check (interval tick, shutdown, manual `/distill`) additionally smoke-tests the binary with `napkin --version` and, if it is missing or broken, surfaces a loud error and refuses to spawn the wrapper.
 
 ### The managed `.gitignore` block
 
@@ -445,7 +518,7 @@ Some command or tool couldn't resolve a vault from the current directory. Either
 
 ### Auto-distill stopped working
 
-Check `/distill-status` to see if there are stale / dead worktrees. The next session start will sweep them automatically (`cleanupStaleWorktrees`). If that doesn't help, nuke the per-vault cache dir:
+Check `/distill-status` to see if there are stale / dead worktrees. The next session start or distill spawn will sweep them automatically (`cleanupStaleWorktrees`) when their run is finished, their checkout is clean, and their branch head is an ancestor of the default branch; unmerged (including squash-merged) distill work is never swept, only reported. `sweepStaleWorktrees(vault, { dryRun: true })` returns the same decision without deleting anything. If that doesn't help, nuke the per-vault cache dir:
 
 ```bash
 rm -rf ~/.cache/napkin-distill/<vault-hash>/
@@ -453,13 +526,15 @@ rm -rf ~/.cache/napkin-distill/<vault-hash>/
 rm -rf ~/.cache/napkin-distill/
 ```
 
-Safe — anything valuable is either already committed to main or was never going to commit.
+Safe — anything valuable is either already committed to main or was never going to commit. Per-vault cache dirs are also reclaimed automatically: the sweep `rmdir`s a `<cacheHome>/napkin-distill/<vault-hash>/` directory (never recursively) that holds nothing, other than the current vault's own.
 
 ### Distill keeps failing (`failed:<reason>`)
 
 Outcome sidecar: `<vault>/.napkin/distill/errors/<ISO-timestamp>-<pid>-<branch-hash>.outcome`. First line is the class string (`failed:<reason>`); remaining lines are a human-readable recovery hint.
 
 Companion error log (if produced): `<ISO-timestamp>-<pid>-<branch-hash>.log` — wrapper diagnostics + the agent's stderr.
+
+Both sidecars are forensics with a short shelf life, not an archive: the sweep that runs at every session start and before every spawn (`sweepStaleWorktrees`) deletes `.outcome`, `.log` and `.warning.log` files older than 14 days, and only files that match the wrapper's own `<ISO-timestamp>-<pid>-<branch-hash>.<ext>` name pattern. `failures.log`, `failures.log.seen` and `child-refusals.log` are ledgers and are never pruned. `child-refusals.log` — one line per tool call the child was refused — is rotated to `child-refusals.log.1` once it passes 1 MiB, keeping a single archive. `sweepStaleWorktrees(vault, { dryRun: true })` reports what would be pruned without deleting anything.
 
 See the [Outcome classes](#outcome-classes) table for what each `<reason>` means and the recommended recovery action. Common patterns:
 
@@ -489,6 +564,9 @@ The distill wrapper (`extensions/distill/scripts/distill-wrapper.sh`) reads seve
 | `NAPKIN_DISTILL_HALT_AFTER_SHIM=1` | Halt right after the per-distill napkin shim is installed at `<worktree>/.napkin/distill/bin/napkin`. Lets tests inspect the shim contents and PATH injection without the cleanup trap firing. |
 | `NAPKIN_DISTILL_FORCE_CLEANUP=1` | Force the salvage / cleanup path to run unconditionally (even on success). Used to test salvage idempotency. |
 | `NAPKIN_DISTILL_TIMEOUT_KILL_GRACE_SECS=<n>` | Override the `timeout(1) -k` grace window (default 30s) — the delay between SIGTERM and SIGKILL when the agent exceeds `distill.maxDurationMinutes`. Used to keep timeout tests fast. |
+| `NAPKIN_DISTILL_QUEUE_TIMEOUT_SECS=<n>` | Override the queue wait bound (default: `distill.maxDurationMinutes` plus 3 minutes). Used by the queue-timeout test so it does not wait out a real bound. |
+| `NAPKIN_DISTILL_QUEUE_POLL_MS=<n>` | Override the queue poll cadence (default 500 ms). Used by the queue tests so a wait resolves in tens of milliseconds. |
+| `NAPKIN_DISTILL_PRE_RUN_GRACE_MS=<n>` | Override the parent's extra pre-agent watchdog slack (default 60 s). The pre-agent budget is the queue bound plus the whole agent budget plus this grace; the timeout tests shrink it so the timeout branch fires fast. |
 
 Production never sets any of these. If you find one in your environment by accident, `unset` it and re-run — the wrapper falls back to its normal behaviour automatically.
 

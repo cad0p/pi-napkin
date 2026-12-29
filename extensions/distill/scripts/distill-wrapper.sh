@@ -42,7 +42,7 @@
 #                    or a HEAD-ref lookup so the wrapper doesn't hardcode `main`.
 #   <parentCwd>      REQUIRED. Absolute path of the parent pi session's cwd.
 #                    Pi is spawned at this cwd so the system prompt's
-#                    `Current working directory:` line is byte-identical
+#                    `<cwd>` section is byte-identical
 #                    to the parent's, preserving prompt-cache hits. Vault
 #                    writes are still routed to the worktree via the
 #                    napkin shim installed at
@@ -69,6 +69,15 @@
 #                    function that built <worktree>'s parent dir), so the
 #                    two sides stay in sync. Required: the wrapper hard-fails
 #                    at startup if absent or empty.
+#   <distillSessionName> Optional. The distill child's own session name
+#                    (`<parent name>-distill`), handed to the child as
+#                    `pi --name` in mode A. In mode B the helper emits it
+#                    from the run-state record (DISTILL_SESSION_NAME) and
+#                    this positional is absent. Empty/absent means "pass no
+#                    --name", the pre-#223 behaviour: the session fork
+#                    inherits the parent's name entry, so a named parent's
+#                    run is listed as a second copy of the interactive
+#                    session (issue #223).
 #
 # Lifecycle (happy path, PR #12):
 #   1. install napkin shim at <worktree>/.napkin/distill/bin/napkin and
@@ -76,7 +85,8 @@
 #   2. cd <parentCwd>                            (cache parity — keeps pi's
 #                                                 system prompt cwd line
 #                                                 byte-identical to parent's)
-#   3. timeout <maxDurationSecs> pi --session <sessionFork> -p <prompt>
+#   3. timeout <maxDurationSecs> pi --session <sessionFork>
+#      [--name <distillSessionName>] -p <prompt>
 #                                                (single agent task: produces
 #                                                 content, runs git merge into
 #                                                 distill branch, squashes to
@@ -109,6 +119,13 @@
 #
 # Environment:
 #   NAPKIN_DISTILL_NO_RECURSE=1  exported so the nested `pi` won't auto-distill
+#   NAPKIN_DISTILL_WORKTREE      absolute path to <worktree>, set on the child
+#                                `pi` invocation only. The distill extension's
+#                                tool_call fence (#111) treats it as one of the
+#                                two roots the child may act on.
+#   NAPKIN_DISTILL_VAULT         absolute path to <vault>, same fence: the only
+#                                other root the child may reach (no-origin
+#                                fast-forward fallback in step 8).
 #
 # Testing hooks:
 #   NAPKIN_DISTILL_PI_BIN        path to a stub `pi` binary (integration tests).
@@ -152,6 +169,142 @@
 
 set -uo pipefail
 
+# --- Mode detection (issue #173) -------------------------------------------
+#
+# FIRST statement with side effects, deliberately: every later failure path
+# must already know which invocation shape it is in, so it can write the
+# right forensic artifacts. Two shapes:
+#
+#   Mode A (positional, pre-#173 contract — the integration tests pin it):
+#     distill-wrapper.sh <vault> <worktree> <branch> <sessionFork> <prompt>
+#       <errorDir> [<model>] [<defaultBranch>] [<parentCwd>] [<maxDurationSecs>]
+#       [<expectedCacheRoot>] [<distillSessionName>]
+#   Mode B (request file, production since #173):
+#     distill-wrapper.sh --request <stateFile> <errorDir> <cacheRoot>
+#
+# In mode B the workspace does NOT exist yet: pi only wrote the run-state
+# request and spawned us, keeping its main-thread block under 10 ms. This
+# script first runs the bundled Node build helper (create-workspace.mjs,
+# resolved next to this script), which performs the sweep, the full health
+# check, `git worktree add`, the session-prefix fork, the session-writes
+# copy + autocommit and the prompt build — the work that used to stall pi
+# for 3-5 s.
+#
+# Mode B's three positional arguments are the ONLY inputs every early-exit
+# path can rely on (the run-state file may be unreadable, and the node
+# runtime may be missing). The branch suffix and the worktree path are
+# therefore DERIVED here, from the state file name and the cache root,
+# exactly as the helper derives them — so the outcome sidecar this script
+# writes on any pre-helper failure carries a branch suffix the parent
+# poller can match (review round-1 functional finding 5), and the cleanup
+# trap already knows what to remove if the helper dies mid-build.
+DISTILL_MODE="A"
+DISTILL_STATE_FILE=""
+if [ "${1:-}" = "--request" ]; then
+  DISTILL_MODE="B"
+  DISTILL_STATE_FILE="${2:-}"
+  # Positional by design: the helper cannot run and cannot be trusted yet,
+  # so the error dir and cache root must arrive out-of-band.
+  MODE_B_ERROR_DIR="${3:-}"
+  MODE_B_CACHE_ROOT="${4:-}"
+  # The vault is passed positionally as well as through --emit-env: the
+  # emitted copy comes from the same record as the worktree and cache root,
+  # so comparing one against the other is circular. These positionals are
+  # what pi itself spawned us with and are the only non-file inputs every
+  # cross-check can trust (N6).
+  MODE_B_VAULT="${5:-}"
+  _state_base="${DISTILL_STATE_FILE##*/}"
+  _state_base="${_state_base%.request.json}"
+  BRANCH="distill/${_state_base}"
+  BRANCH_SHORT="${_state_base}"
+  ERROR_DIR="${MODE_B_ERROR_DIR}"
+  WORKTREE="${MODE_B_CACHE_ROOT:+${MODE_B_CACHE_ROOT}/${_state_base}}"
+  EXPECTED_CACHE_ROOT="${MODE_B_CACHE_ROOT}"
+  # F2 (round-2 adversarial): the trap's git teardown must work BEFORE
+  # emit-env populated VAULT, otherwise a helper SIGKILL or an emit-env
+  # failure leaves the branch and a phantom worktree registration behind
+  # (the directory is removed by the safe-rm path, the git metadata is
+  # not). The vault is a positional argument, so it is available from the
+  # first line.
+  VAULT="${MODE_B_VAULT}"
+fi
+
+# N2 (review round 2): `set -u` turns ANY unset variable inside the
+# cleanup trap into a fatal error, and the trap is the only thing that
+# reclaims a mid-build death. Every variable the trap reads is therefore
+# defaulted here, before the trap is installed. A trap that dies on an
+# unset `VAULT` leaks exactly the multi-hundred-MB worktree it exists for.
+VAULT="${VAULT:-}"
+BRANCH="${BRANCH:-}"
+SESSION_FORK="${SESSION_FORK:-}"
+PROMPT="${PROMPT:-}"
+MODEL="${MODEL:-}"
+PARENT_CWD="${PARENT_CWD:-}"
+MAX_DURATION_SECS="${MAX_DURATION_SECS:-}"
+EXPECTED_CACHE_ROOT="${EXPECTED_CACHE_ROOT:-}"
+# #223: the child's own session name. Absent/empty means no `pi --name`.
+DISTILL_SESSION_NAME="${DISTILL_SESSION_NAME:-}"
+# #176: the pipeline and the ops run's pins, emitted by the helper in mode
+# B. Mode A (positional) is always the worktree pipeline.
+PIPELINE="${PIPELINE:-worktree}"
+RUN_ID="${RUN_ID:-}"
+THROUGH_ENTRY_ID="${THROUGH_ENTRY_ID:-}"
+RUN_LABEL="${RUN_LABEL:-unknown}"
+# The distilled chat's name and id, for the commit's Distill-Chat lines.
+RUN_CHAT="${RUN_CHAT:-}"
+RUN_CHAT_ID="${RUN_CHAT_ID:-}"
+NAPKIN_CLI="${NAPKIN_CLI:-}"
+# Set when this wrapper discovers it does NOT own the run (another wrapper
+# already owns the request, or the build helper refused as a non-owner).
+# Everything destructive in the trap is skipped in that case: a losing
+# duplicate invocation must not delete the winner's workspace or overwrite
+# its state (review round-2 adversarial N4).
+FOREIGN_RUN=0
+
+# meta.json path, defaulted HERE rather than at its old definition point
+# below: the cleanup trap can fire from a mode-B preflight failure, before
+# the worktree (and therefore meta.json) exists, and `set -u` turns an
+# unset META_PATH into a fatal error inside the trap.
+META_PATH=""
+if [ -n "${WORKTREE:-}" ]; then
+  META_PATH="${WORKTREE}/.napkin/distill/meta.json"
+fi
+# The node runtime the wrapper uses for JSON reads and the helper. Empty
+# until resolved; the cleanup trap tolerates that.
+REAL_NODE="${NAPKIN_DISTILL_NODE:-}"
+
+# Forensic early exit for mode B, used by every check that runs BEFORE the
+# build helper (and therefore before the outcome/log helpers below exist).
+# Writes the same artifacts the helper and the trap write, so a run that
+# never reaches the helper is still visible to the parent poller, the
+# ledger and the sweep — instead of dying silently (review round-1
+# adversarial blocking finding 4).
+mode_b_fail() {
+  local reason="$1"
+  local detail="${2:-}"
+  if [ -n "${ERROR_DIR:-}" ] && [ -n "${BRANCH_SHORT:-}" ]; then
+    mkdir -p "$ERROR_DIR" 2>/dev/null || true
+    local ts
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '%s\n%s\n' "failed:${reason}" "${detail}" \
+      > "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.outcome.tmp" 2>/dev/null \
+      && mv "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.outcome.tmp" \
+        "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.outcome" 2>/dev/null || true
+    {
+      printf '%s\n' "# napkin distill error log"
+      printf 'branch: %s\n' "${BRANCH:-unknown}"
+      printf 'worktree: %s\n' "${WORKTREE:-unknown}"
+      printf 'started: %s\n' "$ts"
+      printf 'pid: %s\n' "$$"
+      printf '\n%s wrapper preflight failed (%s): %s\n' "$ts" "$reason" "$detail"
+    } > "$ERROR_DIR/${ts}-$$-${BRANCH_SHORT}.log" 2>/dev/null || true
+    printf '%s failed:%s branch=%s %s\n' "$ts" "$reason" "${BRANCH:-unknown}" "$detail" \
+      >> "$ERROR_DIR/failures.log" 2>/dev/null || true
+  fi
+  echo "distill-wrapper: ${detail:-preflight failed}" >&2
+  exit 2
+}
+
 # coreutils timeout(1) is required for the agent task's hard wall-clock
 # budget. macOS without `brew install coreutils` doesn't ship `timeout`
 # at all; Homebrew installs it as `gtimeout` by default. Detect both
@@ -163,7 +316,14 @@ set -uo pipefail
 # (CI-A-1, CLEAN-A-1, SEC-A-3).
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 if [ -z "$TIMEOUT_BIN" ]; then
-  echo "distill-wrapper: GNU coreutils timeout(1) not found on PATH (looked for 'timeout' and 'gtimeout'). Install coreutils (e.g. \`brew install coreutils\` on macOS) and re-run." >&2
+  _timeout_msg="distill-wrapper: GNU coreutils timeout(1) not found on PATH (looked for 'timeout' and 'gtimeout'). Install coreutils (e.g. \`brew install coreutils\` on macOS) and re-run."
+  # In mode B the helper has not run yet and the outcome/log helpers below
+  # do not exist, so the forensic path is the preflight one — otherwise a
+  # missing timeout(1) is a silently-dead distill.
+  if [ "$DISTILL_MODE" = "B" ]; then
+    mode_b_fail "workspace-build" "$_timeout_msg"
+  fi
+  echo "$_timeout_msg" >&2
   exit 2
 fi
 
@@ -182,31 +342,56 @@ fi
 # budget without waiting the full 30s grace.
 TIMEOUT_KILL_GRACE_SECS="${NAPKIN_DISTILL_TIMEOUT_KILL_GRACE_SECS:-30}"
 
-VAULT="${1:-}"
-WORKTREE="${2:-}"
-BRANCH="${3:-}"
-SESSION_FORK="${4:-}"
-PROMPT="${5:-}"
-ERROR_DIR="${6:-}"
-MODEL="${7:-}"
-DEFAULT_BRANCH="${8:-main}"
-PARENT_CWD="${9:-}"
-# Required: the wrapper hard-fails at startup if absent or empty. The
-# production default (10 minutes) lives JS-side in
-# `getMaxDistillDurationMs` (extensions/distill/index.ts) so there's a
-# single source of truth for the default; duplicating it here would be
-# drift waiting to happen.
-MAX_DURATION_SECS="${10:-}"
-# SEC-2 / CORR-3: explicit cache root the worktree must live under.
-# Required: validated below after the lower-numbered positional args.
-EXPECTED_CACHE_ROOT="${11:-}"
+# --- Build helper location and mode-B request check ------------------------
+#
+# Mode detection itself already happened at the top of this file (see
+# "Mode detection (issue #173)"); the helper is INVOKED much later, after
+# the cleanup trap is installed, so a helper that dies mid-build still has
+# its partial worktree reclaimed by the trap (review round-1 adversarial
+# blocking finding 4).
+HELPER_SCRIPT="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/../create-workspace.mjs"
+if [ "$DISTILL_MODE" = "B" ]; then
+  if [ -z "$DISTILL_STATE_FILE" ] || [ -z "$ERROR_DIR" ] || \
+     [ -z "$EXPECTED_CACHE_ROOT" ]; then
+    mode_b_fail "workspace-build" "--request mode requires <stateFile> <errorDir> <cacheRoot>"
+  fi
+else
+  VAULT="${1:-}"
+  WORKTREE="${2:-}"
+  BRANCH="${3:-}"
+  SESSION_FORK="${4:-}"
+  PROMPT="${5:-}"
+  ERROR_DIR="${6:-}"
+  MODEL="${7:-}"
+  DEFAULT_BRANCH="${8:-main}"
+  PARENT_CWD="${9:-}"
+  # Required: the wrapper hard-fails at startup if absent or empty. The
+  # production default (10 minutes) lives JS-side in
+  # `getMaxDistillDurationMs` (extensions/distill/index.ts) so there's a
+  # single source of truth for the default; duplicating it here would be
+  # drift waiting to happen.
+  MAX_DURATION_SECS="${10:-}"
+  # SEC-2 / CORR-3: explicit cache root the worktree must live under.
+  # Required: validated below after the lower-numbered positional args.
+  EXPECTED_CACHE_ROOT="${11:-}"
+  # #223: optional, so mode A callers that predate it stay valid. Mode B
+  # supplies the same variable through the helper's --emit-env.
+  DISTILL_SESSION_NAME="${12:-}"
+fi
 # Treat empty string as "use fallback", not "literal empty branch name".
-if [ -z "$DEFAULT_BRANCH" ]; then
+# `:-{}` because `set -u` makes a bare "$DEFAULT_BRANCH" fatal in mode B,
+# where the value arrives later from `--emit-env`.
+if [ -z "${DEFAULT_BRANCH:-}" ]; then
   DEFAULT_BRANCH="main"
 fi
+# The argument-contract checks below are mode A's. In mode B the values
+# arrive from `--emit-env` AFTER the trap is installed and the build has
+# run, so the same checks are re-run there (see "Mode B: build, then
+# populate the shared variables").
+if [ "$DISTILL_MODE" = "A" ]; then
 # parentCwd (arg 9) is required since POST-R6-CACHE: pi spawns at
-# parentCwd to keep the system prompt's `Current working directory:`
-# line byte-identical to the parent's, preserving prompt-cache hits.
+# parentCwd to keep the system prompt's `<cwd>` section
+# byte-identical to the parent's, preserving prompt-cache hits.
 # Falling back silently to $WORKTREE (pre-R7) re-introduces the cache
 # regression with no observable signal — hard-fail instead so any
 # out-of-tree caller surfaces the contract violation immediately.
@@ -238,20 +423,31 @@ if [ -z "$VAULT" ] || [ -z "$WORKTREE" ] || [ -z "$BRANCH" ] || \
   echo "distill-wrapper: missing required argument" >&2
   exit 2
 fi
+fi
 
 # Validate maxDurationSecs is a positive integer. timeout(1) accepts
 # decimal seconds and unit suffixes (`30s`, `5m`, `1h`); we restrict
 # to integer seconds for predictability and to surface contract drift
-# loud and early.
-case "$MAX_DURATION_SECS" in
-  ''|*[!0-9]*)
-    echo "distill-wrapper: maxDurationSecs (arg 10) must be a positive integer (got '$MAX_DURATION_SECS')" >&2
+# loud and early. A function because both modes must apply it: mode A
+# right here, mode B after `--emit-env` populates the variable.
+validate_max_duration() {
+  case "${MAX_DURATION_SECS:-}" in
+    ''|*[!0-9]*)
+      _msg="distill-wrapper: maxDurationSecs (arg 10) must be a positive integer (got '${MAX_DURATION_SECS:-}')"
+      if [ "$DISTILL_MODE" = "B" ]; then mode_b_fail "workspace-build" "$_msg"; fi
+      echo "$_msg" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$MAX_DURATION_SECS" -le 0 ]; then
+    _msg="distill-wrapper: maxDurationSecs (arg 10) must be > 0 (got '$MAX_DURATION_SECS')"
+    if [ "$DISTILL_MODE" = "B" ]; then mode_b_fail "workspace-build" "$_msg"; fi
+    echo "$_msg" >&2
     exit 2
-    ;;
-esac
-if [ "$MAX_DURATION_SECS" -le 0 ]; then
-  echo "distill-wrapper: maxDurationSecs (arg 10) must be > 0 (got '$MAX_DURATION_SECS')" >&2
-  exit 2
+  fi
+}
+if [ "$DISTILL_MODE" = "A" ]; then
+  validate_max_duration
 fi
 
 # Export so any subprocess (the agent's bash tool, downstream pi
@@ -414,6 +610,68 @@ write_outcome() {
   }
 }
 
+# Durable failure surface. The outcome sidecar is consumed by the parent
+# session's poller when that session is still alive, but shutdown distills
+# often finish after the parent is gone. Append one line here for the next
+# session-start surface pass (extensions/distill/health-notify.ts); the
+# line deliberately names both the outcome class and the dangling commit
+# so the notification carries the recovery anchor without opening the
+# forensic log first.
+FAILURE_SURFACE_PATH="$ERROR_DIR/failures.log"
+append_failure_surface() {
+  local class="$1"
+  local sha
+  sha="$(git -C "$WORKTREE" rev-parse HEAD 2>/dev/null || true)"
+  if [ -z "$sha" ]; then
+    sha="unknown"
+  fi
+  mkdir -p "$ERROR_DIR" 2>/dev/null || true
+  printf '%s %s branch=%s dangling=%s\n'     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$class" "$BRANCH" "$sha"     >> "$FAILURE_SURFACE_PATH" 2>/dev/null || true
+}
+
+# Mark the run as finished in meta.json before cleanup. The normal path
+# removes the worktree immediately afterwards, so this marker is only
+# observable when cleanup partially fails; it then lets the JS-side sweep
+# distinguish a finished run from a live one even if the wrapper pid was
+# never recorded or has been reused. Best-effort by design: cleanup must
+# never be blocked by a metadata write.
+mark_meta_finished() {
+  [ -f "$META_PATH" ] || return 0
+  local node_bin="${REAL_NODE:-}"
+  if [ -z "$node_bin" ]; then
+    node_bin="$(command -v node || true)"
+  fi
+  [ -n "$node_bin" ] || return 0
+  local finished_at
+  finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # Also write a sibling marker that no pid rewrite can overwrite. The meta
+  # update below is useful schema evidence, but parent/wrapper metadata
+  # rewrites are independent read-modify-write sequences; the one-way marker
+  # is the race-proof terminal signal.
+  local finished_tmp="$META_PATH.finished.tmp.$$"
+  if printf '%s\n' "$finished_at" > "$finished_tmp" 2>/dev/null; then
+    mv "$finished_tmp" "$META_PATH.finished" 2>/dev/null || rm -f "$finished_tmp" 2>/dev/null || true
+  else
+    rm -f "$finished_tmp" 2>/dev/null || true
+  fi
+  "$node_bin" -e '
+    const fs = require("fs");
+    const metaPath = process.argv[1];
+    const finishedAt = process.argv[2];
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (meta && typeof meta === "object" && typeof meta.finishedAt !== "string") {
+        meta.finishedAt = finishedAt;
+        const tmp = metaPath + ".finished." + process.pid + ".tmp";
+        fs.writeFileSync(tmp, JSON.stringify(meta, null, 2) + "\n");
+        fs.renameSync(tmp, metaPath);
+      }
+    } catch {
+      // Metadata is advisory; cleanup still proceeds without it.
+    }
+  ' "$META_PATH" "$finished_at" >/dev/null 2>&1 || true
+}
+
 # safe_rm_worktree <worktree_path> <expected_cache_root>
 #
 # Defense-in-depth path-safety guard before `rm -rf <worktree>`. The
@@ -540,6 +798,12 @@ salvage() {
   # refuse on "cwd inside worktree".
   cd "$vault" 2>/dev/null || cd /
 
+  # Capture the worktree HEAD before cleanup deletes the branch ref. This
+  # is the commit the user can inspect with git cat-file when recovering
+  # content; it is also the dangling anchor written to the failure surface.
+  local dangling_sha
+  dangling_sha="$(git -C "$worktree" rev-parse HEAD 2>/dev/null || true)"
+
   # Compose recovery hint per reason. Each hint points the user at the
   # specific recovery action that fits the failure mode — the design
   # spec calls out `git revert HEAD --no-edit` and `git reflog` as the
@@ -565,6 +829,12 @@ salvage() {
     agent-timeout)
       hint="Agent task exceeded the maxDurationMinutes budget and was killed. Bump 'distill.maxDurationMinutes' in vault config.json if this happens repeatedly. Distill content (if any) is recoverable from 'git -C $vault reflog'."
       ;;
+    push-not-landed)
+      hint="The distill commit was produced in the worktree but origin/$DEFAULT_BRANCH does not contain it after the agent stopped (push rejected, unreachable, or never attempted). Inspect the dangling commit with 'git -C $vault cat-file -p $dangling_sha', then fetch origin, merge in a scratch worktree, re-squash, and push manually if the content should be kept. Never force-push."
+      ;;
+    uncommitted-worktree)
+      hint="The agent exited with uncommitted or unintegrated changes in the distill worktree, so the wrapper could not prove a distill commit landed. Inspect the dangling worktree HEAD with 'git -C $vault cat-file -p $dangling_sha' and the forensic log; uncommitted copied files may need to be re-copied from the shared vault checkout."
+      ;;
     divergent-history)
       hint="origin/$DEFAULT_BRANCH and local $DEFAULT_BRANCH have diverged — typically because someone (you or a teammate) pushed to origin from another clone before this distill ran. Less commonly, someone force-pushed there. Inspect with 'git -C $vault log origin/$DEFAULT_BRANCH..$DEFAULT_BRANCH' (your local commits not on origin) and 'git -C $vault log $DEFAULT_BRANCH..origin/$DEFAULT_BRANCH' (origin commits not local), then resolve by pulling-and-merging or by inspecting the divergence and choosing the right recovery (revert, manual merge, etc.). Distill content is recoverable from 'git -C $vault reflog' for ~90 days."
       ;;
@@ -573,9 +843,14 @@ salvage() {
       ;;
   esac
 
+  if [ -n "$dangling_sha" ]; then
+    hint="$hint Dangling commit: $dangling_sha."
+  fi
+
   # Write the outcome BEFORE any worktree-removal step. Pins the
   # function-level invariant noted above.
   write_outcome "failed:$reason" "$hint"
+  append_failure_surface "failed:$reason"
 
   # Verify HEAD is on default. Per V3, the salvage path NEVER moves
   # HEAD on the user's behalf — if the user manually checked out a
@@ -781,84 +1056,53 @@ validate_commit_count() {
   return 0
 }
 
-# detect_local_only <vault> <default_branch>
+# detect_local_only <worktree> <default_branch> <distill_sha>
 #
-# Determines whether the vault has commits on `<default_branch>` that
-# haven't reached `origin/<default_branch>`. Distinguishes legitimate
-# fast-forward state (local ahead of remote, remote is ancestor of
-# local — the agent didn't push but origin's history is intact) from
-# divergent state (remote is NOT an ancestor of local — origin and
-# local share no linear ancestry, e.g. because a teammate pushed from
-# another clone or, less commonly, someone force-pushed origin).
-#
-# Per the spec at "Push behavior: never force":
-#   "Spec the prohibition in the prompt; the wrapper post-validates by
-#    checking that origin/<default> only fast-forwarded (its tip is an
-#    ancestor of the new tip after push)."
-#
-# Equality-check (the pre-fix behavior) couldn't tell those two states
-# apart — in either case local != remote post-agent. The prompt's
-# prohibition was the only enforcement of the no-force-push invariant
-# (a soft control). This helper now adds the wrapper-side hard control
-# the spec requires (SEC-A-1).
+# Legacy helper name retained for the wrapper's dispatch table, but the
+# integration contract is now origin-first: when origin exists, success is
+# not "local fast-forward pending"; success is exactly that
+# `origin/<default_branch>` contains the squash commit the agent produced
+# in the worktree. The shared vault checkout is intentionally irrelevant
+# here — the vault's own sync brings it forward after the push.
 #
 # Return codes:
-#   0 — local-only (`merged-local` outcome): origin configured AND
-#       (no remote-tracking ref yet OR remote is ancestor of local).
-#       Either case is legitimate “distilled but not pushed” state.
-#   1 — in sync OR no origin configured: proceed to `merged-content`.
-#   2 — divergent histories (`failed:divergent-history` outcome):
-#       remote is NOT an ancestor of local. The wrapper surfaces this
-#       as a failure because the agent's safe-recovery flow
-#       (pull --no-rebase + push) did not run or did not converge,
-#       and the user must inspect/resolve before the next distill.
-#       The naming is neutral on cause: a benign third-party push
-#       from another clone is the common case, force-push the rare
-#       one (and SEC-1/CORR-2 round-2 review elevated this to a
-#       cross-reviewer-consensus rename from `force-push-detected`).
+#   0 — origin is configured AND `origin/<default>` contains <distill_sha>
+#       (verified after a fresh fetch). This is `merged-content`.
+#   1 — no origin configured. Caller uses the legacy local integration path
+#       and may classify a landed commit as `merged-local`.
+#   2 — origin is configured but does NOT contain <distill_sha>. The agent
+#       either never pushed or exhausted its non-fast-forward retries; caller
+#       classifies `failed:push-not-landed`.
+#   3 — verification itself failed (fetch failed or the remote-tracking ref
+#       is unavailable). Caller also classifies `failed:push-not-landed`
+#       because success cannot be proven; the forensic log carries the
+#       underlying git diagnostic.
 detect_local_only() {
-  local vault="$1"
+  local worktree="$1"
   local default="$2"
-  # No origin configured at all → push was never expected; not local-only.
-  if ! git -C "$vault" remote get-url origin >/dev/null 2>&1; then
+  local distill_sha="$3"
+
+  if ! git -C "$worktree" remote get-url origin >/dev/null 2>&1; then
     return 1
   fi
-  local local_sha remote_sha
-  local_sha="$(git -C "$vault" rev-parse "$default" 2>/dev/null || true)"
-  remote_sha="$(git -C "$vault" rev-parse "origin/$default" 2>/dev/null || true)"
-  # Origin configured but no remote-tracking ref yet (e.g. never fetched)
-  # → treat as local-only because origin is the user's intent and the
-  # agent's push didn't materialise.
+  if [ -z "$distill_sha" ]; then
+    log_error "detect_local_only: empty distill sha; cannot verify origin/$default integration"
+    return 3
+  fi
+  if ! git -C "$worktree" fetch origin "$default" >/dev/null 2>&1; then
+    log_error "detect_local_only: git fetch origin $default failed in worktree; cannot verify whether origin contains distill commit $distill_sha"
+    return 3
+  fi
+  local remote_sha
+  remote_sha="$(git -C "$worktree" rev-parse "origin/$default" 2>/dev/null || true)"
   if [ -z "$remote_sha" ]; then
-    log_error "detect_local_only: origin configured but origin/$default unreachable; treating as merged-local"
+    log_error "detect_local_only: origin/$default unavailable after fetch; cannot verify distill commit $distill_sha"
+    return 3
+  fi
+  if git -C "$worktree" merge-base --is-ancestor "$distill_sha" "origin/$default"; then
     return 0
   fi
-  if [ -z "$local_sha" ]; then
-    # Default branch doesn't exist locally — unexpected; surface as
-    # not-local-only and let the markers / commit-count validators
-    # decide the outcome.
-    return 1
-  fi
-  if [ "$local_sha" = "$remote_sha" ]; then
-    # In sync — push happened (or nothing changed). Not local-only.
-    return 1
-  fi
-  # Local differs from remote. Ancestry decides whether the divergence
-  # is legitimate (fast-forward pending) or non-linear (`divergent-history`).
-  if git -C "$vault" merge-base --is-ancestor "$remote_sha" "$local_sha"; then
-    # Remote is ancestor of local — fast-forward pending. Either the
-    # agent didn't push, or the push failed and the agent fell back
-    # to local-only. Legitimate `merged-local`.
-    return 0
-  fi
-  # Remote is NOT an ancestor of local — origin and local share no
-  # linear ancestry. The common case is a teammate (or the user from
-  # another clone) pushing to origin while this distill ran; the rare
-  # case is a force-push that rewrote origin's history. Either way
-  # the agent's safe-recovery path (pull --no-rebase + push) did not
-  # converge, so the wrapper surfaces a `divergent-history` failure
-  # for the user to inspect and resolve.
-  log_error "detect_local_only: origin/$default at $remote_sha is not an ancestor of local $default at $local_sha (divergent histories)"
+  log_error "detect_local_only: origin/$default at $remote_sha does not contain distill commit $distill_sha"
   return 2
 }
 
@@ -874,9 +1118,78 @@ detect_local_only() {
 # remove` errors on a missing path; we discard the error).
 cleanup() {
   local rc=$?
+  # Ownership gate (N4): in mode B the run-state names the wrapper that owns
+  # the run. When it names someone else, this process is a losing duplicate
+  # (or a replay) and every destructive step below would hit the OWNER's
+  # workspace. Decide once, here, before anything else runs.
+  if [ "$DISTILL_MODE" = "B" ] && [ -f "${DISTILL_STATE_FILE:-}" ]; then
+    local owner_pid=""
+    local owner_node="${REAL_NODE:-}"
+    if [ -z "$owner_node" ]; then
+      owner_node="$(command -v node || true)"
+    fi
+    if [ -n "$owner_node" ]; then
+      owner_pid="$("$owner_node" -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(String(s.wrapperPid || "")); } catch { /* unreadable: no proof of ownership either way */ }' "$DISTILL_STATE_FILE" 2>/dev/null || true)"
+    fi
+    if [ -n "$owner_pid" ] && [ "$owner_pid" != "$$" ]; then
+      FOREIGN_RUN=1
+    elif [ -z "$owner_pid" ] && [ ! -e "${WORKTREE:-}/.napkin/distill/meta.json" ]; then
+      # F4 (round-2 adversarial): ownership could not be established (no
+      # node, unreadable record) and no meta.json proves this wrapper built
+      # anything. Fail CLOSED — delete nothing. A leaked worktree is
+      # recoverable by the sweep; deleting another run's live one is not.
+      FOREIGN_RUN=1
+    fi
+  fi
+  # Record terminal state before any removal step. If removal fails, the
+  # sweep can still prove this wrapper finished instead of relying on pid
+  # liveness alone.
+  if [ "$FOREIGN_RUN" -eq 0 ]; then
+    mark_meta_finished
+  fi
+  # Run-state terminal transition (#173, mode B only): mirror the terminal
+  # signal into the run-state file so the sweep can reclaim crashed builds
+  # and garbage-collect terminal records. Best-effort — the outcome sidecar
+  # and meta.finishedAt remain the primary terminal signals, and a missing
+  # write is covered by the sweep's dead-pid recovery.
+  if [ "$FOREIGN_RUN" -eq 0 ] && [ -n "${DISTILL_STATE_FILE:-}" ] && [ -f "$DISTILL_STATE_FILE" ] && [ -f "$HELPER_SCRIPT" ]; then
+    local term_node="${NAPKIN_DISTILL_NODE:-}"
+    if [ -z "$term_node" ] || ! "$term_node" --version >/dev/null 2>&1; then
+      term_node="$(command -v node || true)"
+    fi
+    if [ -n "$term_node" ]; then
+      local outcome_class=""
+      if [ -f "$OUTCOME_PATH" ]; then
+        outcome_class="$(head -n 1 "$OUTCOME_PATH" 2>/dev/null || true)"
+      fi
+      local new_state="finished"
+      case "$outcome_class" in
+        failed:*|"") new_state="failed" ;;
+        *) new_state="finished" ;;
+      esac
+      "$term_node" "$HELPER_SCRIPT" --transition "$DISTILL_STATE_FILE" "$new_state" "$outcome_class" >/dev/null 2>&1 || true
+    fi
+  fi
+  # Foreign run (N4): we lost the lock or the request already left
+  # `queued`. Touch NOTHING — not the worktree, not the branch, not the
+  # state (already skipped above by the same flag), not the parent dir.
+  if [ "$FOREIGN_RUN" -eq 1 ]; then
+    exit "$rc"
+  fi
   # cd out of the worktree before removing it, otherwise git refuses.
-  cd "$VAULT" 2>/dev/null || cd /
-  if [ -d "$WORKTREE" ]; then
+  # `${VAULT:-/}` because mode B may reach the trap before the build
+  # populated VAULT (N2).
+  cd "${VAULT:-/}" 2>/dev/null || cd /
+  # An ops run has no worktree and no branch (#179 review F10): its scratch
+  # is a plain directory, removed below; no git runs here for it. PIPELINE
+  # arrives with --emit-env, so a mode-B run that fails before the build
+  # finished still runs the worktree teardown below; on a scratch path it
+  # is a no-op (no registration, no branch) — #179 round-2 R5.
+  local is_ops=0
+  if [ "${PIPELINE:-worktree}" = "ops" ]; then
+    is_ops=1
+  fi
+  if [ "$is_ops" -eq 0 ] && [ -n "${VAULT:-}" ] && [ -n "${WORKTREE:-}" ] && [ -d "$WORKTREE" ]; then
     git -C "$VAULT" worktree remove --force "$WORKTREE" 2>/dev/null || true
   fi
   # In production this fires on every exit because the gitignored
@@ -889,18 +1202,26 @@ cleanup() {
   # path (SEC-A-2 defense-in-depth). Pass EXPECTED_CACHE_ROOT so
   # safe_rm_worktree's descendant check (SEC-2 / CORR-3) verifies the
   # worktree is under the cache root.
-  if [ -d "$WORKTREE" ]; then
-    safe_rm_worktree "$WORKTREE" "$EXPECTED_CACHE_ROOT" || true
+  # An ops run blocked on a conflict keeps its scratch for --continue
+  # (#179 review A2); the sweep reclaims it after the kept window.
+  if [ -n "${WORKTREE:-}" ] && [ -d "$WORKTREE" ] && [ "${OPS_KEEP_SCRATCH:-0}" != "1" ]; then
+    safe_rm_worktree "$WORKTREE" "${EXPECTED_CACHE_ROOT:-}" || true
   fi
-  # Prune in case the worktree entry is stale but the dir is gone.
-  git -C "$VAULT" worktree prune 2>/dev/null || true
-  # -D (force) because the distill branch is never marked "merged" (we use
-  # squash merge on main, which leaves the branch dangling).
-  git -C "$VAULT" branch -D "$BRANCH" 2>/dev/null || true
+  if [ "$is_ops" -eq 0 ] && [ -n "${VAULT:-}" ]; then
+    # Prune in case the worktree entry is stale but the dir is gone.
+    git -C "$VAULT" worktree prune 2>/dev/null || true
+    # -D (force) because the distill branch is never marked "merged" (we
+    # use squash merge on main, which leaves the branch dangling).
+    if [ -n "${BRANCH:-}" ]; then
+      git -C "$VAULT" branch -D "$BRANCH" 2>/dev/null || true
+    fi
+  fi
   # Best-effort rmdir of the parent vault-hash dir — succeeds when this
   # was the last distill for the vault. ENOTEMPTY (other concurrent
   # distills) and ENOENT (race) are both expected and benign.
-  rmdir "$(dirname "$WORKTREE")" 2>/dev/null || true
+  if [ -n "${WORKTREE:-}" ]; then
+    rmdir "$(dirname "$WORKTREE")" 2>/dev/null || true
+  fi
   # The pre-distill conflict snapshot is a plain variable — nothing to
   # clean up on exit (the old mktemp-backed marker snapshot file is gone;
   # issue #95 simplification).
@@ -918,6 +1239,132 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+
+# --- Mode B: build, then populate the shared variables (issue #173) ---------
+#
+# Runs AFTER the trap above on purpose: the helper can die at any point
+# inside `git worktree add` or the session fork, and the trap's
+# worktree/branch teardown is the only thing that reclaims the debris.
+# WORKTREE and BRANCH are already set (derived from the state-file name
+# and the cache root at the top of this file), so the trap is meaningful
+# even before the helper says a word.
+if [ "$DISTILL_MODE" = "B" ]; then
+  if [ ! -f "$DISTILL_STATE_FILE" ]; then
+    mode_b_fail "workspace-build" "run-state file missing or unreadable at $DISTILL_STATE_FILE"
+  fi
+  # Resolve the node runtime for the helper: prefer the very binary pi
+  # itself runs on (handed down as NAPKIN_DISTILL_NODE — version-manager
+  # and stripped-PATH proof), fall back to PATH lookup.
+  NODE_BIN="${NAPKIN_DISTILL_NODE:-}"
+  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
+    NODE_BIN="$(command -v node || true)"
+  fi
+  if [ -z "$NODE_BIN" ] || ! "$NODE_BIN" --version >/dev/null 2>&1; then
+    mode_b_fail "workspace-build" "no runnable node runtime for the build helper (NAPKIN_DISTILL_NODE='${NAPKIN_DISTILL_NODE:-}')"
+  fi
+  if [ ! -f "$HELPER_SCRIPT" ]; then
+    mode_b_fail "workspace-build" "build helper not found at $HELPER_SCRIPT (broken installation?)"
+  fi
+  # The helper writes meta.json with this shell's pid as the run's liveness
+  # token — one continuous owner from build through agent phase.
+  export NAPKIN_DISTILL_WRAPPER_PID=$$
+  # Hold the wrapper's own stdout/stderr out of the way: pi spawned us with
+  # stdio=ignore, and the helper's diagnostics belong in the forensic log
+  # the helper writes, not on a discarded fd.
+  # Snapshot of the outcome directory BEFORE the helper runs, so the
+  # fallback below can tell "the helper reported its own failure" from
+  # "the helper died without saying anything" (N3).
+  # Count, don't regex: a glob keeps `$BRANCH_SHORT` expanded (an earlier
+  # revision single-quoted the pattern, so it searched for the literal text
+  # and always matched nothing — which made this fallback fire on top of the
+  # helper's own report, producing two outcomes for one failure).
+  _outcome_count_before="$(find "$ERROR_DIR" -maxdepth 1 -name "*-$BRANCH_SHORT.outcome" -print 2>/dev/null | wc -l | tr -d ' ')"
+  "$NODE_BIN" "$HELPER_SCRIPT" "$DISTILL_STATE_FILE"
+  helper_rc=$?
+  if [ "$helper_rc" -eq 75 ]; then
+    # NOT_OWNER_EXIT: another builder owns this request. Stay completely
+    # silent — no outcome, no ledger line, no state transition, no cleanup
+    # of the owner's workspace (N4).
+    FOREIGN_RUN=1
+    exit 75
+  fi
+  if [ "$helper_rc" -ne 0 ]; then
+    # Did the helper report a failure of its own? If not — SIGKILL/OOM
+    # during `git worktree add`, a crash before its first forensic write —
+    # nothing else will ever tell the user or the ledger (N3). Write the
+    # same artifacts a helper failure writes, then let the trap reclaim
+    # what a mid-build death left behind.
+    _outcome_count_after="$(find "$ERROR_DIR" -maxdepth 1 -name "*-$BRANCH_SHORT.outcome" -print 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$_outcome_count_after" = "$_outcome_count_before" ]; then
+      mode_b_fail "workspace-build" "the build helper exited with status $helper_rc without writing an outcome (killed, out of memory, or crashed before its first forensic write)"
+    fi
+    exit "$helper_rc"
+  fi
+  # Populate the same variables mode A reads positionally. The helper
+  # (owner of the run-state schema) emits shell-quoted assignments; eval
+  # is safe here because both sides of the channel are this package.
+  env_dump="$("$NODE_BIN" "$HELPER_SCRIPT" --emit-env "$DISTILL_STATE_FILE")" || env_dump=""
+  if [ -z "$env_dump" ]; then
+    # WORKTREE/BRANCH are set, so the trap tears down whatever the build
+    # managed to create before this point.
+    mode_b_fail "workspace-build" "build helper produced no environment (state file unreadable or build incomplete)"
+  fi
+  eval "$env_dump"
+
+  # Cross-checks against the values this shell derived from its own
+  # positional arguments. The helper validated the record it read; this
+  # validates that the record describes THIS run, so a swapped or
+  # tampered state file cannot point the wrapper at another worktree
+  # (review round-1 adversarial finding: emit-env trusted the file).
+  _derived_suffix="${DISTILL_STATE_FILE##*/}"
+  _derived_suffix="${_derived_suffix%.request.json}"
+  if [ "$BRANCH" != "distill/${_derived_suffix}" ]; then
+    log_error "mode B cross-check failed: state file branch '$BRANCH' does not match its name 'distill/${_derived_suffix}'"
+    write_outcome "failed:workspace-build" "The run-state record does not describe the run this wrapper was started for; refusing to continue."
+    exit 1
+  fi
+  # Compare against the POSITIONAL cache root, not the emitted copy: the
+  # emitted one comes from the same record as the worktree, so checking the
+  # record against itself would be circular (N6).
+  if [ "$EXPECTED_CACHE_ROOT" != "$MODE_B_CACHE_ROOT" ]; then
+    log_error "mode B cross-check failed: record cache root '$EXPECTED_CACHE_ROOT' is not the one pi passed '$MODE_B_CACHE_ROOT'"
+    write_outcome "failed:workspace-build" "The run-state record names a different cache root than the parent passed; refusing to continue."
+    exit 1
+  fi
+  if [ "$WORKTREE" != "$MODE_B_CACHE_ROOT/$_derived_suffix" ]; then
+    log_error "mode B cross-check failed: worktree '$WORKTREE' is not '$MODE_B_CACHE_ROOT/$_derived_suffix' (the parent's cache root)"
+    write_outcome "failed:workspace-build" "The run-state record names a worktree outside the parent's cache root; refusing to continue."
+    exit 1
+  fi
+  if [ -n "$MODE_B_VAULT" ] && [ "$VAULT" != "$MODE_B_VAULT" ]; then
+    log_error "mode B cross-check failed: record vault '$VAULT' is not the one pi passed '$MODE_B_VAULT'"
+    write_outcome "failed:workspace-build" "The run-state record names a different vault than the parent passed; refusing to continue."
+    exit 1
+  fi
+  if [ "$ERROR_DIR" != "$MODE_B_ERROR_DIR" ]; then
+    log_error "mode B cross-check failed: error dir '$ERROR_DIR' does not match the positional '$MODE_B_ERROR_DIR'"
+    write_outcome "failed:workspace-build" "The run-state record names a different error dir than the parent passed; refusing to continue."
+    exit 1
+  fi
+  # The fork must live inside the worktree the agent will run in.
+  case "$SESSION_FORK" in
+    "$WORKTREE"/*) : ;;
+    *)
+      log_error "mode B cross-check failed: session fork '$SESSION_FORK' is not inside '$WORKTREE'"
+      write_outcome "failed:workspace-build" "The run-state record names a session fork outside its worktree; refusing to continue."
+      exit 1
+      ;;
+  esac
+  # Same argument-contract validation mode A applies, now that the values
+  # exist.
+  if [ -z "$VAULT" ] || [ -z "$WORKTREE" ] || [ -z "$BRANCH" ] || \
+     [ -z "$SESSION_FORK" ] || [ -z "$PROMPT" ] || [ -z "$ERROR_DIR" ]; then
+    log_error "mode B produced an incomplete environment (missing vault/worktree/branch/sessionFork/prompt/errorDir)"
+    write_outcome "failed:workspace-build" "The build helper's environment is incomplete; refusing to run the agent."
+    exit 1
+  fi
+  validate_max_duration
+fi
 
 # --- Update meta.json's pid to OUR pid ($$) -----------------------------------
 #
@@ -957,7 +1404,10 @@ fi
 # Hard-fail with a clear diagnostic if node is missing or unrunnable
 # rather than letting the meta-missing-startSha hard-fail downstream
 # mislead the user (R13-CI-1 / R13-CC-3).
-REAL_NODE="$(command -v node || true)"
+REAL_NODE="${NAPKIN_DISTILL_NODE:-}"
+if [ -z "$REAL_NODE" ] || ! "$REAL_NODE" --version >/dev/null 2>&1; then
+  REAL_NODE="$(command -v node || true)"
+fi
 if [ -z "$REAL_NODE" ]; then
   log_error "node binary not found on wrapper PATH; required for startSha extraction. Set PATH to include node before launching pi."
   log_error "  PATH=$PATH"
@@ -988,10 +1438,380 @@ if [ "${NAPKIN_DISTILL_HALT_AFTER_META:-}" = "1" ]; then
   exit 0
 fi
 
+# --- Ops pipeline (issue #176): scratch directory + napkin land ------------
+#
+# r3 §9 Q1 (a'), Q2, Q7 (c), Q10 (a). The helper built a plain scratch
+# directory at $WORKTREE instead of a git worktree: it holds the session
+# fork, meta.json and the shim under .napkin/distill/ (which the fence
+# keeps read-only), and the child's ops file. The child resumes the
+# session at the parent's cwd (cache parity), reads the main vault, writes
+# <scratch>/ops.json and runs `napkin land`, which is the only writer of
+# the vault: commit (a) carries the main checkout's uncommitted files,
+# commit (b) the ops, and the push is the compare-and-swap.
+#
+# After the child exits the wrapper decides from the vault, not from the
+# child's word:
+#   landed   a commit with `Distill-Run: $RUN_ID` is on the default branch
+#            (`napkin land --status --run`) -> merged-content / merged-local
+#   pending  land is blocked on a conflict the child did not resolve
+#            -> failed:land-conflict (the ops file is kept in the error dir)
+#   neither  the wrapper runs the final land itself, deterministically:
+#            the child's ops file when it wrote one, else an empty op list so
+#            commit (a) still lands; `nothing to land` -> no-content.
+# An ops run never reaches the worktree code below this block.
+if [ "$PIPELINE" = "ops" ]; then
+  SCRATCH="$WORKTREE"
+  OPS_FILE="$SCRATCH/ops.json"
+  OPS_INTERNAL_DIR="$SCRATCH/.napkin/distill"
+  # napkin land derives the vault's prefix inside the repo by comparing the
+  # path it is given with git's (physical) top level, so a vault reached
+  # through a symlink (macOS /var -> /private/var, a symlinked home) gets a
+  # bogus prefix and every op misses its path. Hand it the physical path.
+  LAND_VAULT="$(cd "$VAULT" 2>/dev/null && pwd -P)" || LAND_VAULT=""
+  LAND_VAULT="${LAND_VAULT:-$VAULT}"
+  OPS_TIMEOUT_TERM_RC=124
+  OPS_TIMEOUT_KILL_RC=137
+
+  ops_fail() {
+    local reason="$1"
+    local hint="${2:-}"
+    mkdir -p "$ERROR_DIR" 2>/dev/null || true
+    if [ -f "$OPS_FILE" ] && [ ! -L "$OPS_FILE" ]; then
+      local kept="$ERROR_DIR/${TIMESTAMP}-$$-${BRANCH_SHORT}.ops.json"
+      if cp "$OPS_FILE" "$kept" 2>/dev/null; then
+        log_error "the run's ops file is kept at $kept"
+        # First, so a hint that ends in a command stays runnable as written.
+        hint="The ops file is kept at $kept.${hint:+ $hint}"
+      fi
+    fi
+    write_outcome "failed:$reason" "$hint"
+    printf '%s %s branch=%s dangling=none\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "failed:$reason" "$BRANCH" \
+      >> "$FAILURE_SURFACE_PATH" 2>/dev/null || true
+    exit 1
+  }
+
+  if [ -z "$RUN_ID" ] || [ -z "$THROUGH_ENTRY_ID" ]; then
+    log_error "ops run without a run id or a boundary entry (RUN_ID='$RUN_ID' THROUGH_ENTRY_ID='$THROUGH_ENTRY_ID')"
+    ops_fail "ops-setup" "The build helper named no run id or boundary entry; nothing was landed."
+  fi
+
+  # The napkin that lands: the dependency's CLI under pi's own node (the
+  # global napkin may predate `land`), else a PATH napkin that has it.
+  LAND_CMD=()
+  _path_napkin=""
+  if [ -n "$NAPKIN_CLI" ] && [ -f "$NAPKIN_CLI" ]; then
+    LAND_CMD=("$REAL_NODE" "$NAPKIN_CLI")
+  else
+    _path_napkin="$(command -v napkin || true)"
+    case "$_path_napkin" in
+      */.napkin/distill/bin/napkin) _path_napkin="" ;;
+    esac
+    if [ -n "$_path_napkin" ]; then
+      LAND_CMD=("$_path_napkin")
+    fi
+  fi
+  if [ "${#LAND_CMD[@]}" -eq 0 ] || ! "${LAND_CMD[@]}" land --help >/dev/null 2>&1; then
+    log_error "no napkin with 'land' is runnable (NAPKIN_CLI='$NAPKIN_CLI', PATH napkin='$_path_napkin')"
+    log_error "  PATH=$PATH"
+    ops_fail "napkin-land-missing" "No napkin with 'napkin land' was found (pi-napkin's own @cad0p/napkin dependency did not resolve)."
+  fi
+
+  # Pinned for the child and for the wrapper's own land alike: napkin land
+  # reads the boundary, the branch and the scratch from the environment,
+  # and refuses a flag that disagrees with them.
+  export NAPKIN_DISTILL_SCRATCH="$SCRATCH"
+  export NAPKIN_DISTILL_THROUGH="$THROUGH_ENTRY_ID"
+  # Whichever land is the one that commits, the child's or the wrapper's own,
+  # says which chat the notes came from. An older napkin ignores both.
+  export NAPKIN_DISTILL_CHAT="$RUN_CHAT"
+  export NAPKIN_DISTILL_CHAT_ID="$RUN_CHAT_ID"
+  export NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH"
+  # The remote too (#179 review A1): land refuses an --origin that disagrees
+  # with this, and the wrapper's own status probe reads the same remote, so
+  # a run can never land somewhere the probe does not look.
+  export NAPKIN_DISTILL_ORIGIN="origin"
+
+  # A run blocked on a conflict keeps its scratch (#179 review A2): napkin's
+  # private state names <scratch>/ops.json and <scratch>/land/conflicts/,
+  # and `--continue` needs both. The session fork is dropped (it is the
+  # bulk and nothing resumes it); the marker tells the sweep to keep the
+  # rest for OPS_KEPT_SCRATCH_DAYS days. The hint is the exact command.
+  OPS_KEEP_SCRATCH=0
+  OPS_CONFLICT_HINT=""
+  ops_keep_for_conflict() {
+    OPS_KEEP_SCRATCH=1
+    rm -f "$SESSION_FORK" 2>/dev/null || true
+    mkdir -p "$OPS_INTERNAL_DIR" 2>/dev/null || true
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$OPS_INTERNAL_DIR/kept-for-conflict" 2>/dev/null || true
+    local cmd
+    cmd="$(printf 'NAPKIN_DISTILL_SCRATCH=%q NAPKIN_DISTILL_THROUGH=%q NAPKIN_DISTILL_DEFAULT_BRANCH=%q NAPKIN_DISTILL_ORIGIN=origin' "$SCRATCH" "$THROUGH_ENTRY_ID" "$DEFAULT_BRANCH")"
+    cmd="$cmd$(printf ' %q' "${LAND_CMD[@]}")"
+    cmd="$cmd$(printf ' --vault %q land --ops %q --run %q --through %q --continue' "$LAND_VAULT" "$OPS_FILE" "$RUN_ID" "$THROUGH_ENTRY_ID")"
+    # #179 round-2 R4: promise the kept window only when the marker exists,
+    # and name what to fix by the conflict kind land reported.
+    local keep_note fix_note
+    if [ -f "$OPS_INTERNAL_DIR/kept-for-conflict" ]; then
+      keep_note="The scratch is kept at $SCRATCH for 7 days."
+    else
+      keep_note="The scratch at $SCRATCH could not be marked as kept, so the next sweep may reclaim it after an hour."
+    fi
+    if [ -d "$SCRATCH/land/conflicts" ] && [ -n "$(ls -A "$SCRATCH/land/conflicts" 2>/dev/null)" ]; then
+      fix_note="Read the sides in $SCRATCH/land/conflicts/ and write <path>.resolved there (napkin land --explain conflicts), or fix $OPS_FILE for an ops conflict."
+    else
+      fix_note="Fix the op land named in $OPS_FILE (napkin land --explain conflicts)."
+    fi
+    OPS_CONFLICT_HINT="$keep_note $fix_note Then run: $cmd"
+  }
+
+  ops_land() {
+    "${LAND_CMD[@]}" --vault "$LAND_VAULT" land "$@"
+  }
+
+  if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
+    # The shim routes the child's `napkin` to the same CLI with --vault
+    # pinned: pi runs at the parent's cwd, which need not be in the vault.
+    # It lives under .napkin/distill/, which the fence never lets the child
+    # write.
+    SHIM_DIR="$OPS_INTERNAL_DIR/bin"
+    if ! mkdir -p "$SHIM_DIR"; then
+      log_error "failed to mkdir shim dir: $SHIM_DIR"
+      ops_fail "ops-setup" "The napkin shim could not be installed."
+    fi
+    if ! {
+      printf '#!/usr/bin/env bash\n'
+      printf '# Auto-generated distill napkin shim (ops run): the vault is pinned\n'
+      printf '# and napkin land is the only writer. Removed with the scratch dir.\n'
+      printf 'exec'
+      printf ' %q' "${LAND_CMD[@]}"
+      printf ' --vault %q "$@"\n' "$LAND_VAULT"
+    } > "$SHIM_DIR/napkin" || ! chmod +x "$SHIM_DIR/napkin"; then
+      log_error "failed to write the napkin shim at $SHIM_DIR/napkin"
+      ops_fail "ops-setup" "The napkin shim could not be installed."
+    fi
+    export PATH="$SHIM_DIR:$PATH"
+  fi
+
+  # Testing hooks, same contracts as the worktree path's HALT_AFTER_SHIM
+  # and FORCE_CLEANUP below.
+  if [ "${NAPKIN_DISTILL_HALT_AFTER_SHIM:-}" = "1" ]; then
+    trap - EXIT
+    exit 0
+  fi
+  if [ "${NAPKIN_DISTILL_FORCE_CLEANUP:-}" = "1" ]; then
+    log_error "FORCE_CLEANUP hook fired post-shim-install (test hook); triggering cleanup trap"
+    exit 1
+  fi
+
+  # Local commits origin lacks (the health check's scaffold commit on a
+  # first run, or a commit the vault's own sync has not pushed yet): napkin
+  # land builds on origin's tip and carries uncommitted files only, so a
+  # local branch ahead of origin would be left diverged from the landing.
+  # The worktree pipeline merged the local branch and pushed it with the
+  # distill; the ops run pushes it first, as a plain push (the CAS). A
+  # diverged local branch is left alone: that is the owner's to resolve.
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1 && \
+     git -C "$VAULT" fetch -q origin "$DEFAULT_BRANCH" 2>/dev/null; then
+    _local_tip="$(git -C "$VAULT" rev-parse -q --verify "refs/heads/$DEFAULT_BRANCH" 2>/dev/null || true)"
+    _origin_tip="$(git -C "$VAULT" rev-parse -q --verify "refs/remotes/origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
+    if [ -n "$_local_tip" ] && [ -n "$_origin_tip" ] && \
+       [ "$_local_tip" != "$_origin_tip" ] && \
+       git -C "$VAULT" merge-base --is-ancestor "$_origin_tip" "$_local_tip" 2>/dev/null; then
+      if git -C "$VAULT" push -q origin "refs/heads/$DEFAULT_BRANCH:refs/heads/$DEFAULT_BRANCH" 2>/dev/null; then
+        # A record of what the run published before the agent ran (#179
+        # review A5): every local commit origin lacked, not only a scaffold.
+        log_warning "pushed the local $DEFAULT_BRANCH ahead of origin before the run: $(git -C "$VAULT" log --format=%h "$_origin_tip..$_local_tip" 2>/dev/null | tr '\n' ' ')"
+      else
+        log_warning "the local $DEFAULT_BRANCH is ahead of origin and could not be pushed; the landing will leave the checkout diverged"
+      fi
+    fi
+  fi
+
+  # The tip the run starts from (#179 round-2 R1): a carry-only land is
+  # recognised only on commits past it, so an earlier run's autocommit on a
+  # checkout that was behind origin can never be read as this run's.
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1; then
+    OPS_PRE_TIP="$(git -C "$VAULT" rev-parse -q --verify "refs/remotes/origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
+  else
+    OPS_PRE_TIP="$(git -C "$VAULT" rev-parse -q --verify "refs/heads/$DEFAULT_BRANCH" 2>/dev/null || true)"
+  fi
+  OPS_PRE_TIP="${OPS_PRE_TIP:-$START_SHA}"
+
+  cd "$PARENT_CWD" || ops_fail "parent-cwd-missing" "The parent session's cwd is gone: $PARENT_CWD"
+
+  AGENT_RC=0
+  if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
+    PI_BIN="${NAPKIN_DISTILL_PI_BIN:-pi}"
+    pi_args=(--session "$SESSION_FORK")
+    # #223: the fork inherited the parent's session_info entry, so a named
+    # parent's run is otherwise listed as a second copy of the interactive
+    # session. `--name` appends a new session_info entry, which is what
+    # getSessionName() resolves. Unnamed parents pass nothing.
+    if [ -n "${DISTILL_SESSION_NAME:-}" ]; then
+      pi_args+=(--name "$DISTILL_SESSION_NAME")
+    fi
+    if [ -n "$MODEL" ]; then
+      pi_args+=(--model "$MODEL")
+    fi
+    pi_args+=(-p "$PROMPT")
+    pi_stderr="$(mktemp -t napkin-distill-pi_stderr.XXXXXX)"
+    # NAPKIN_DISTILL_SCRATCH (exported above) selects the fence's ops mode;
+    # NAPKIN_DISTILL_WORKTREE is never set on an ops run. NAPKIN_DISTILL_RUN
+    # pins `--run`; NAPKIN_DISTILL_ERROR_DIR is where refusals are logged.
+    NAPKIN_DISTILL_NO_RECURSE=1 \
+      NAPKIN_DISTILL_VAULT="$VAULT" \
+      NAPKIN_DISTILL_RUN="$RUN_ID" \
+      NAPKIN_DISTILL_LABEL="$RUN_LABEL" \
+      NAPKIN_DISTILL_ERROR_DIR="$ERROR_DIR" \
+      "$TIMEOUT_BIN" --foreground -k "$TIMEOUT_KILL_GRACE_SECS" "$MAX_DURATION_SECS" \
+        "$PI_BIN" "${pi_args[@]}" > /dev/null 2> "$pi_stderr" || AGENT_RC=$?
+    if [ "$AGENT_RC" -ne 0 ]; then
+      log_error "agent subprocess exited $AGENT_RC; stderr follows:"
+      cat "$pi_stderr" >> "$ERROR_LOG" 2>/dev/null || true
+    fi
+    rm -f "$pi_stderr"
+  fi
+
+  cd "$VAULT" 2>/dev/null || cd /
+
+  ORIGIN_CONFIGURED=0
+  if git -C "$VAULT" remote get-url origin >/dev/null 2>&1; then
+    ORIGIN_CONFIGURED=1
+  fi
+  ops_landed_class() {
+    if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+      echo "merged-content"
+    else
+      echo "merged-local"
+    fi
+  }
+  ops_tip_ref() {
+    if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+      echo "refs/remotes/origin/$DEFAULT_BRANCH"
+    else
+      echo "refs/heads/$DEFAULT_BRANCH"
+    fi
+  }
+  # A carry-only land (ops that change nothing) ends at commit (a), which
+  # carries no Distill-Run trailer (#179 review F1). It is still this run's
+  # content: recognise it by its subject, which names this session's label,
+  # on the range the run could have landed: past the tip it started from
+  # (#179 round-2 R1). The fence pins --label to RUN_LABEL, so the subject
+  # names this session whichever land made it.
+  ops_carried_since_start() {
+    [ -n "$OPS_PRE_TIP" ] || return 1
+    if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+      git -C "$VAULT" fetch -q origin "$DEFAULT_BRANCH" 2>/dev/null || true
+    fi
+    local label_re
+    label_re="$(printf '%s' "$RUN_LABEL" | sed 's/[^A-Za-z0-9_-]/./g')"
+    git -C "$VAULT" log --format=%s "$OPS_PRE_TIP..$(ops_tip_ref)" 2>/dev/null \
+      | grep -Exq "autocommit: [0-9]+ files? written by session $label_re"
+  }
+  # The landing stands either way, but a checkout that did not reach the
+  # tip is silent otherwise (#179 review F4): land reports it only on the
+  # child's discarded stdout.
+  ops_check_checkout() {
+    local head tip
+    head="$(git -C "$VAULT" rev-parse -q --verify HEAD 2>/dev/null || true)"
+    tip="$(git -C "$VAULT" rev-parse -q --verify "$(ops_tip_ref)" 2>/dev/null || true)"
+    if [ -n "$tip" ] && [ "$head" != "$tip" ]; then
+      log_warning "the vault checkout is at ${head:-?}, not at the landed tip $tip; the landing stands, the checkout needs a fast-forward"
+    fi
+  }
+
+  # landed | pending | none | error, from land's own status for this run.
+  # stderr goes to a scratch file, never straight into $ERROR_LOG: the
+  # error log's existence is the parent's fatal-failure signal.
+  STATUS_ERR="$OPS_INTERNAL_DIR/status.err"
+  STATUS_JSON="$(ops_land --status --run "$RUN_ID" --json 2>"$STATUS_ERR")"
+  STATUS_RC=$?
+  RUN_STATE="error"
+  if [ "$STATUS_RC" -eq 0 ]; then
+    RUN_STATE="$(printf '%s' "$STATUS_JSON" | "$REAL_NODE" -e '
+      let s = "";
+      process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        try {
+          const j = JSON.parse(s);
+          if (j.previous && j.previous.run === process.argv[1]) process.stdout.write("landed");
+          else if (j.pending) process.stdout.write("pending");
+          else process.stdout.write("none");
+        } catch {
+          process.stdout.write("error");
+        }
+      });' "$RUN_ID" 2>/dev/null || echo error)"
+  fi
+
+  case "$RUN_STATE" in
+    landed)
+      if [ "$AGENT_RC" -ne 0 ]; then
+        log_warning "agent exited $AGENT_RC after its land succeeded; the landing stands"
+      fi
+      ops_check_checkout
+      write_outcome "$(ops_landed_class)"
+      exit 0
+      ;;
+    pending)
+      log_error "napkin land is blocked on a conflict for run $RUN_ID; status follows:"
+      printf '%s\n' "$STATUS_JSON" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_keep_for_conflict
+      ops_fail "land-conflict" "$OPS_CONFLICT_HINT"
+      ;;
+    none) : ;;
+    *)
+      log_error "napkin land --status failed (rc $STATUS_RC); refusing to land blind; stderr follows:"
+      cat "$STATUS_ERR" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_fail "land-status" "napkin land --status failed; see the error log."
+      ;;
+  esac
+
+  if [ "$AGENT_RC" -eq "$OPS_TIMEOUT_TERM_RC" ] || [ "$AGENT_RC" -eq "$OPS_TIMEOUT_KILL_RC" ]; then
+    log_error "agent task exceeded ${MAX_DURATION_SECS}s budget; SIGTERM/SIGKILL fired (rc $AGENT_RC)"
+    ops_fail "agent-timeout" "Nothing was landed; the session's vault writes stay in the checkout for the next land."
+  fi
+  if [ "$AGENT_RC" -ne 0 ]; then
+    ops_fail "agent-exit-nonzero" "Nothing was landed; the session's vault writes stay in the checkout for the next land."
+  fi
+
+  # The final land: deterministic, no model. An absent ops file is an
+  # empty op list, so commit (a) still carries the checkout's writes.
+  LAND_OPS="$OPS_FILE"
+  if [ ! -f "$LAND_OPS" ]; then
+    LAND_OPS="$OPS_INTERNAL_DIR/ops.empty.json"
+    if ! { mkdir -p "$OPS_INTERNAL_DIR" && printf '{"version":1,"ops":[]}\n' > "$LAND_OPS"; }; then
+      ops_fail "ops-setup" "The wrapper could not write an empty ops file."
+    fi
+  fi
+  LAND_OUT="$(ops_land --ops "$LAND_OPS" --run "$RUN_ID" --label "$RUN_LABEL" 2>&1)"
+  LAND_RC=$?
+  case "$LAND_RC" in
+    0)
+      if printf '%s\n' "$LAND_OUT" | grep -Eq '^landed [0-9a-f]{7,64}$' || ops_carried_since_start; then
+        ops_check_checkout
+        write_outcome "$(ops_landed_class)"
+      else
+        write_outcome "no-content"
+      fi
+      exit 0
+      ;;
+    13)
+      log_error "the wrapper's final napkin land is blocked on a conflict:"
+      printf '%s\n' "$LAND_OUT" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_keep_for_conflict
+      ops_fail "land-conflict" "$OPS_CONFLICT_HINT"
+      ;;
+    *)
+      log_error "the wrapper's final napkin land failed (rc $LAND_RC):"
+      printf '%s\n' "$LAND_OUT" >> "$ERROR_LOG" 2>/dev/null || true
+      ops_fail "land-error" "napkin land failed; see the error log."
+      ;;
+  esac
+fi
+
 # --- Install per-distill napkin shim that auto-routes to the worktree -------
 #
 # Pi runs at PARENT_CWD (not the worktree) to keep the system prompt's
-# `Current working directory:` line byte-identical to the parent's,
+# `<cwd>` section byte-identical to the parent's,
 # preserving prompt-cache hits across the spawn boundary. That means
 # napkin's cwd-based vault walk-up resolves to the *parent's* vault
 # (typically the same one we want, but the writes need to land in the
@@ -1165,6 +1985,12 @@ AGENT_RC=0
 if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
   PI_BIN="${NAPKIN_DISTILL_PI_BIN:-pi}"
   pi_args=(--session "$SESSION_FORK")
+  # #223: same contract as the ops spawn above — name the child
+  # `<parent>-distill` when the parent session is named, pass nothing when
+  # it is not.
+  if [ -n "${DISTILL_SESSION_NAME:-}" ]; then
+    pi_args+=(--name "$DISTILL_SESSION_NAME")
+  fi
   if [ -n "$MODEL" ]; then
     pi_args+=(--model "$MODEL")
   fi
@@ -1192,7 +2018,24 @@ if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
   #
   # TIMEOUT_BIN is detected at wrapper start (resolves to either
   # `timeout` on Linux or `gtimeout` on macOS-with-Homebrew-coreutils).
+  # NAPKIN_DISTILL_WORKTREE / NAPKIN_DISTILL_VAULT name the only two trees
+  # the child may act on (#111). The distill extension's tool_call fence
+  # reads them to decide whether a git/napkin command stays inside the
+  # distill's own worktree or the vault it distills into; without them the
+  # fence fails closed. Both are paths this wrapper already received as
+  # argv (arg 2 vault, arg 3 worktree).
+  #
+  # NAPKIN_DISTILL_DEFAULT_BRANCH / NAPKIN_DISTILL_BRANCH are the two refs
+  # the fence judges every push, fetch and vault checkout/merge against
+  # (S4): the prompt may push exactly `origin HEAD:$DEFAULT_BRANCH`, fetch
+  # exactly `origin $DEFAULT_BRANCH`, and fast-forward the vault only onto
+  # `$BRANCH`. They are argv 8 and 3, so the child never has to infer them
+  # from the prompt text; with them unset the fence refuses those shapes.
   NAPKIN_DISTILL_NO_RECURSE=1 \
+    NAPKIN_DISTILL_WORKTREE="$WORKTREE" \
+    NAPKIN_DISTILL_VAULT="$VAULT" \
+    NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+    NAPKIN_DISTILL_BRANCH="$BRANCH" \
     "$TIMEOUT_BIN" --foreground -k "$TIMEOUT_KILL_GRACE_SECS" "$MAX_DURATION_SECS" \
       "$PI_BIN" "${pi_args[@]}" > /dev/null 2> "$pi_stderr" || AGENT_RC=$?
   # Write stderr to error log on non-zero exit so post-mortem inspection
@@ -1279,31 +2122,101 @@ if [ "$AGENT_RC" -ne 0 ]; then
   exit 1
 fi
 
-# Agent exit-0 path. Run validators in order: head-on-default first
-# (cheap; fails loud on detached HEAD or wrong branch), then markers
-# (slightly more expensive scan), then commit count + local-only
-# dispatch.
+# Agent exit-0 path. The validation target depends on the integration
+# mode the prompt now owns:
+#   - origin configured  → integration must have happened in the worktree;
+#                          validate the worktree and verify that
+#                          origin/$DEFAULT_BRANCH contains the distill
+#                          squash commit. The shared checkout is never
+#                          part of the success invariant.
+#   - no origin          → preserve the legacy local squash into the
+#                          shared checkout and classify a landed commit
+#                          as merged-local.
+ORIGIN_CONFIGURED=0
+if git -C "$WORKTREE" remote get-url origin >/dev/null 2>&1; then
+  ORIGIN_CONFIGURED=1
+fi
+
+if [ "$ORIGIN_CONFIGURED" -eq 1 ]; then
+  # Conflicts the agent was supposed to resolve live in the worktree, not
+  # in the shared checkout. The worktree started clean, so there is no
+  # meaningful pre-existing-conflict snapshot here; any unresolved index
+  # entry is agent-induced.
+  validate_no_unresolved_conflicts "$WORKTREE" ""
+  MARKER_RC=$?
+  if [ "$MARKER_RC" -eq 1 ] || [ "$MARKER_RC" -eq 2 ]; then
+    record_dangling_sha
+    salvage "$VAULT" "$WORKTREE" "$BRANCH" "markers-after-agent-exit"
+    exit 1
+  fi
+  if [ "$MARKER_RC" -eq 3 ]; then
+    record_dangling_sha
+    salvage "$VAULT" "$WORKTREE" "$BRANCH" "internal-validator-error"
+    exit 1
+  fi
+
+  DISTILL_SHA="$(git -C "$WORKTREE" rev-parse HEAD 2>/dev/null || true)"
+  if [ -z "$DISTILL_SHA" ]; then
+    log_error "could not resolve worktree HEAD after agent exit"
+    record_dangling_sha
+    salvage "$VAULT" "$WORKTREE" "$BRANCH" "internal-validator-error"
+    exit 1
+  fi
+
+  # Exclude the wrapper's own runtime directory. .napkin/distill/ holds
+  # meta.json, the forked session and the napkin shim; it is gitignored in
+  # production through the managed block, but tests and damaged vaults can
+  # lack that rule. Infrastructure files must never count as unintegrated
+  # session content.
+  WORKTREE_STATUS="$(git -C "$WORKTREE" status --porcelain=v1 --untracked-files=all -- . ":(exclude).napkin/distill/" 2>/dev/null || true)"
+
+  # Genuine no-op: the agent produced no commit and left no copied session
+  # writes or note edits behind. Classify before looking at origin because
+  # origin may have moved independently while the no-op distill ran.
+  if [ "$DISTILL_SHA" = "$START_SHA" ] && [ -z "$WORKTREE_STATUS" ]; then
+    write_outcome "no-content"
+    exit 0
+  fi
+
+  # Copied session writes and distill notes must be inside the squash
+  # commit. Anything dirty after agent exit means the agent stopped half-way
+  # (for example it skipped integration because it misread the pre-copied
+  # files as someone else's work). Never classify that as success.
+  if [ -n "$WORKTREE_STATUS" ]; then
+    log_error "worktree is dirty after agent exit; copied session writes or distill edits were not integrated"
+    record_dangling_sha
+    salvage "$VAULT" "$WORKTREE" "$BRANCH" "uncommitted-worktree"
+    exit 1
+  fi
+
+  # detect_local_only's updated rc contract (the legacy name is retained):
+  #   0 — origin/$DEFAULT_BRANCH contains DISTILL_SHA
+  #   1 — no origin configured (not expected inside this arm)
+  #   2 — origin does not contain DISTILL_SHA
+  #   3 — verification failed (fetch/ref failure)
+  detect_local_only "$WORKTREE" "$DEFAULT_BRANCH" "$DISTILL_SHA"
+  ORIGIN_RC=$?
+  if [ "$ORIGIN_RC" -eq 0 ]; then
+    write_outcome "merged-content"
+    exit 0
+  fi
+
+  log_error "origin integration validation failed (rc $ORIGIN_RC): distill commit $DISTILL_SHA is not proven on origin/$DEFAULT_BRANCH"
+  record_dangling_sha
+  salvage "$VAULT" "$WORKTREE" "$BRANCH" "push-not-landed"
+  exit 1
+fi
+
+# No-origin fallback: preserve the pre-origin-integration local behavior.
+# The agent is explicitly permitted to checkout and squash inside the
+# shared checkout in exactly this case, so HEAD/content validation still
+# applies to $VAULT.
 if ! validate_head_on_default "$VAULT" "$DEFAULT_BRANCH"; then
   record_dangling_sha
   salvage "$VAULT" "$WORKTREE" "$BRANCH" "head-not-on-default"
   exit 1
 fi
 
-# Conflict validation (CORR-A-1, SEC-A-7, CORR-1, CORR-1 R3 / SEC-1 R3).
-# Three rc paths (plus rc 3 for validator failure):
-#   0 → no unresolved conflicts post-distill, pass
-#   1 → NEW conflict paths (agent-induced) → markers-after-agent-exit
-#   2 → only pre-existing conflict paths → pre-existing-markers (NOT
-#       agent-induced; user must resolve the merge manually before next
-#       distill)
-#   3 → git ls-files failed; validator could not scan →
-#       internal-validator-error (graceful degradation; do NOT
-#       blame the agent for state nobody observed — CORR-1 R3 /
-#       SEC-1 R3)
-#
-# Pass the pre-distill snapshot (newline-separated conflict paths, empty
-# when none were captured) so validate_no_unresolved_conflicts can do
-# the diff.
 validate_no_unresolved_conflicts "$VAULT" "$PRE_DISTILL_CONFLICT_FILES"
 MARKER_RC=$?
 if [ "$MARKER_RC" -eq 1 ]; then
@@ -1331,59 +2244,19 @@ if [ -z "$VAULT_COMMIT_COUNT" ]; then
 fi
 
 if [ "$VAULT_COMMIT_COUNT" -eq 0 ]; then
-  # Genuine no-op — agent ran but produced nothing for main. Outcome
-  # surfaces as a `warning` notification per the locked notification
-  # severity contract.
   write_outcome "no-content"
   exit 0
 fi
 
-# CORR-2 (Phase C Round 1): design.md "Mocked-pi behaviors" #6 — agent
-# committed 2+ times to default directly (rather than to its branch +
-# squash-merge). The wrapper accepts the outcome as `merged-content`
-# (the dispatch is no-content vs has-content; the squash invariant is
-# a soft suggestion baked into the prompt, not a hard wrapper-side
-# constraint), but logs a warning so the forensic record reflects
-# that the squash didn't collapse to one commit. Keeps the design's
-# spec literally implemented.
-if [ "$VAULT_COMMIT_COUNT" -gt 1 ]; then
-  log_warning "validate_commit_count: agent landed $VAULT_COMMIT_COUNT commits on $DEFAULT_BRANCH since startSha (squash-invariant violation; expected 1). Outcome accepted as merged-content but the squash didn't collapse to a single commit."
+# Two commits are expected on a no-origin distill: (a) the session
+# autocommit and (b) the distill commit. A third commit means the agent left
+# extra history behind; the outcome is still merged-local, but log it.
+if [ "$VAULT_COMMIT_COUNT" -gt 2 ]; then
+  log_warning "validate_commit_count: agent landed $VAULT_COMMIT_COUNT commits on $DEFAULT_BRANCH since startSha (expected at most 2: session autocommit + distill). Outcome accepted as merged-local."
 fi
 
-# Run merged-local / divergent-history detection. detect_local_only returns:
-#   0 — local-only (`merged-local` outcome): origin configured AND
-#       local is ahead of remote in a fast-forwardable way.
-#   1 — in sync OR no origin configured: proceed to `merged-content`.
-#   2 — divergent histories (`failed:divergent-history` outcome):
-#       remote is NOT an ancestor of local. Either a teammate's push
-#       to origin from another clone or, more rarely, a force-push
-#       that rewrote origin's history. The agent's safe-recovery
-#       path (pull --no-rebase + push) did not converge, so the
-#       wrapper surfaces it for user inspection (SEC-A-1: spec at
-#       "Push behavior: never force" mandates wrapper-side ancestry
-#       validation; SEC-1/CORR-2 round-2 renamed the reason code
-#       from `force-push-detected` to neutral-on-cause naming).
-#
-# Capture rc explicitly because `if detect_local_only … ; then` would
-# only branch on rc=0 vs rc!=0, collapsing the rc=1 (in sync) and
-# rc=2 (divergent) cases into the same arm.
-detect_local_only "$VAULT" "$DEFAULT_BRANCH"
-LOCAL_ONLY_RC=$?
-if [ "$LOCAL_ONLY_RC" -eq 0 ]; then
-  # Origin configured but local main is ahead — agent's push didn't
-  # land. Outcome surfaces as `warning` ("distilled but not pushed").
-  write_outcome "merged-local"
-  exit 0
-fi
-if [ "$LOCAL_ONLY_RC" -eq 2 ]; then
-  log_error "detect_local_only signaled divergent histories (rc 2) — origin/$DEFAULT_BRANCH and local $DEFAULT_BRANCH share no linear ancestry; agent's pull-merge-push recovery did not converge"
-  record_dangling_sha
-  salvage "$VAULT" "$WORKTREE" "$BRANCH" "divergent-history"
-  exit 1
-fi
-
-# Happy path: vault HEAD on default, no markers, at least one commit
-# since startSha, and either (a) origin is in sync OR (b) origin not
-# configured. Surface as `info` ("Distillation complete").
-write_outcome "merged-content"
+# No origin exists, so there is nothing to push. merged-local is the
+# successful local-integration outcome for this fallback (not a degraded
+# push outcome on an origin-enabled vault).
+write_outcome "merged-local"
 exit 0

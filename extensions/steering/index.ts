@@ -2,6 +2,20 @@
 // Part of pi-napkin.
 
 import type { Plugin, PredicateShape } from "@cad0p/pi-steering";
+import {
+  noteFrontmatterValid,
+  reconstructEdit,
+  refusalReason,
+  resolveTargetPath,
+  resultingContent,
+  targetsVaultNote,
+} from "./frontmatter.ts";
+import {
+  addsSecret,
+  addsSecretReason,
+  opsRefused,
+  opsRefusedReason,
+} from "./note-gate.ts";
 import { isNapkinVault, isNapkinVaultDir } from "./predicates.ts";
 
 declare global {
@@ -13,6 +27,30 @@ declare global {
    */
   interface PiSteeringPredicates {
     isNapkinVault: PredicateShape<boolean>;
+    /**
+     * when.targetsVaultNote - the write/edit target path (resolved the way
+     * pi resolves it: "@" stripped, Unicode spaces folded, "~" expanded)
+     * lies inside a napkin vault. Registered by the napkin steering
+     * plugin. Fail-closed: an unresolvable path is the "unknown"
+     * sentinel, so the rule's onUnknown policy decides.
+     */
+    targetsVaultNote: PredicateShape<boolean>;
+    /**
+     * when.noteFrontmatterValid - the RESULTING content of the call
+     * carries no error-class frontmatter issue per napkin's validator.
+     * Registered by the napkin steering plugin.
+     */
+    noteFrontmatterValid: PredicateShape<boolean>;
+    /**
+     * when.addsSecret - the call puts a password or a key into the note
+     * that was not in it (see ./note-rules.ts).
+     */
+    addsSecret: PredicateShape<boolean>;
+    /**
+     * when.opsRefused - the call leaves a distill ops file with a secret in
+     * it, or with an op on a file agents obey.
+     */
+    opsRefused: PredicateShape<boolean>;
   }
 }
 
@@ -75,7 +113,61 @@ const napkinSteeringPlugin = {
   name: "napkin",
   predicates: {
     isNapkinVault,
+    targetsVaultNote,
+    noteFrontmatterValid,
+    addsSecret,
+    opsRefused,
   },
+  rules: [
+    {
+      name: "no-secret-in-note-write",
+      tool: "write",
+      field: "path",
+      pattern: /\.md$/i,
+      when: { targetsVaultNote: true, addsSecret: true },
+      reason: addsSecretReason,
+    },
+    {
+      name: "no-secret-in-note-edit",
+      tool: "edit",
+      field: "path",
+      pattern: /\.md$/i,
+      when: { targetsVaultNote: true, addsSecret: true },
+      reason: addsSecretReason,
+    },
+    {
+      name: "no-refused-distill-ops-write",
+      tool: "write",
+      field: "path",
+      pattern: /(?:^|\/)ops[^/]*\.json$/i,
+      when: { opsRefused: true },
+      reason: opsRefusedReason,
+    },
+    {
+      name: "no-refused-distill-ops-edit",
+      tool: "edit",
+      field: "path",
+      pattern: /(?:^|\/)ops[^/]*\.json$/i,
+      when: { opsRefused: true },
+      reason: opsRefusedReason,
+    },
+    {
+      name: "no-invalid-frontmatter-write",
+      tool: "write",
+      field: "path",
+      pattern: /\.md$/i,
+      when: { targetsVaultNote: true, not: { noteFrontmatterValid: true } },
+      reason: refusalReason,
+    },
+    {
+      name: "no-invalid-frontmatter-edit",
+      tool: "edit",
+      field: "path",
+      pattern: /\.md$/i,
+      when: { targetsVaultNote: true, not: { noteFrontmatterValid: true } },
+      reason: refusalReason,
+    },
+  ],
   exemptions: [
     { rule: "no-main-commit", when: { isNapkinVault: true } },
     { rule: "no-main-commit-github", when: { isNapkinVault: true } },
@@ -87,4 +179,14 @@ export default napkinSteeringPlugin;
 // Named re-exports for consumers that want to pick pieces (e.g. a
 // test harness constructing a minimal config that uses only the
 // predicate without the shipped exemptions).
-export { isNapkinVault, isNapkinVaultDir, napkinSteeringPlugin };
+export {
+  isNapkinVault,
+  isNapkinVaultDir,
+  napkinSteeringPlugin,
+  noteFrontmatterValid,
+  reconstructEdit,
+  refusalReason,
+  resolveTargetPath,
+  resultingContent,
+  targetsVaultNote,
+};

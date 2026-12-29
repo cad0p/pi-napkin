@@ -26,8 +26,8 @@
  *   2. A build with `cwd: worktreePath` differs from `cwd: parentCwd`
  *      (control: proves the cwd parameter actually affects the output,
  *      so assertion #1 is meaningful and not a tautology).
- *   3. The diff between #1 and #2 is exactly the `Current working
- *      directory:` line — no other surprise drift from the cwd change.
+ *   3. The diff between #1 and #2 is exactly the `<cwd>` section —
+ *      no other surprise drift from the cwd change.
  *
  * Plus a version-pin: the test verifies pi still exposes
  * `buildSystemPrompt` at the expected path. Mirrors the
@@ -56,6 +56,11 @@ const PI_SYSTEM_PROMPT_PATH = path.join(
   "system-prompt.js",
 );
 
+// Pi renders the cwd as its own `<cwd>` section. `[^<]*` matches the
+// path without crossing into the closing tag.
+const stripCwdSection = (s: string): string =>
+  s.replace(/<cwd>\n[^<]*\n<\/cwd>/, "<cwd></cwd>");
+
 describe("pi system-prompt version pin (POST-R6-CACHE / R7-PERF-1)", () => {
   test("pi-coding-agent still exposes system-prompt.js at the expected path", () => {
     expect(fs.existsSync(PI_SYSTEM_PROMPT_PATH)).toBe(true);
@@ -66,14 +71,14 @@ describe("pi system-prompt version pin (POST-R6-CACHE / R7-PERF-1)", () => {
     expect(src).toContain("buildSystemPrompt");
   });
 
-  test("system-prompt.js still appends `Current working directory:` (cwd is the cache-parity invariant)", () => {
+  test("system-prompt.js still renders the cwd as a `cwd` section (cwd is the cache-parity invariant)", () => {
     const src = fs.readFileSync(PI_SYSTEM_PROMPT_PATH, "utf-8");
-    // The whole POST-R6-CACHE fix hinges on this line being the only
-    // cwd-derived content in the system prompt. If pi upstream changes
-    // the wording or moves the cwd into a different position, the
-    // byte-equality check below stays valid (same inputs → same output)
-    // but we want a loud signal that the assumption needs re-reading.
-    expect(src).toContain("Current working directory:");
+    // The whole POST-R6-CACHE fix hinges on this section being the only
+    // cwd-derived content in the system prompt. If pi upstream renames
+    // or moves the cwd, the byte-equality check below stays valid (same
+    // inputs → same output) but we want a loud signal that the
+    // assumption needs re-reading.
+    expect(src).toContain("promptSections.cwd =");
   });
 });
 
@@ -140,7 +145,7 @@ describe("system-prompt cache parity (POST-R6-CACHE / R7-PERF-1)", () => {
     expect(worktreeBuild).not.toBe(parentBuild);
   });
 
-  test("only the `Current working directory:` line differs between parentCwd and worktreePath builds", async () => {
+  test("only the `<cwd>` section differs between parentCwd and worktreePath builds", async () => {
     // Defensive: confirm cwd is the ONLY cwd-derived content in the
     // prompt. If pi upstream adds another cwd-dependent line (e.g. a
     // skills section that walks `<cwd>/.pi/skills/`), this test would
@@ -160,13 +165,10 @@ describe("system-prompt cache parity (POST-R6-CACHE / R7-PERF-1)", () => {
       skills: [],
     });
 
-    // Both prompts should end with `Current working directory: <cwd>`.
-    // Strip that final line from each and assert the remainders match.
-    const stripCwdLine = (s: string): string =>
-      s.replace(/\nCurrent working directory: [^\n]*$/, "");
-
-    const parentStripped = stripCwdLine(parentBuild);
-    const worktreeStripped = stripCwdLine(worktreeBuild);
+    // Both prompts carry a `<cwd>` section. Strip it from each and
+    // assert the remainders match.
+    const parentStripped = stripCwdSection(parentBuild);
+    const worktreeStripped = stripCwdSection(worktreeBuild);
 
     expect(worktreeStripped).toBe(parentStripped);
   });
@@ -187,7 +189,7 @@ describe("system-prompt cache parity (POST-R6-CACHE / R7-PERF-1)", () => {
     // pi normalises Windows backslashes to forward slashes; on POSIX
     // platforms the cwd string is unchanged.
     const expected = parentCwd.replace(/\\/g, "/");
-    expect(parentBuild).toContain(`Current working directory: ${expected}`);
+    expect(parentBuild).toContain(`<cwd>\n${expected}\n</cwd>`);
   });
 
   test("all 8 buildSystemPrompt inputs populated: parent ⇄ distill match (R8-PERF-1)", async () => {
@@ -205,7 +207,7 @@ describe("system-prompt cache parity (POST-R6-CACHE / R7-PERF-1)", () => {
     // Realistic inputs that exercise each merge surface. Both calls use
     // exactly the same values; the only difference would come from
     // `buildSystemPrompt` itself doing something cwd-keyed beyond the
-    // last `Current working directory:` line.
+    // `<cwd>` section.
     const fullInputs = {
       cwd: parentCwd,
       customPrompt: undefined as string | undefined,
@@ -233,7 +235,7 @@ describe("system-prompt cache parity (POST-R6-CACHE / R7-PERF-1)", () => {
     expect(distillBuild).toBe(parentBuild);
   });
 
-  test("all 8 inputs populated: cwd-only difference → only `Current working directory:` line differs (R8-PERF-1)", async () => {
+  test("all 8 inputs populated: cwd-only difference → only `<cwd>` section differs (R8-PERF-1)", async () => {
     // Stronger version of the existing "only cwd line differs" test:
     // populates all 8 inputs (not just cwd + empty arrays) and checks
     // the cwd-line-stripped remainders are byte-identical. This catches
@@ -270,8 +272,6 @@ describe("system-prompt cache parity (POST-R6-CACHE / R7-PERF-1)", () => {
 
     expect(worktreeBuild).not.toBe(parentBuild);
 
-    const stripCwdLine = (s: string): string =>
-      s.replace(/\nCurrent working directory: [^\n]*$/, "");
-    expect(stripCwdLine(worktreeBuild)).toBe(stripCwdLine(parentBuild));
+    expect(stripCwdSection(worktreeBuild)).toBe(stripCwdSection(parentBuild));
   });
 });

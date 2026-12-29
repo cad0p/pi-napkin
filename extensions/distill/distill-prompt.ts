@@ -26,6 +26,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  describePreviousBoundary,
+  fill,
+  type PreviousDistill,
+  promptFor,
+} from "../../shared/distill/prompt.ts";
+
+export {
+  BOUNDARY_ANCHOR_MAX_CHARS,
+  type BoundaryAnchorInput,
+  describePreviousBoundary,
+  sanitizeAnchor,
+} from "../../shared/distill/prompt.ts";
 
 const _here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -186,16 +199,7 @@ export function buildDistillPromptFromFile(
     ["{{defaultBranch}}", inputs.defaultBranch],
   ];
 
-  let result = template;
-  for (const [placeholder, value] of substitutions) {
-    // String#replaceAll on each placeholder; values are not regex-special
-    // because they're filesystem paths or branch names. Even if a path
-    // contained a `$` or `\`, replaceAll on a literal string (not regex)
-    // is escape-safe.
-    result = result.replaceAll(placeholder, value);
-  }
-
-  return result;
+  return fill(template, substitutions);
 }
 
 /**
@@ -209,4 +213,101 @@ export function buildDistillPromptFromFile(
  */
 export function buildDistillPrompt(inputs: DistillPromptInputs): string {
   return buildDistillPromptFromFile(DISTILL_PROMPT_PATH, inputs);
+}
+
+/** Absolute path to the ops-pipeline prompt markdown (issue #176). */
+export const DISTILL_OPS_PROMPT_PATH: string = path.join(
+  _here,
+  "distill-prompt-ops.md",
+);
+
+/**
+ * Inputs to {@link buildDistillOpsPrompt}. The ops child writes one ops
+ * file in its scratch directory and lands it with `napkin land`; it never
+ * names a worktree, a branch or a git command (r3 §9 Q1 a', Q2, Q7 c).
+ */
+export interface DistillOpsPromptInputs {
+  /** The run's scratch directory (`NAPKIN_DISTILL_SCRATCH`). */
+  scratchPath: string;
+  /** The main vault the run reads and `napkin land` writes. */
+  vaultPath: string;
+  /** The run id `napkin land --run` takes (the `Distill-Run` trailer). */
+  runId: string;
+  /** The boundary entry the run distills through (`Distill-Through`). */
+  throughEntryId: string;
+  /** The session label commit (a)'s subject names (`--label`). */
+  runLabel: string;
+  /**
+   * The previous landed distill of this session's branch, when one exists.
+   * `anchor` is how the child can find that boundary in the conversation it
+   * can see (issue #195): pi does not render entry ids into the model's
+   * context, so the id alone names a point the model cannot locate.
+   */
+  previous?: PreviousDistill;
+}
+
+const REQUIRED_OPS_PLACEHOLDERS = [
+  "{{vaultPath}}",
+  "{{throughEntryId}}",
+  "{{previousBoundary}}",
+  "{{scratchPath}}",
+  "{{runId}}",
+  "{{runLabel}}",
+] as const;
+
+/** Ops-pipeline counterpart of {@link buildDistillPromptFromFile}. */
+export function buildDistillOpsPromptFromFile(
+  promptPath: string,
+  inputs: DistillOpsPromptInputs,
+): string {
+  validateInput("scratchPath", inputs.scratchPath);
+  validateInput("vaultPath", inputs.vaultPath);
+  validateInput("runId", inputs.runId);
+  validateInput("throughEntryId", inputs.throughEntryId);
+  validateInput("runLabel", inputs.runLabel);
+  if (inputs.previous !== undefined) {
+    validateInput("previous.commit", inputs.previous.commit);
+    validateInput("previous.through", inputs.previous.through);
+    // `anchor.at` and `anchor.userMessage` are conversation text, not a
+    // caller-shaped path: they are sanitised in
+    // {@link describePreviousBoundary} rather than rejected here, so a
+    // session whose text carries backticks or mustache braces cannot fail
+    // a run.
+  }
+  let template: string;
+  try {
+    template = fs.readFileSync(promptPath, "utf-8");
+  } catch (err) {
+    throw new Error(
+      `buildDistillOpsPrompt: failed to read prompt template at ${promptPath}: ${(err as Error).message}`,
+    );
+  }
+  if (template.length === 0) {
+    throw new Error(
+      `buildDistillOpsPrompt: prompt template at ${promptPath} is empty`,
+    );
+  }
+  for (const placeholder of REQUIRED_OPS_PLACEHOLDERS) {
+    if (!template.includes(placeholder)) {
+      throw new Error(
+        `buildDistillOpsPrompt: prompt template at ${promptPath} is missing required placeholder '${placeholder}'`,
+      );
+    }
+  }
+  // {{previousBoundary}} first: its text is generated here and holds no
+  // placeholder, so substituting it before the rest cannot re-expand.
+  const substitutions: Array<[string, string]> = [
+    ["{{previousBoundary}}", describePreviousBoundary(inputs.previous)],
+    ["{{scratchPath}}", inputs.scratchPath],
+    ["{{vaultPath}}", inputs.vaultPath],
+    ["{{runId}}", inputs.runId],
+    ["{{runLabel}}", inputs.runLabel],
+    ["{{throughEntryId}}", inputs.throughEntryId],
+  ];
+  return fill(promptFor(template, "cli"), substitutions);
+}
+
+/** Read the shipped ops prompt and substitute its placeholders. */
+export function buildDistillOpsPrompt(inputs: DistillOpsPromptInputs): string {
+  return buildDistillOpsPromptFromFile(DISTILL_OPS_PROMPT_PATH, inputs);
 }

@@ -263,6 +263,19 @@ describe("distill-prompt.md — content invariants", () => {
     expect(template.length).toBeGreaterThan(0);
   });
 
+  test("template opens with the copy-not-yours paragraph (#111)", () => {
+    // A distill child is a full agent running on a FORK of the parent
+    // session, so it reads the parent's transcript — pending instructions,
+    // ticks and timers included — as if it were its own. Before anything
+    // else the prompt must say that the conversation is a copy it does not
+    // own and that the distill is its only task.
+    const firstParagraph = template.split("\n\n")[0];
+    expect(firstParagraph).toMatch(/copy of another live session/i);
+    expect(firstParagraph).toMatch(/do not continue it/i);
+    expect(firstParagraph).toMatch(/heartbeat, tick or timer/i);
+    expect(firstParagraph).toMatch(/only task is the distill below/i);
+  });
+
   test("template contains all 4 required placeholders", () => {
     expect(template).toContain("{{worktreePath}}");
     expect(template).toContain("{{vaultPath}}");
@@ -304,11 +317,20 @@ describe("distill-prompt.md — content invariants", () => {
     expect(template).toMatch(/--force-with-lease|NEVER use `--force`/);
   });
 
-  test("template prefers pull-merge over pull-rebase on push contention", () => {
-    // Per design.md "Pull-merge, not pull-rebase". The .md must mention
-    // pull-merge as the recovery path; "rebase" should appear only in
-    // the prohibitive context (or not at all).
-    expect(template).toMatch(/pull-merge/i);
+  test("template integrates origin in the worktree, never by pulling the shared checkout", () => {
+    // Origin-first contract: fetch + merge origin in the worktree, then push
+    // the squashed worktree HEAD. The shared checkout is brought forward by
+    // the vault sync job, never by a distill-side pull.
+    expect(template).toMatch(
+      /git -C \{\{worktreePath\}\} fetch origin \{\{defaultBranch\}\}/,
+    );
+    expect(template).toMatch(
+      /git -C \{\{worktreePath\}\} merge --no-edit origin\/\{\{defaultBranch\}\}/,
+    );
+    expect(template).toMatch(
+      /git -C \{\{worktreePath\}\} push origin HEAD:\{\{defaultBranch\}\}/,
+    );
+    expect(template).not.toMatch(/git -C \{\{vaultPath\}\} pull/);
   });
 
   test("template tells the agent not to loop indefinitely on push failure", () => {
@@ -348,7 +370,9 @@ describe("distill-prompt.md — content invariants", () => {
     expect(step7).toMatch(
       /git -C \{\{worktreePath\}\} merge --no-edit \{\{defaultBranch\}\}/,
     );
-    expect(step7).toMatch(/git -C \{\{worktreePath\}\} add \./);
+    expect(step7).toMatch(
+      /git -C \{\{worktreePath\}\} add -A -- \. ":\(exclude\)\.napkin\/distill\/"/,
+    );
     expect(step7).toMatch(/git -C \{\{worktreePath\}\} commit --no-edit/);
 
     // No bare git invocations on a line by themselves (after stripping
@@ -379,6 +403,26 @@ describe("distill-prompt.md — content invariants", () => {
     );
   });
 
+  test("step 8 builds two separate commits: session autocommit + distill", () => {
+    // Owner contract (2026-11-28): distill is also the session's autocommit
+    // path, but the two must never be squashed together — commit (a) carries
+    // only the paths this session wrote, commit (b) only the distill's edits.
+    expect(template).toContain("session-writes.json");
+    expect(template).toMatch(
+      /commit -m "autocommit: <n> files written by session <label>"/,
+    );
+    expect(template).toMatch(
+      /commit -m "distill: <one-line summary of what you captured>"/,
+    );
+    expect(template).toMatch(/reset --mixed origin\/\{\{defaultBranch\}\}/);
+    expect(template).toMatch(
+      /reset -q <autocommit> -- <paths from the manifest/,
+    );
+    expect(template).toMatch(/merge --ff-only \{\{branchName\}\}/);
+    expect(template).not.toMatch(/merge --squash/);
+    expect(template).toMatch(/two commits, always/i);
+  });
+
   test("step 7 has an explicit no-content branch that exits cleanly", () => {
     // If the agent decided nothing in the conversation merits capturing
     // (per the "Be selective" directive), running step 7's `git commit
@@ -393,8 +437,9 @@ describe("distill-prompt.md — content invariants", () => {
     const end = lines.findIndex((l, i) => i > start && /^8\. /.test(l));
     const step7 = lines.slice(start, end).join("\n");
     expect(step7).toMatch(/nothing in this conversation merits capturing/i);
-    expect(step7).toMatch(/skip steps 7-9/i);
-    expect(step7).toMatch(/exit/i);
+    expect(step7).toMatch(/skip step 8's distill commit/i);
+    // The session autocommit still lands even when nothing is distilled.
+    expect(step7).toMatch(/commit \(a\) still lands/i);
   });
 
   test("prefix scopes the vault-path prohibition to file-edit phase (CLEAN-4)", () => {
@@ -409,24 +454,25 @@ describe("distill-prompt.md — content invariants", () => {
     // `{{vaultPath}}` are correct and required).
     expect(template).toMatch(/steps 1-6/);
     expect(template).toMatch(/steps 7-9/);
-    // The integration-phase clause must explicitly call out
-    // `git -C {{vaultPath}}` as legitimate, not a violation.
+    // The no-origin fallback is the only integration-phase exception that
+    // may use `git -C {{vaultPath}}`; with origin the shared checkout is
+    // explicitly out of bounds.
     expect(template).toMatch(/git -C \{\{vaultPath\}\}/);
+    expect(template).toMatch(
+      /never checkout, squash, pull, or otherwise mutate `\{\{vaultPath\}\}`/i,
+    );
   });
 
-  test("step 9 pull recovery uses --no-rebase (SEC-A-6)", () => {
-    // The agent's pull recovery must override any global
-    // `pull.rebase=true` config the user may have set. Without
-    // `--no-rebase`, a rebase silently rewrites the recovery commit
-    // shape and breaks the design's "linear forensic record" promise.
+  test("step 8 push retry rebuilds both commits in the worktree, bounded at 3 attempts", () => {
+    expect(template).toMatch(/at most 3 total push attempts/i);
     expect(template).toMatch(
-      /git -C \{\{vaultPath\}\} pull --no-rebase origin \{\{defaultBranch\}\}/,
+      /git -C \{\{worktreePath\}\} reset --mixed origin\/\{\{defaultBranch\}\}/,
     );
-    // No bare `git pull origin` (without --no-rebase) anywhere in the
-    // template, so the agent can't be tempted to copy a flagless variant.
-    expect(template).not.toMatch(
-      /git -C \{\{vaultPath\}\} pull origin \{\{defaultBranch\}\}(?!.*--no-rebase)/m,
+    expect(template).toMatch(
+      /git -C \{\{worktreePath\}\} push origin HEAD:\{\{defaultBranch\}\}/,
     );
+    expect(template).toMatch(/never use `--force` or `--force-with-lease`/i);
+    expect(template).not.toMatch(/git -C \{\{vaultPath\}\} pull/);
   });
 });
 
@@ -458,5 +504,123 @@ describe("distill-prompt.md — shipped artifact is unmodified by tests (CI-A-5)
       .update(fs.readFileSync(DISTILL_PROMPT_PATH))
       .digest("hex");
     expect(currentHash).toBe(expectedHash);
+  });
+});
+
+describe("distill-prompt-ops.md — bash shape matches the ops fence (#180)", () => {
+  test("tells the child napkin is the only executable and not to pipe into text tools", async () => {
+    const { buildDistillOpsPrompt } = await import("./distill-prompt");
+    const prompt = buildDistillOpsPrompt({
+      scratchPath: "/data/x/scratch",
+      vaultPath: "/data/x/vault",
+      runId: "abc123-1796670993",
+      throughEntryId: "c835ffe6",
+      runLabel: "01a25185",
+    });
+    expect(prompt).toContain(
+      "`napkin` is the only executable this run may start",
+    );
+    expect(prompt).toMatch(/do not pipe its output into `grep`, `head`/);
+    expect(prompt).toContain("the `grep`, `find` and `read` tools");
+  });
+});
+
+describe("ops prompt names the previous boundary by what the model can see (#195)", () => {
+  const base = {
+    scratchPath: "/data/x/scratch",
+    vaultPath: "/data/x/vault",
+    runId: "abc123-1796670993",
+    throughEntryId: "c835ffe6",
+    runLabel: "01a25185",
+    previous: {
+      commit: "0123456789abcdef0123456789abcdef01234567",
+      through: "ed53c5d3",
+      anchor: {
+        at: "2026-12-08T04:27:11.000Z",
+        userMessage: "fix the distill boundary",
+      },
+    },
+  };
+
+  test("renders the timestamp and the quoted user message", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    expect(describePreviousBoundary(base.previous)).toBe(
+      "The previous distill of this session landed as commit `0123456789ab` through entry `ed53c5d3`, at 2026-12-08T04:27:11.000Z, right after the user message that starts \u201cfix the distill boundary\u201d: capture only what happened after that point. What it captured is already in the vault, so search before you add.",
+    );
+  });
+
+  test("sanitises the anchor: no backticks, no newlines, no placeholder syntax, truncated", async () => {
+    const { describePreviousBoundary, BOUNDARY_ANCHOR_MAX_CHARS } =
+      await import("./distill-prompt");
+    const sentence = describePreviousBoundary({
+      commit: "a".repeat(40),
+      through: "ed53c5d3",
+      anchor: {
+        at: "2026-12-08T04:27:11.000Z",
+        // Hostile-looking session text: the quote must not break the
+        // sentence it sits in, nor re-expand as a placeholder.
+        userMessage: `do \`{{worktreePath}}\` now\nsecond line \u201cquote\u201d ${"y".repeat(400)}`,
+      },
+    });
+    // The quote is the only backticked-free part: the sentences around it
+    // use backticks for the commit and the entry id by design.
+    const quote = sentence.split("starts \u201c")[1]?.split("\u201d")[0] ?? "";
+    expect(quote.length).toBeGreaterThan(0);
+    expect(quote).not.toContain("`");
+    expect(quote).not.toContain("{{");
+    expect(quote).not.toContain("\n");
+    expect(quote).not.toContain("\u201d");
+    expect(
+      quote.startsWith("do '{worktreePath}' now second line \"quote\" y"),
+    ).toBe(true);
+    expect(quote.length).toBeLessThanOrEqual(BOUNDARY_ANCHOR_MAX_CHARS);
+    expect(quote.endsWith("\u2026")).toBe(true);
+  });
+
+  test("an entry the run cannot place falls back to the whole conversation", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    const sentence = describePreviousBoundary({
+      commit: base.previous.commit,
+      through: "ed53c5d3",
+    });
+    expect(sentence).toContain(
+      "not part of this conversation's current branch",
+    );
+    expect(sentence).toContain("the whole conversation above is in scope");
+    expect(sentence).toContain("`0123456789ab`");
+    expect(sentence).toContain("`ed53c5d3`");
+  });
+
+  test("no previous distill keeps the whole-conversation sentence", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    expect(describePreviousBoundary(undefined)).toBe(
+      "No earlier distill of this session's branch is recorded in the vault, so the whole conversation is in scope.",
+    );
+  });
+
+  test("the shipped prompt carries it and tells the child not to search session files", async () => {
+    const { buildDistillOpsPrompt } = await import("./distill-prompt");
+    const prompt = buildDistillOpsPrompt(base);
+    expect(prompt).toContain(
+      "at 2026-12-08T04:27:11.000Z, right after the user message that starts \u201cfix the distill boundary\u201d",
+    );
+    expect(prompt).toContain(
+      "Session entry ids never appear in the conversation text above",
+    );
+    expect(prompt).toContain("never by searching session files");
+    expect(prompt).not.toContain("{{");
+  });
+
+  test("a session whose anchor is empty keeps the timestamp clause only", async () => {
+    const { describePreviousBoundary } = await import("./distill-prompt");
+    const sentence = describePreviousBoundary({
+      commit: "a".repeat(40),
+      through: "ed53c5d3",
+      anchor: { at: "2026-12-08T04:27:11.000Z", userMessage: "   " },
+    });
+    expect(sentence).toContain(
+      "through entry `ed53c5d3`, at 2026-12-08T04:27:11.000Z: capture only what happened after that point.",
+    );
+    expect(sentence).not.toContain("right after the user message");
   });
 });
