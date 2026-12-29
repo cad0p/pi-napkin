@@ -783,7 +783,7 @@ export function distillExtension(app: App) {
         // goes into the chat it belongs to through the line every other refusal uses, and the try comes
         // again on the interval. Until this, a save nobody pressed only wrote a log line, and a person
         // lost notes without being told.
-        if (check.outcome === "refused" && !asked) {
+        if (check.outcome === "refused" && check.repo === "1" && !asked) {
           const words = String(check.say ?? check.outcome);
           const chat = await runtime.conversation(id, context);
           app.log("notes: chat " + String(id) + " not saved: " + words);
@@ -796,21 +796,12 @@ export function distillExtension(app: App) {
               await tell(tx, chat, runtime, "late", line);
               kept1.failed = words;
             }
-            return go({
-              phase: "end",
-              saved: null,
-              keep: false,
-              failed: words,
-              fork: "",
-              at: 0,
-              heard,
-              startedAt: now,
-              leftMs: 0,
-              round: 0,
-            });
+            return undefined;
           }, context);
           if (line !== undefined) app.told?.(id, line);
-          return;
+          // The try is the vault interval, and this task keeps it: the line says "tried again by
+          // itself", so the task sleeps until then rather than ending and hoping for a later run.
+          return sleep(now + wait.latestMs);
         }
         if (check.outcome !== "on") {
           const chat = asked
