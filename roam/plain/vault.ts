@@ -1,7 +1,10 @@
 // The vault of a chat in a plain Pi Roam, by the pi CLI's rule, and why there is none in words a person can act on.
 import * as os from "node:os";
 import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
-import { autoVaultSetting, makeVault } from "../../extensions/napkin-context/auto-vault.ts";
+import {
+  autoVaultSetting,
+  makeVault,
+} from "../../extensions/napkin-context/auto-vault.ts";
 
 /** What a chat's vault is, or why it has none. `missing` tells apart the one reason that a vault may be MADE for: no vault
  *  anywhere. A vault that is there and cannot be opened is the person's to repair, and making another one beside it is the
@@ -29,8 +32,7 @@ export function vaultOf(cwd: string): VaultHere {
     // sentence is the answer only when making one did not work.
     return {
       missing: true,
-      why:
-        'there is no notes folder this chat can use, and one was not made: either two folders here already look like notes, or making one did not work. Name the one you mean in ~/.config/napkin/config.json as {"vault": "/path/to/notes"}',
+      why: 'there is no notes folder this chat can use, and one was not made: either two folders here already look like notes, or making one did not work. Name the one you mean in ~/.config/napkin/config.json as {"vault": "/path/to/notes"}',
     };
   }
 }
