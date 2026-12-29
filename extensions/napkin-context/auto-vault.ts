@@ -168,6 +168,9 @@ function realOr(dir: string): string {
  */
 function useVault(dir: string, homeDir: string): VaultInfo {
   const vault = findVault(dir);
+  // The default is read back only where `<dir>/.napkin` exists (napkin's own check), so a vault in the
+  // nested `.obsidian/.napkin` layout cannot be one: writing it would leave a line nothing reads.
+  if (!fs.existsSync(path.join(dir, ".napkin"))) return vault;
   try {
     // An existing choice is never overwritten. A read-only config folder is not a reason to lose a
     // vault that is on disk, so its failure stops here.
@@ -222,9 +225,10 @@ export function makeVault(
     halfMade = false;
     return useVault(target, homeDir);
   } catch (error) {
-    if (halfMade) {
+    if (halfMade && !isVaultRoot(target)) {
       // Half a vault is worse than none: a folder with a `.napkin/` and no config would answer "this
-      // name is taken" to every later session, for ever.
+      // name is taken" to every later session, for ever. A second session may have finished the same
+      // vault in the meantime — a whole one is never removed.
       try {
         fs.rmSync(target, { recursive: true, force: true });
       } catch {
@@ -259,7 +263,7 @@ export function nameHint(
   if (fs.existsSync(keep)) return null;
   return (
     `This notes vault is still called "${DEFAULT_VAULT_NAME}". At a fitting moment — not in the middle of a task — suggest once that the person give it a name of their own: one word, no spaces. ` +
-    "A vault is named by its folder, and nothing renames it in place: ask the person to move the folder themselves (their file manager, or `mv` — the files are theirs, not yours), then write the new absolute path as `vault` in `~/.config/napkin/config.json` (`$XDG_CONFIG_HOME/napkin/config.json` where that is set), which is where this machine keeps its default vault; until that line moves, a bare `mv` leaves the default pointing at nothing. " +
+    "A vault is named by its folder, and nothing renames it in place: ask the person to move the folder themselves (their file manager, or `mv` — the files are theirs, not yours). Then read `~/.config/napkin/config.json` (`$XDG_CONFIG_HOME/napkin/config.json` where that is set), which is where this machine keeps its default vault: only if its `vault` line names this vault, write the new absolute path there — a bare `mv` otherwise leaves the default pointing at nothing — and if it names another vault, change nothing. " +
     "Where the vault is published (a piercloud's Docs), its address follows only through that machine's own rename step: use it, and where there is none, say so and change nothing. " +
     `If the person would rather keep "${DEFAULT_VAULT_NAME}", write the file ${keep} and never suggest a name again. ` +
     "If they want no notes in this folder at all, offer to turn this extension off for the folder — this entry in its `.pi/settings.json`, with `source` as the package is installed here, leaves the rest of it (distill and its skills) on, whether it is installed for the machine or only for this folder: " +

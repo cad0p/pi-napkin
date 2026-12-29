@@ -39,6 +39,16 @@ afterEach(() => {
 
 const setting = { name: DEFAULT_VAULT_NAME, place: "~/personal/github" };
 
+function nestedVaultAt(dir: string): string {
+  fs.mkdirSync(path.join(dir, ".obsidian", NAPKIN_MARKER), { recursive: true });
+  // Two levels up from .obsidian/.napkin: the vault's content is the folder itself.
+  fs.writeFileSync(
+    path.join(dir, ".obsidian", NAPKIN_MARKER, "config.json"),
+    JSON.stringify({ vault: { root: "../.." } }),
+  );
+  return dir;
+}
+
 function vaultAt(dir: string): string {
   fs.mkdirSync(path.join(dir, NAPKIN_MARKER), { recursive: true });
   fs.writeFileSync(
@@ -107,6 +117,15 @@ test("a vault already in the place wins — and answers from anywhere afterwards
 
   vaultAt(path.join(place, "Other"));
   expect(makeVault(setting)).toBeNull();
+});
+
+test("a vault in the nested layout is used, and no default is written for it — napkin reads that line only for the ordinary one", () => {
+  const place = path.join(home, "personal", "github");
+  const nested = nestedVaultAt(path.join(place, "Notes"));
+  expect(makeVault(setting)?.contentPath).toBe(nested);
+  expect(
+    fs.existsSync(path.join(home, ".config", "napkin", "config.json")),
+  ).toBe(false);
 });
 
 test("a folder that is not a vault is never written into, and the session is told why", () => {
