@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- *(roam)* A chat with no notes makes one for the machine, as the pi CLI does (closes #311)
+
+
 ## [0.8.1] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
