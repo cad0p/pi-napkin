@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findVault, type VaultInfo } from "@cad0p/napkin/vault";
+import { vaultOf } from "./vault.ts";
 
 /** A note somebody saved so recently is being written: no save touches it. */
 const FRESH_S = 60;
@@ -52,6 +52,8 @@ function git(root: string, ...args: string[]): string | undefined {
 
 type Place = {
   readonly root: string;
+  /** The vault's .napkin folder, inside root. */
+  readonly config: string;
   readonly settings: Record<string, unknown>;
   readonly gitDir: string;
   readonly branch: string;
@@ -59,15 +61,24 @@ type Place = {
 
 /** The vault a save goes into, or in words why there can be none. */
 function placeOf(cwd: string): Place {
-  let vault: VaultInfo;
-  try {
-    vault = findVault(cwd);
-  } catch {
-    throw new Refused(
-      'there is no notes folder for this chat. Make one with "npx @cad0p/napkin init" in the folder for your notes',
-    );
-  }
+  const vault = vaultOf(cwd);
+  if ("why" in vault) throw new Refused(vault.why);
   const root = fs.realpathSync(vault.contentPath);
+  // napkin's own save looks for the vault again, from there: it must come to the same notes and the same settings.
+  const again = vaultOf(root);
+  const config = fs.realpathSync(vault.configPath);
+  if (
+    "why" in again ||
+    fs.realpathSync(again.contentPath) !== root ||
+    fs.realpathSync(again.configPath) !== config ||
+    !config.startsWith(root + path.sep)
+  )
+    throw new Refused(
+      "Distill saves only where the .napkin folder is inside the notes folder, and the notes in " +
+        root +
+        " have theirs in " +
+        config,
+    );
   const top = git(root, "rev-parse", "--show-toplevel");
   if (top === undefined)
     throw new Refused(
@@ -105,14 +116,14 @@ function placeOf(cwd: string): Place {
   let settings: Record<string, unknown> = {};
   try {
     const all = JSON.parse(
-      fs.readFileSync(path.join(vault.configPath, "config.json"), "utf8"),
+      fs.readFileSync(path.join(config, "config.json"), "utf8"),
     );
     if (all?.distill !== null && typeof all?.distill === "object")
       settings = all.distill;
   } catch {
-    // findVault read it a moment ago; without it the defaults count, and automatic is off.
+    // vaultOf read it a moment ago; without it the defaults count, and automatic is off.
   }
-  return { root, settings, gitDir, branch };
+  return { root, config, settings, gitDir, branch };
 }
 
 function whole(settings: Place["settings"], key: string, none: number): number {
@@ -152,15 +163,12 @@ function keep(root: string, what: Known[string]): void {
 
 function check({ root, settings }: Place): string {
   const mine = known()[root] ?? {};
-  const model = settings.model as
-    | { provider?: unknown; id?: unknown }
-    | undefined;
-  const named = String(model?.provider ?? "") + "/" + String(model?.id ?? "");
   const about = {
     auto: settings.enabled === true ? "yes" : "no",
     every: whole(settings, "intervalMinutes", 60),
     max: whole(settings, "maxDurationMinutes", 10),
-    model: /^[^\s/]+\/\S+$/.test(named) ? named : "-",
+    // The vault names a model as the pi CLI does, and Pi Roam names its accounts otherwise: the chat's own model it is.
+    model: "-",
     root: base64(root),
     told: mine.told === true ? "yes" : "no",
   };
@@ -171,7 +179,11 @@ function check({ root, settings }: Place): string {
         about,
         "Distill has not written into " +
           root +
-          ' yet, and nothing was written now. It adds to the notes there, changes them, and commits the folder with git, your own uncommitted changes included. It never pushes. To allow it, run "Distill: save to your notes now" (Cmd+K or Ctrl+K) in this chat after reading this.',
+          " yet, and nothing was written now. It adds to the notes there, changes them, and commits the folder with git, your own uncommitted changes included. It never pushes. " +
+          (settings.enabled === true
+            ? "This folder's settings also have your chats saved by themselves when they go quiet, so allowing it allows that too. "
+            : "") +
+          'To allow it, run "Distill: save to your notes now" (Cmd+K or Ctrl+K) in this chat after reading this.',
       );
 }
 
@@ -195,10 +207,11 @@ function claim({ gitDir, settings }: Place, id: string): string {
 }
 
 /** napkin keeps its search files in the vault: they are this machine's and no notes. */
-function leaveOut(gitDir: string): void {
+function leaveOut({ root, config, gitDir }: Place): void {
   const file = path.join(gitDir, "info", "exclude");
   const has = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  const missing = [".napkin/*cache*", ".napkin/distill/"].filter(
+  const folder = path.relative(root, config).split(path.sep).join("/");
+  const missing = [folder + "/*cache*", folder + "/distill/"].filter(
     (one) => !has.split("\n").includes(one),
   );
   if (missing.length === 0) return;
@@ -216,7 +229,7 @@ function napkinCommand(): string {
 }
 
 function save(place: Place, flags: ReadonlyMap<string, string>): string {
-  const { root, gitDir, branch } = place;
+  const { root, config, gitDir, branch } = place;
   const given = flags.get("--ops-file");
   // Without notes of its own a run saves nothing: the person's other changes wait for one that has some.
   if (given === undefined) return answer("nothing");
@@ -263,8 +276,8 @@ function save(place: Place, flags: ReadonlyMap<string, string>): string {
     "--",
   );
   if (before) return landedAs(before, "0");
-  leaveOut(gitDir);
-  const runs = path.join(root, ".napkin", "distill", "land", "runs");
+  leaveOut(place);
+  const runs = path.join(config, "distill", "land", "runs");
   fs.mkdirSync(runs, { recursive: true });
   for (const name of fs.readdirSync(runs)) {
     const old = path.join(runs, name);

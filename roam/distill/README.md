@@ -4,7 +4,7 @@ Saves what is worth keeping from a chat into your notes. A copy of the chat's ag
 
 ## The first time
 
-Open the command menu (Cmd+K or Ctrl+K) in a chat and run **Distill: save to your notes now**. The first time in each notes folder nothing is written: the chat says which folder it would write into and what it does there. Run it again to allow it. After that it asks no more for that folder.
+Open the command menu (Cmd+K or Ctrl+K) in a chat and run **Distill: save to your notes now**. The first time in each notes folder nothing is written: the chat says which folder it would write into and what it does there. Run it again to allow it. After that it asks no more for that folder. Only the owner of the Pi can allow it.
 
 ## What it does to your notes
 
@@ -26,4 +26,4 @@ If something is missing, the command says what in one sentence.
 
 ## Saving by itself
 
-Off at first. To have chats saved when they go quiet, set `"distill": {"enabled": true}` in `.napkin/config.json` of your notes folder. **Distill: turn saving by itself off or on in this chat** switches it for one chat. Each save is one more run of the chat's model, or of the one you name in `distill.model`.
+Off at first. To have chats saved when they go quiet, set `"distill": {"enabled": true}` in `.napkin/config.json` of your notes folder. **Distill: turn saving by itself off or on in this chat** switches it for one chat. Each save is one more run of the chat's own model.

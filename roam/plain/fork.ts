@@ -132,7 +132,7 @@ export function plainFork(name: string, now: SessionNow) {
           }, context),
         row: async (task: Any, runtime: Any, context: Any) => {
           const { fork, at } = task.state.checkpoint;
-          const { name: wanted = "fork", model } = task.input;
+          const { name: wanted = "fork" } = task.input;
           const key = conversationKey(Number(fork) as never);
           await wait(
             () => rows() !== undefined && now().harness?.objects !== undefined,
@@ -148,11 +148,6 @@ export function plainFork(name: string, now: SessionNow) {
             );
             let free = wanted;
             for (let n = 2; taken.has(free); n++) free = wanted + "-" + n;
-            // The vault may name a model this Pi doesn't have: then the chat's own writes the notes.
-            const known =
-              model !== undefined &&
-              runtime.models.getModel(model.provider, model.model) !==
-                undefined;
             await chord(
               (ctx: Any) =>
                 agent("spawn").addAgent(
@@ -160,7 +155,6 @@ export function plainFork(name: string, now: SessionNow) {
                     conversation: key,
                     name: free,
                     forkedAt: at,
-                    ...(known ? { model } : {}),
                   },
                   ctx,
                 ),

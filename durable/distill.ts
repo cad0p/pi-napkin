@@ -73,6 +73,8 @@ export type App = {
    * pc.subagents.chat-fork. The app registers it.
    */
   readonly fork?: Any;
+  /** Whether this person is the one the notes belong to: only they can allow a vault nobody allowed yet. */
+  owner?(person: string, context: Any): Promise<boolean>;
   /** Said to the person who asks for a run in a chat whose machine doesn't have the landing step. */
   readonly elsewhere?: string;
   log(message: string): void;
@@ -96,7 +98,7 @@ type Kept = {
   /** Somebody wrote here when the app couldn't say whether the owner is alone: the first time, until it can. */
   unsure?: number;
   /** The vault a person was asked about here, before anything is written into it, and when. */
-  asked?: { root: string; at: number };
+  asked?: { root: string; at: number; chat: string };
   /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
   failed?: string;
   /** Runs in a row that saved nothing though they should have, and the person's newest message at the last of them. */
@@ -727,9 +729,26 @@ export function distillExtension(app: App) {
           // Nobody allowed this vault yet: the person is told what a run does there, and asking for one again allows it.
           const root = text64(String(check.root ?? ""));
           const pressed = Number(task.input?.at ?? 0);
+          const by = String(task.input?.by ?? "");
           if (
             asked &&
-            kept.asked?.root === root &&
+            (by === "" || (await app.owner?.(by, context)) !== true)
+          ) {
+            const chat = await runtime.conversation(id, context);
+            return runtime.commit(async (tx: Any) => {
+              await say(
+                tx,
+                chat,
+                "Distill has not written into these notes yet, and only the owner of this Pi can allow it.",
+              );
+              return DONE;
+            }, context);
+          }
+          if (
+            asked &&
+            // A branch takes the question along, also when it starts before it: there nobody read it.
+            kept.asked?.chat === String(id) &&
+            kept.asked.root === root &&
             pressed > kept.asked.at + PRESS_MS
           ) {
             const allow = await run(env, [...app.land(), "--allow"], context);
@@ -744,7 +763,11 @@ export function distillExtension(app: App) {
             return runtime.commit(async (tx: Any) => {
               if (tells) {
                 await say(tx, chat, words);
-                (await tx.doc(KeptDoc, id)).asked = { root, at: runtime.now() };
+                (await tx.doc(KeptDoc, id)).asked = {
+                  root,
+                  at: runtime.now(),
+                  chat: String(id),
+                };
               }
               return DONE;
             }, context);
@@ -1262,13 +1285,13 @@ export function distillExtension(app: App) {
     });
   /** What a person may do by hand; each in a commit of the host's, with the chat's own handle. */
   const byHand = {
-    /** /distill: a run now, unless one is under way. */
-    async run(tx: Any, chat: Any): Promise<boolean> {
+    /** /distill: a run now, unless one is under way. `by` is the person who asks, where the app knows. */
+    async run(tx: Any, chat: Any, _typed = "", by = ""): Promise<boolean> {
       if (await underWay(tx, chat.id)) {
         await say(tx, chat, "Distill already running.");
         return false;
       }
-      await start(tx, chat.id, { now: true, at: Date.now() });
+      await start(tx, chat.id, { now: true, at: Date.now(), by });
       return true;
     },
     /** /distill-auto-this-session [on|off|status]: on again waits a full interval before the next run. */

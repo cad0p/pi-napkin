@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { landed } from "../../durable/distill";
 import { landing } from "./land";
-import { answerHere, NO_NOTES } from "./notes-tool";
+import { answerHere } from "./notes-tool";
 
 let dir: string;
 let vault: string;
@@ -68,6 +68,28 @@ it("stays out of a vault that is a part of a larger repository", () => {
   expect(ask("--check").say).toContain("a repository of their own");
 });
 
+it("stays out of notes whose settings are elsewhere, where napkin would look for others", () => {
+  const settings = path.join(dir, "project");
+  fs.mkdirSync(path.join(settings, ".napkin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(settings, ".napkin", "config.json"),
+    '{"vault":{"root":"../../plain notes"}}',
+  );
+  const plain = path.join(dir, "plain notes");
+  fs.renameSync(vault, plain);
+  fs.rmSync(path.join(plain, ".napkin"), { recursive: true });
+  execFileSync("git", ["-C", plain, "init", "-q"]);
+  const got = landed(landing(["--allow"], settings));
+  expect(got.outcome).toBe("refused");
+  expect(got.say).toContain("only where the .napkin folder is inside");
+  expect(fs.existsSync(path.join(plain, ".napkin"))).toBe(false);
+});
+
+it("names a notes folder that is there and can't be used", () => {
+  fs.writeFileSync(path.join(vault, ".napkin", "config.json"), "{}");
+  expect(ask("--check").say).toContain(vault + " can't be used");
+});
+
 it("writes nothing into a folder nobody allowed, whatever the folder says of itself", () => {
   fs.writeFileSync(
     path.join(vault, ".napkin", "config.json"),
@@ -78,6 +100,7 @@ it("writes nothing into a folder nobody allowed, whatever the folder says of its
   const asked = ask("--check");
   expect(asked).toMatchObject({ outcome: "ask", auto: "yes", told: "no" });
   expect(asked.say).toContain(vault);
+  expect(asked.say).toContain("by themselves");
   expect(ask("--told")).toMatchObject({ outcome: "ask", told: "yes" });
   expect(ask("--run", "r-1", "--ops-file", notes("- two")).outcome).toBe(
     "refused",
@@ -132,7 +155,11 @@ it("lets only so many runs go at once, and takes no path for a name", () => {
 it("answers a chat without notes in one sentence, and a chat with them as the CLI does", async () => {
   expect(
     await answerHere({ op: "call", tool: "kb_read", params: {} }, dir),
-  ).toEqual({ content: [{ type: "text", text: NO_NOTES }] });
+  ).toEqual({
+    content: [
+      { type: "text", text: expect.stringContaining("no notes folder") },
+    ],
+  });
   expect(await answerHere({ op: "prompt" }, dir)).toEqual({});
   expect(await answerHere({ op: "message" }, dir)).toEqual({ messages: [] });
   const read = await answerHere(
