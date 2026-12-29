@@ -164,6 +164,10 @@ jobs:
           # nothing can be made, so its home has a ~/kb that is not a vault and its place is pi's own setting.
           export HOME="$smoke/home"
           mkdir -p "$HOME/kb" && printf '# mine\n' > "$HOME/kb/mine.md"
+          # HOME is this smoke's own, so git has no identity of its own here — and land.mjs asks for one through
+          # `git var GIT_COMMITTER_IDENT`, so the COMMITTER variables are what it needs, not a -c on one commit.
+          export GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@localhost
+          export GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost
           node plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_read","params":{"file":"x"}}' | tee /dev/stderr | grep -q 'no notes folder'
           node plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=refused'
           cd vault

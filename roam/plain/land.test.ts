@@ -234,9 +234,38 @@ it("a chat makes its vault where pi's own setting says, and a save never makes o
     path.join(place, "Garden"),
   );
   expect(JSON.stringify(read)).toContain("the garden one");
-  // A SAVE, on a machine that has a vault it cannot reach from this folder, makes none either.
+});
+
+it("a save on a machine with no notes at all writes nothing, and a chat there makes one", async () => {
+  // THE SAVE FIRST, on the empty home of beforeEach (the only vault is the one beforeEach itself made, two
+  // folders down where nothing looks): no config, no ~/kb, and a sentence that says what is missing.
   const said = landed(landing(["--check"], dir)).say;
+  expect(said).toContain("no notes folder");
   expect(said).not.toContain("one was not made");
+  expect(fs.existsSync(path.join(dir, "config", "napkin", "config.json"))).toBe(
+    false,
+  );
+  expect(fs.existsSync(path.join(dir, "kb"))).toBe(false);
+  // THEN A CHAT, on a machine that truly has none: it makes ~/kb — the same maker, the same default, the same
+  // name — and reads from it.
+  const empty = path.join(dir, "empty");
+  fs.mkdirSync(empty);
+  // An absolute place, because os.homedir() is the machine's real home even here: the setting is what says where.
+  const settings = path.join(dir, ".pi", "agent");
+  fs.mkdirSync(settings, { recursive: true });
+  fs.writeFileSync(
+    path.join(settings, "settings.json"),
+    JSON.stringify({ napkin: { autoVault: { place: empty, name: "kb" } } }),
+  );
+  vi.stubEnv("PI_CODING_AGENT_DIR", settings);
+  const read = await answerHere(
+    { op: "call", tool: "kb_read", params: {} },
+    empty,
+  );
+  expect(fs.existsSync(path.join(empty, "kb", ".napkin", "config.json"))).toBe(
+    true,
+  );
+  expect(JSON.stringify(read)).not.toContain("no notes folder");
 }, 30_000);
 
 it("answers a chat without notes in one sentence, and a chat with them as the CLI does", async () => {
