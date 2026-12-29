@@ -718,5 +718,8 @@ describe("create-workspace build helper, ops pipeline (#176)", () => {
     expect(env.stdout).toContain(
       "DISTILL_SESSION_NAME='tenant-day-mode-distill'",
     );
+    // The commit says which chat it was: the parent's name, not the child's.
+    expect(env.stdout).toContain("RUN_CHAT='tenant-day-mode'\n");
+    expect(env.stdout).toMatch(/^RUN_CHAT_ID='.+'$/m);
   }, 60_000);
 });

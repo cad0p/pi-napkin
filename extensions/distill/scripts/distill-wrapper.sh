@@ -250,6 +250,9 @@ PIPELINE="${PIPELINE:-worktree}"
 RUN_ID="${RUN_ID:-}"
 THROUGH_ENTRY_ID="${THROUGH_ENTRY_ID:-}"
 RUN_LABEL="${RUN_LABEL:-unknown}"
+# The distilled chat's name and id, for the commit's Distill-Chat lines.
+RUN_CHAT="${RUN_CHAT:-}"
+RUN_CHAT_ID="${RUN_CHAT_ID:-}"
 NAPKIN_CLI="${NAPKIN_CLI:-}"
 # Set when this wrapper discovers it does NOT own the run (another wrapper
 # already owns the request, or the build helper refused as a non-owner).
@@ -1519,6 +1522,10 @@ if [ "$PIPELINE" = "ops" ]; then
   # and refuses a flag that disagrees with them.
   export NAPKIN_DISTILL_SCRATCH="$SCRATCH"
   export NAPKIN_DISTILL_THROUGH="$THROUGH_ENTRY_ID"
+  # Whichever land is the one that commits, the child's or the wrapper's own,
+  # says which chat the notes came from. An older napkin ignores both.
+  export NAPKIN_DISTILL_CHAT="$RUN_CHAT"
+  export NAPKIN_DISTILL_CHAT_ID="$RUN_CHAT_ID"
   export NAPKIN_DISTILL_DEFAULT_BRANCH="$DEFAULT_BRANCH"
   # The remote too (#179 review A1): land refuses an --origin that disagrees
   # with this, and the wrapper's own status probe reads the same remote, so

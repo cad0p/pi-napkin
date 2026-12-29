@@ -11,10 +11,8 @@
 //
 // PLAIN OBJECTS, NO PACKAGE LEFT TO IMPORT: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-durable.mjs), and the half has no node_modules to import from. What differs per app comes in as App.
-import {
-  opsProblems,
-  titleHoldsSecret,
-} from "../extensions/steering/note-rules.ts";
+import { opsProblems } from "../extensions/steering/note-rules.ts";
+import { plainName } from "../shared/distill/chat-name.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
 import {
   describePreviousBoundary,
@@ -441,15 +439,7 @@ async function landWith(
 
 /** A chat's name as napkin takes a label: one line, no path sign, no secret: a commit's title holds it. */
 export function labelOf(name: string, id: string): string {
-  const plain = name
-    .replace(/[^\p{L}\p{N} .,:()_-]+/gu, " ")
-    .replace(/\.{2,}/g, ".")
-    .replace(/\s+/g, " ")
-    .replace(/^[\s-]+|\s+$/g, "")
-    .slice(0, 80);
-  return plain === "" || titleHoldsSecret(name) || titleHoldsSecret(plain)
-    ? "chat " + id
-    : plain;
+  return plainName(name) || "chat " + id;
 }
 
 /** Every entry the conversation shows from first on, oldest first (bounded). */
