@@ -255,12 +255,11 @@ function nameTaken(target: string): boolean {
   }
 }
 
-/** The folder a link at `dir` points at, when that folder is not there right now; null otherwise. */
-function linkAway(dir: string): string | null {
+/** The folder a link at `dir` points at (whether it is there or not); null when `dir` is not a link. */
+function linkTarget(dir: string): string | null {
   try {
     if (!fs.lstatSync(dir).isSymbolicLink()) return null;
-    const to = path.resolve(path.dirname(dir), fs.readlinkSync(dir));
-    return fs.existsSync(to) ? null : to;
+    return path.resolve(path.dirname(dir), fs.readlinkSync(dir));
   } catch {
     return null;
   }
@@ -349,16 +348,19 @@ export function makeVault(
     // symlink hides that from the walk, so both the path and what it points at are asked.
     if (findAncestorVault(place) || findAncestorVault(realOr(place)))
       return null;
-    // A LINK at the vault's name whose target is away is this machine's own way to its notes, and the
-    // listing below cannot see it (nothing under it can be read). Asked for FIRST, so that a vault
-    // beside it is not picked as the machine's instead. `lstat` and not `exists`, always: `exists`
-    // answers "no" for a link into a disk that is not mounted.
-    const awayLink = linkAway(target);
-    if (awayLink !== null) {
-      say(
-        `[napkin-context] no notes vault was made: ${awaySentence(awayLink, homeDir)} (${target} is a link to that folder)`,
-      );
-      return null;
+    // A LINK at the vault's name that does not lead to a vault is this machine's own way to its notes, and
+    // its notes are not there: a disk that is not mounted, a folder that moved, a mount point standing empty.
+    // Asked BEFORE the listing, because the listing cannot always see such a link (nothing under it can be
+    // read) and would then take a vault beside it as the machine's instead. `lstat` and not `exists`,
+    // always: `exists` answers "no" for a link into a disk that is not mounted.
+    if (!isVaultRoot(target)) {
+      const linked = linkTarget(target);
+      if (linked !== null) {
+        say(
+          `[napkin-context] no notes vault was made: ${awaySentence(linked, homeDir)} (${target} is a link to that folder)`,
+        );
+        return null;
+      }
     }
     const existing = vaultUnder(place);
     if (existing.one) return useVault(existing.one, homeDir);
@@ -370,6 +372,7 @@ export function makeVault(
     // count (the link whose target is away was answered above).
     if (nameTaken(target)) {
       if (isVaultRoot(target)) return useVault(target, homeDir);
+      // Not a link (those are answered above), so this is a folder or a file that is not a vault: somebody's.
       say(
         `[napkin-context] no notes vault was made in ${place}: ${target} is already a folder, and it is not a vault`,
       );

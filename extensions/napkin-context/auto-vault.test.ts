@@ -218,6 +218,25 @@ test("a config that cannot be read is not a machine with no notes: nothing made,
   }
 });
 
+test("a vault whose content root is outside its own folder is the vault, and reading it back from the config folder finds it", () => {
+  // `vault.root: ../../shared`: the marker sits in one folder and the notes in another. napkin resolves the
+  // marker's folder (`.napkin`) back to the same vault; the CONTENT folder would walk up to a different
+  // answer (or none), which is why the session reads its tools from the config folder.
+  const place = path.join(home, "personal", "github");
+  const shared = path.join(home, "shared");
+  fs.mkdirSync(shared, { recursive: true });
+  const marker = path.join(place, "Mine", NAPKIN_MARKER);
+  fs.mkdirSync(marker, { recursive: true });
+  fs.writeFileSync(
+    path.join(marker, "config.json"),
+    JSON.stringify({ vault: { root: "../../../../shared" } }),
+  );
+  const made = makeVault(setting);
+  expect(made?.contentPath).toBe(shared);
+  expect(made?.configPath).toBe(marker);
+  expect(findVault(marker).contentPath).toBe(shared);
+});
+
 test("a named vault in the nested layout, there but not one napkin's resolver follows, is still used", () => {
   // The nested vault's marker is .obsidian/.napkin, which napkin's global fallback does not read: it
   // answers "no vault", and a maker that ran would put ~/kb beside a vault that is right there.
@@ -300,9 +319,11 @@ test("a config nothing can be resolved from never throws out of the maker: one l
 
     fs.rmSync(path.join(home, ".napkin"), { recursive: true, force: true });
     const legacy = path.join(home, "Notes");
-    fs.mkdirSync(path.join(legacy, ".obsidian", "napkin"), { recursive: true });
+    fs.mkdirSync(path.join(legacy, ".obsidian", NAPKIN_MARKER), {
+      recursive: true,
+    });
     fs.writeFileSync(
-      path.join(legacy, ".obsidian", "napkin", "config.json"),
+      path.join(legacy, ".obsidian", NAPKIN_MARKER, "config.json"),
       "{}",
     );
     fs.writeFileSync(config, JSON.stringify({ vault: legacy }));

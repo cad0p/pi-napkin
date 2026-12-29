@@ -351,13 +351,15 @@ function overviewChildTimeoutMs(): number {
     : OVERVIEW_CHILD_TIMEOUT_MS;
 }
 
-function getNapkin(cwd: string, root?: string | null): Napkin {
+function getNapkin(cwd: string, configDir?: string | null): Napkin {
   // The SDK is loaded here, on first use, not at extension load (#149).
   const { Napkin } = loadNapkinSdk();
-  // THE VAULT THE SESSION RESOLVED, when there is one: napkin's own resolver follows only the ordinary
-  // `.napkin` layout and reads the config without a BOM (`findVault(cwd)` would answer "no vault" for a
-  // named nested vault or a BOM'd config, and the tools would fail while the session announced one).
-  return new Napkin(root ?? cwd, {
+  // THE VAULT THE SESSION RESOLVED, when there is one — by its CONFIG FOLDER, not its content folder: a vault
+  // whose `vault.root` points outside itself resolves back to a different vault (or to none) from its content
+  // path, and the tools would read the wrong notes. napkin's own resolver reads the config without a BOM and
+  // follows only the ordinary `.napkin` layout, so `findVault(cwd)` answers "no vault" for a named nested vault
+  // or a BOM'd config: both are cured from the config folder, which is the marker itself.
+  return new Napkin(configDir ?? cwd, {
     searchFreshnessMs: SEARCH_FRESHNESS_MS,
     backgroundRefresh: SEARCH_BACKGROUND_REFRESH,
   });
@@ -419,9 +421,12 @@ function formatOverview(overview: RawOverview): OverviewPayload | null {
  * freezes pi for seconds and keeps up to ~1 GB resident, and a child most
  * often fails on a heavily loaded machine, where that build is slowest.
  */
-async function getOverview(cwd: string): Promise<RawOverview> {
+async function getOverview(
+  cwd: string,
+  configDir?: string | null,
+): Promise<RawOverview> {
   try {
-    const n = getNapkin(cwd);
+    const n = getNapkin(cwd, configDir);
     // napkin >= 0.12.3 ships the fork's defaults (collapseDepth 2, maxRows
     // 100) in DEFAULT_CONFIG, so the extension must not diverge from napkin —
     // it relies on napkin's defaults, overridable via the vault config.
@@ -625,7 +630,7 @@ export default function (pi: ExtensionAPI) {
     await new Promise<void>((resolve) => setImmediate(resolve));
     try {
       const raw = overviewChildDisabled()
-        ? await getOverview(ctx.cwd)
+        ? await getOverview(ctx.cwd, vaultConfigPath)
         : await runOverviewInChild(ctx.cwd);
       const problem = raw?.problem;
       if (
@@ -1039,7 +1044,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd, vaultRoot);
+      const n = getNapkin(ctx.cwd, vaultConfigPath);
       const page = params.page ?? 1;
       // Async: on a large vault a sync search holds pi's event loop for
       // seconds (UI and timers frozen). Same results, same options; the
@@ -1122,7 +1127,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd, vaultRoot);
+      const n = getNapkin(ctx.cwd, vaultConfigPath);
       const result = n.read(params.file, {
         section: params.section,
         page: params.page,
@@ -1161,7 +1166,7 @@ export default function (pi: ExtensionAPI) {
       file: Type.String({ description: "File name or path" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd, vaultRoot);
+      const n = getNapkin(ctx.cwd, vaultConfigPath);
       let headings: { level: number; text: string; line: number }[];
       try {
         headings = n.outline(params.file);
