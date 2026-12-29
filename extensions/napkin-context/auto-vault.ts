@@ -93,17 +93,19 @@ export function autoVaultSetting(raw: unknown): AutoVaultSetting {
 }
 
 /**
- * The same setting, read from pi's own settings FILES — for an app that has no pi to ask.
+ * The same setting, read from pi's own settings FILE — for an app that has no pi to ask.
  *
  * Pi Roam runs the same extension with no `getSettings`, and the two apps must not disagree about the place: a
  * piercloud's terminal pi and its chats share one home, and `napkin.autoVault` there is the machine's answer
- * (pc-pi-tree writes it). Two files, in pi's own order: the folder's own `.pi/settings.json` (pi's PROJECT file, and
- * where a per-folder off-switch lives), then the machine's `$PI_CODING_AGENT_DIR/settings.json`. Nothing else:
- * `~/.pi/settings.json` is pi's project file FOR the home folder, not a machine-wide setting, and reading it from
- * every folder would let one place change what the CLI does in all of them.
+ * (pc-pi-tree writes it).
+ *
+ * TWO THINGS IT DOES NOT READ, on purpose. A `.pi/settings.json` IN THE CHAT'S FOLDER: pi does not read that file
+ * either until the person trusts the folder, and an app cannot ask — a cloned repository that could steer where the
+ * machine's notes default points is a repository that can send a person's notes somewhere they never chose. And
+ * `~/.pi/settings.json`: that is pi's project file FOR the home folder, not a machine-wide setting, and reading it
+ * from every folder would let one place change what the CLI does in all of them.
  */
 export function autoVaultFromSettingsFiles(
-  cwd?: string,
   homeDir: string = os.homedir(),
 ): unknown {
   // `~` is expanded as pi expands it: a setting that starts with it is a path in the person's home.
@@ -115,23 +117,16 @@ export function autoVaultFromSettingsFiles(
     process.env.PI_CODING_AGENT_DIR && process.env.PI_CODING_AGENT_DIR !== ""
       ? expand(process.env.PI_CODING_AGENT_DIR)
       : path.join(homeDir, ".pi", "agent");
-  const files = [
-    ...(cwd === undefined ? [] : [path.join(cwd, ".pi", "settings.json")]),
-    path.join(agentDir, "settings.json"),
-  ];
-  for (const file of files) {
-    try {
-      const raw = JSON.parse(
-        fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""),
-      );
-      if (raw === null || typeof raw !== "object" || Array.isArray(raw))
-        continue;
-      const autoVault = (raw as { napkin?: { autoVault?: unknown } }).napkin
-        ?.autoVault;
-      if (autoVault !== undefined) return autoVault;
-    } catch {
-      // not there, or not something this can read: the next file, then the defaults
-    }
+  const file = path.join(agentDir, "settings.json");
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""),
+    );
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+      return undefined;
+    return (raw as { napkin?: { autoVault?: unknown } }).napkin?.autoVault;
+  } catch {
+    // not there, or not something this can read: the defaults are the answer
   }
   return undefined;
 }
@@ -285,6 +280,96 @@ export function awaySentence(
 /** The one sentence about a config nothing can be told from: stderr and an agent get the same words. */
 export function unreadableSentence(configPath: string, why: string): string {
   return `${configPath} can't be read (${why}), so no notes vault was made and nothing was changed: fix that file, or name the notes folder in it as "vault"`;
+}
+
+/**
+ * WHERE A MACHINE'S DEFAULT POINTS, after a vault of its own was renamed or moved.
+ *
+ * A vault is named by its folder (napkin has no vault rename: `napkin rename` renames a note) and the machine's
+ * default is the `vault` line in `$XDG_CONFIG_HOME/napkin/config.json`. So a rename is the person's `mv`, plus this
+ * one thing: the line follows the folder, or every folder outside the vault stops finding the notes. Three rules,
+ * and nothing else in the file is touched (napkin's own keys are preserved):
+ *
+ * - nothing is written down -> nothing to follow (the vault the person moves is found by the walk);
+ * - the line names ANOTHER vault -> that is its person's choice, and a rename of this one changes nothing;
+ * - the line names THIS vault -> it is written to `to`, and the answer says whether the write happened, so a caller
+ *   that cannot write (a read-only config folder) says so instead of promising a rename.
+ *
+ * napkin upstream is untouched: this is the one function the two apps call, and the only writer of that line besides
+ * napkin's own `setGlobalVaultIfUnset` (which never overwrites).
+ */
+export function pointDefaultAt(
+  to: string,
+  from: string,
+  homeDir: string = os.homedir(),
+): { moved: boolean; configPath: string; why?: string } {
+  const configPath = globalConfigPath(homeDir);
+  // BOTH FOLDERS ARE ABSOLUTE PATHS. A relative one resolves against whatever folder the caller's process happens to
+  // run in, which is how two different folders can look like the same vault.
+  if (!path.isAbsolute(to) || !path.isAbsolute(from))
+    return {
+      moved: false,
+      configPath,
+      why: "both folders must be absolute paths",
+    };
+  // THE NEW FOLDER IS A VAULT, NOW: a default pointing at a folder that holds no notes is worse than no default,
+  // because it answers "no vault" for every folder outside it and looks like somebody else's problem.
+  if (!isVaultRoot(to))
+    return {
+      moved: false,
+      configPath,
+      why: `${to} is not a notes vault (it has no .napkin/config.json)`,
+    };
+  const config = namedVault(homeDir);
+  if (config.kind === "none")
+    return { moved: false, configPath, why: "no default is written down" };
+  if (config.kind === "unreadable")
+    return {
+      moved: false,
+      configPath,
+      why: `${configPath} can't be read (${config.why})`,
+    };
+  // The same folder under two names (a link, a trailing slash) is the same vault: asked here and at the real path.
+  const same = (one: string, other: string) =>
+    path.resolve(one) === path.resolve(other) || realOr(one) === realOr(other);
+  if (!same(config.at, from))
+    return {
+      moved: false,
+      configPath,
+      why: `${configPath} names another folder (${config.at}), which is its person's choice`,
+    };
+  // WRITTEN BESIDE AND RENAMED INTO PLACE: a write that fails halfway (a full disk, a kill) must not leave the person
+  // with a config of nothing. Until the rename lands, the old file is exactly as it was.
+  const beside = `${configPath}.${process.pid}.tmp`;
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, ""),
+    );
+    const document =
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(
+      beside,
+      `${JSON.stringify({ ...document, vault: path.resolve(to) }, null, 2)}\n`,
+    );
+    fs.renameSync(beside, configPath);
+    return { moved: true, configPath };
+  } catch (error) {
+    // A read-only config folder is not a lost vault: the notes are where the person put them, and the line is one
+    // more step they can do by hand. Said, never silently dropped — and never after emptying the file.
+    try {
+      fs.rmSync(beside, { force: true });
+    } catch {
+      // nothing of ours to remove
+    }
+    return {
+      moved: false,
+      configPath,
+      why: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 /** Whether the name is taken — by a folder, a file, or a link whose target is away. */
