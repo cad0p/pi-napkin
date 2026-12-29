@@ -169,6 +169,22 @@ Both extensions use napkin's built-in vault resolution. The resolution order is:
 
 Local project vaults take priority when present. No vault yet? Run `napkin init` in the directory you want as the vault root (see `napkin init --list` for templates) — the napkin-context extension surfaces a no-vault guidance message on session start when no vault resolves (no local project vault and no global fallback), so a fresh setup is self-documenting.
 
+### A vault made for you, when the machine has none
+
+Where nobody can run `napkin init` — a managed machine whose notes folder is not a place a vault may be put, such as a piercloud — the session can make one itself. It is **off unless you ask**, in pi's own `settings.json`:
+
+```json
+{
+  "napkin": {
+    "autoVault": { "name": "kb", "place": "~/personal/github" }
+  }
+}
+```
+
+On the first session that finds no vault, the extension runs napkin's own scaffolder (`Napkin.scaffold`, the function behind `napkin init`) at `place/name`, writes `NAPKIN.md` if the scaffolder left none, and makes it the global default when no other vault is configured. It looks in `place` first: **one** vault there is used as it is, **two or more** are left alone (a third would make every reader's "which folder is the vault" ambiguous), and a folder that is already there and is not a vault is never written into.
+
+While the vault still carries the name it was made with (`kb`), the prompt section both apps read adds one sentence: suggest a name of the person's own once — one word, no spaces — and rename the vault when they say yes. A `.napkin/keep-name` file inside the vault ends that for good, and a vault under any other name never sees the sentence.
+
 ## Steering integration
 
 [pi-steering](https://github.com/cad0p/pi-steering) blocks direct commits to protected branches by default (`no-main-commit` / `no-main-commit-github` from the git plugin). The napkin workflow legitimately commits + pushes to `main` inside vaults — note edits and the distill pipeline's scratch worktrees — so pi-napkin ships a **steering plugin** that carves those guards out for napkin vaults:
