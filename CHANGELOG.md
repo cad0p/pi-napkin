@@ -43,6 +43,7 @@ All notable changes to this project will be documented in this file.
 - *(distill)* Saved to your notes opens the commit beside the chat (closes #257)
 - *(distill)* Long chats are read while they work, /distill typed in Pi Roam, the notes' tools offered to the model (closes #256, closes #259, closes #262)
 - *(napkin-context)* Say when the overview's database failed (closes #277) ([#278](https://github.com/cad0p/pi-napkin/pull/278))
+- *(napkin-context)* A vault is made when a machine has none, on by default, called kb (closes #308)
 
 ### 🐛 Bug Fixes
 
