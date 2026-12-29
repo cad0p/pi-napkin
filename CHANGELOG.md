@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [calver-released]
+## [0.8.1] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
 **A notes folder on a disk that is not mounted is no longer replaced by a new one.**
