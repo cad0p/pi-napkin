@@ -504,10 +504,15 @@ it("gives a copy the texts its chat took along, also before the chat's entries h
       model: [note],
     },
   ]);
-  items.push({ id: 5, conversationId: 8, ...did[0] });
   const third = (await run("message", second, 8)).checkpoint;
+  // Still on its way: the copy's requests go on putting them in front.
+  expect((await run("fold", third, 8)).checkpoint.fold).toBe(1);
+  expect(await before([hello, answer, more], 8)).toEqual({
+    messages: [note, hello, answer, more],
+  });
+  items.push({ id: 5, conversationId: 8, ...did[0] });
   expect((await run("fold", third, 8)).status).toBe("terminal");
-  expect(did.length).toBe(1);
+  expect(did.filter((one) => one !== "idle").length).toBe(1);
   expect(await before([hello, answer, more, note], 8)).toEqual({
     messages: [note, hello, answer, more],
   });

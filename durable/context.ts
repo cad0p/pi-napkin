@@ -335,7 +335,8 @@ export function contextExtension(app: App) {
       cursor = page.next;
     } while (cursor !== undefined);
     // The first words are those of the chat it was copied from, not this one's to edit: each request puts the texts there.
-    if (copy && (expected ?? 0) > 0) return { kind: "done" };
+    if (copy && expected !== undefined && expected > 0)
+      return { kind: carrying.length < expected ? "waiting" : "done" };
     // Done, or nothing to move: no words were written yet, or they came after the notes.
     if (done || person === 0) return { kind: "done" };
     // Such an entry is placed when the chat's work allows it, so it may not be in the chat yet.
