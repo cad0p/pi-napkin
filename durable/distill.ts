@@ -618,6 +618,17 @@ export function distillExtension(app: App) {
       runtime.conversationId,
       runtime.taskId,
     );
+  /**
+   * The key a line is written under. A store takes one submission per request id and writes nothing for a
+   * repeat, so two different sentences must not come under one key: the second would be dropped while the
+   * chat remembered it as told.
+   */
+  const keyOf = (text: string): string => {
+    let hash = 0;
+    for (let at = 0; at < text.length; at++)
+      hash = (hash * 31 + text.charCodeAt(at)) | 0;
+    return "late:" + (hash >>> 0).toString(36);
+  };
   /** The line in the chat: what was saved, or why nothing was. */
   const tell = async (
     tx: Any,
@@ -778,6 +789,30 @@ export function distillExtension(app: App) {
               return DONE;
             }, context);
           }
+        }
+        // A CHECK THAT REFUSES IS A SAVE THAT DID NOT HAPPEN (#9023). The landing step's own sentence
+        // goes into the chat it belongs to through the line every other refusal uses, and the try comes
+        // again on the interval. Until this, a save nobody pressed only wrote a log line, and a person
+        // lost notes without being told.
+        if (check.outcome === "refused" && check.repo === "1" && !asked) {
+          const words = String(check.say ?? check.outcome);
+          const chat = await runtime.conversation(id, context);
+          app.log("notes: chat " + String(id) + " not saved: " + words);
+          let line: Any;
+          await runtime.commit(async (tx: Any) => {
+            const kept1 = await tx.doc(KeptDoc, id);
+            // Once per refusal, not once per try: the same words twice would be a pile.
+            if (kept1.failed !== words) {
+              line = { failed: words, again: true };
+              await tell(tx, chat, runtime, keyOf(words), line);
+              kept1.failed = words;
+            }
+            return undefined;
+          }, context);
+          if (line !== undefined) app.told?.(id, line);
+          // The try is the vault interval, and this task keeps it: the line says "tried again by
+          // itself", so the task sleeps until then rather than ending and hoping for a later run.
+          return sleep(now + wait.latestMs);
         }
         if (check.outcome !== "on") {
           const chat = asked
@@ -1157,7 +1192,7 @@ export function distillExtension(app: App) {
             });
           if (late === 0 && kept?.failed !== say) {
             line = { failed: say, again: true };
-            await tell(tx, chat, runtime, "late", line);
+            await tell(tx, chat, runtime, keyOf(say), line);
             (await tx.doc(KeptDoc, id)).failed = say;
           }
           return again({ tries: 0, late: late + 1 }, lateMs(late));
