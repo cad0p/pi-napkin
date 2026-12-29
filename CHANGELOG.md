@@ -2,6 +2,115 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.0] - 2026-12-29
+
+<!-- USER-EDITABLE SECTION START -->
+**What you must change if you come from 0.7.3.**
+
+1. **pi 0.86 or newer is needed** (19 September). Whoever can't update stays on 0.7.3.
+2. **A `pi -p` that a person runs is saved at its end again**, as 0.7.3 did: once, and no timer runs while it works. Still not saved: a subagent, a distill run, and a `pi -p` that an agent started from its shell — a terminal opened from an agent's shell hands `PI_SESSION_ID` on, and a print run carrying it isn't saved. `NAPKIN_DISTILL_AUTO=off` refuses a save anywhere.
+3. **A subagent no longer saves its own session.** What it reports is saved with the chat that started it.
+
+**What behaves differently, with nothing to change:**
+
+- A save happens whenever a chat goes quiet, so sooner and more often than once an hour.
+- A save also commits the other changes waiting in the notes folder, and pushes them if the folder has a remote.
+- With pi-steering, a note that holds a password, or a header that can't be read, is refused; the chat says so once, and the save is tried again on the interval.
+
+**New:**
+
+- **A machine with no notes folder gets one,** on by default: `~/kb`, one vault for the machine, made the default. Nothing is made where napkin's own search already finds a vault, inside a vault, beside two vaults already in the place, into a folder that holds something, or in a `pi -p` or an agent's own session. `napkin.autoVault` names another place or name; it is not the switch. While the folder is still called `kb` the agent is asked to suggest a name of the person's own once, and `.napkin/keep-name` is the remembered no. To keep it off in one folder, say so for `npm:@cadp/pi-napkin` in that folder's `.pi/settings.json` (README has the whole entry): distill stays on, no vault is made.
+- **A notes folder that came with somebody else's repository asks once.** Until the person says yes to that folder nothing of it is saved, distilled or committed, and its `distill.*` settings don't count. The yes is pi's own `/trust` for the folder; the vault named in `~/.config/napkin/config.json` is never asked about, and reading or searching notes isn't either. An untrusted folder's status bar says `distill: off (folder not trusted, use /trust here)`, and a `/distill` typed by hand still works, on the person's own model.
+- **The notes tools, the vault's overview and the distill commands in Pi Roam and bb,** from the pi CLI's own extension.
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- *(napkin-context)* Bump @cad0p/napkin to 0.14.0-20261119.6, reuse vault walks for 5 s in kb_search (closes #130) ([#131](https://github.com/cad0p/pi-napkin/pull/131))
+- *(napkin-context)* Build the vault overview in a worker thread (closes #132) ([#133](https://github.com/cad0p/pi-napkin/pull/133))
+- *(distill)* Ops pipeline by default — scratch dir and napkin land, no worktree (closes #176)
+- *(distill)* A session claim confirmed by the vault, and a per-vault cap (closes #182)
+- *(napkin-context)* Kb_search runs napkin's async search, napkin 0.14.0-20261208.2 (closes #187) ([#190](https://github.com/cad0p/pi-napkin/pull/190))
+- *(distill)* Refuse auto-distill in a session that records a subagents:role entry (closes #186) ([#191](https://github.com/cad0p/pi-napkin/pull/191))
+- *(piercloud)* Durable/ and bb/ halves for a piercloud slice (closes #213)
+- *(pc)* The Memory page gets an Edit your notes tab that frames the knowledge base editor at docs.<alias> (closes #229)
+- *(steering)* Refuse a write or edit that would leave a vault note with invalid frontmatter (closes #105)
+- *(distill)* One prompt for every host, facts about the person, no password in a note (closes #239, closes #243, closes #244)
+- *(context)* The vault's tools, overview and sentence in Pi Roam and bb, from the CLI's own extension (closes #247)
+- *(distill)* Save when a session goes quiet, before its prompt leaves the cache (closes #250)
+- *(distill)* Limits, retries and failures in chats, like the CLI's (closes #241)
+- *(context)* A short note per folder, first in every chat and current after a rewind (closes #249)
+- *(distill)* Saved to your notes opens the commit beside the chat (closes #257)
+- *(distill)* Long chats are read while they work, /distill typed in Pi Roam, the notes' tools offered to the model (closes #256, closes #259, closes #262)
+- *(napkin-context)* Say when the overview's database failed (closes #277) ([#278](https://github.com/cad0p/pi-napkin/pull/278))
+- *(napkin-context)* A vault is made when a machine has none, on by default, called kb (closes #308)
+
+### 🐛 Bug Fixes
+
+- *(distill)* Past-tense overlap-notice wording (closes #104)
+- *(distill)* Preflight the napkin CLI and surface a repair notice when missing (closes #109)
+- *(package)* Ship CHANGELOG.md so Pi shows Extension Updates (closes #114)
+- *(napkin-context)* Skip the overview when the session has one; build it in the background, never trigger a turn (closes #126)
+- *(napkin-context)* Build the vault overview in a child process (closes #139) ([#140](https://github.com/cad0p/pi-napkin/pull/140))
+- *(napkin-context)* No in-thread overview build after the child fails or times out (closes #161) ([#162](https://github.com/cad0p/pi-napkin/pull/162))
+- *(distill)* Auto-distill only in the top-level session, never in subagent sessions (closes #116) ([#163](https://github.com/cad0p/pi-napkin/pull/163))
+- *(distill)* Sweep finished merged worktrees at spawn and close the never-spawned leak (closes #166)
+- *(distill)* Integrate against origin inside the worktree + two-commit session autocommit ([#170](https://github.com/cad0p/pi-napkin/pull/170))
+- *(distill)* Non-blocking distill spawn (closes #173)
+- *(distill)* A distill child cannot act as the session it distills (closes #111)
+- *(distill)* Fence allows a pipeline inside && / || and napkin <cmd> --help; ops prompt names napkin as the only executable (closes #180)
+- *(distill)* Fence allows napkin read-only file and daily path/read subcommands (closes #183)
+- *(distill)* NAPKIN_DISTILL_AUTO=off turns auto-distill off for one pi process (closes #188)
+- *(distill)* Ops prompt names the previous boundary by timestamp and the user message it follows (closes #195) ([#198](https://github.com/cad0p/pi-napkin/pull/198))
+- *(distill)* Fence allows napkin --vault <the run's own vault> (ops mode) and tool_search (closes #194) ([#197](https://github.com/cad0p/pi-napkin/pull/197))
+- *(distill)* Prune the errors dir after 14 days, rotate child-refusals.log, and keep tests out of the real cache root (closes #196) ([#199](https://github.com/cad0p/pi-napkin/pull/199))
+- *(napkin-context)* Set the vault mandate as a system prompt section, not a forced prompt (closes #209) ([#210](https://github.com/cad0p/pi-napkin/pull/210))
+- *(piercloud)* The release signs the archive (Ed25519 .sig, public half in docs/piercloud.pub.pem) (closes #217)
+- *(piercloud)* The release public key lives at the root (piercloud-release.pub), so this merge cuts the first signed archive (closes #219)
+- *(pc)* The slice halves' names say pc: pc.json, release pc-v<version>, key PC_RELEASE_KEY / pc-release.pub (closes #221)
+- *(pc)* The pc release is the reproducible archive and its sha256, with no signature and no secret (closes #225)
+- *(distill)* Name the child session <name>-distill when the parent is named (closes #223)
+- *(pc)* The knowledge base in a slice is <home>/docs (closes #227)
+- *(context)* A chat forked before its notes and overview gets them, and the notes don't wait (closes #254)
+- *(context)* A new chat in bb gets its notes and the overview, and says what was saved (closes #264)
+- *(context)* The notes come before the chat's first words in every request that reads it (closes #266)
+
+### 💼 Other
+
+- Bump @cad0p/napkin to 0.14.0-20261119.9 (closes #134) ([#136](https://github.com/cad0p/pi-napkin/pull/136))
+- Bump @cad0p/napkin to 0.14.0-20261119.11 (closes #137) ([#138](https://github.com/cad0p/pi-napkin/pull/138))
+- Bump @cad0p/napkin to 0.14.0-20261119.12 (closes #141) ([#142](https://github.com/cad0p/pi-napkin/pull/142))
+- Bump @cad0p/napkin to 0.14.0-20261119.13 (closes #143) ([#144](https://github.com/cad0p/pi-napkin/pull/144))
+- Bump @cad0p/napkin to 0.14.0-20261119.14 (closes #145) ([#146](https://github.com/cad0p/pi-napkin/pull/146))
+- Bump @cad0p/napkin to 0.14.0-20261120.2, folder-term rows and content ignore fingerprint (closes #153) ([#154](https://github.com/cad0p/pi-napkin/pull/154))
+- Bump @cad0p/napkin to 0.14.0-20261120.3, cold batch build (closes #157) ([#158](https://github.com/cad0p/pi-napkin/pull/158))
+- Bump @cad0p/napkin to 0.14.0-20261120.4, frontmatter without gray-matter's cache (closes #159) ([#160](https://github.com/cad0p/pi-napkin/pull/160))
+- Bump @cad0p/napkin to 0.14.0-20261208.4 (land: symlinked vault, clean filters) (closes #192) ([#193](https://github.com/cad0p/pi-napkin/pull/193))
+- Bump @cad0p/napkin to 0.14.0-20261208.6, FTS5 search store behind search.engine (closes #200) ([#201](https://github.com/cad0p/pi-napkin/pull/201))
+- Bump @cad0p/napkin to 0.14.0-20261208.9 (per-directory freshness walk, napkin #148) (closes #204)
+- Bump @cad0p/napkin to 0.14.0-20261208.10 (FTS build lock published with its owner, napkin #159) (closes #206)
+- Bump @cad0p/napkin to 0.14.0-20261214.0 (closes #211)
+- Bump @cad0p/napkin to 0.14.0-20261223.0, the FTS5-by-default release (closes #231)
+- Bump @cad0p/napkin to 0.14.0-20261223.1, the fused word/name list release (closes #233)
+- The first search of a session answers from the index and refreshes in the background (closes #235)
+
+### ⚡ Performance
+
+- *(napkin-context)* Fork the overview child with a 4 MB young generation (closes #147) ([#148](https://github.com/cad0p/pi-napkin/pull/148))
+- *(napkin-context, distill)* Resolve the vault through @cad0p/napkin/vault and load the SDK lazily, outside jiti (closes #149) ([#150](https://github.com/cad0p/pi-napkin/pull/150))
+- *(napkin-context)* Build the overview in the child through @cad0p/napkin/overview (closes #151) ([#152](https://github.com/cad0p/pi-napkin/pull/152))
+- *(napkin-context)* Fork the overview child with a 2 MB young generation and one malloc arena (closes #155) ([#156](https://github.com/cad0p/pi-napkin/pull/156))
+
+### 🧪 Testing
+
+- *(distill)* Assert the spawn path's session reads structurally, not by wall clock (closes #202) ([#203](https://github.com/cad0p/pi-napkin/pull/203))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Publish the piercloud archive as its own release piercloud-v<version> (closes #215)
+- MacOS runs once a day, not on every change (closes #279) ([#280](https://github.com/cad0p/pi-napkin/pull/280))
+
+
 ## [0.7.3] - 2026-08-24
 
 <!-- USER-EDITABLE SECTION START -->
