@@ -21,6 +21,7 @@ import {
   isAutoDistillEligible,
   SUBAGENT_ROLE_CUSTOM_TYPE,
   sessionRecordsSubagentRole,
+  takeFirstSession,
 } from "./session-eligibility";
 
 /**
@@ -176,6 +177,48 @@ describe("auto-distill session-role signal (issue #116)", () => {
     // default only exists on hosts that do expose it.
     expect(isAutoDistillEligible({ hasUI: true }, NO_AUTO_ENV)).toBe(true);
     expect(isAutoDistillEligible({ hasUI: false }, NO_AUTO_ENV)).toBe(false);
+  });
+});
+
+describe("a person's own pi -p saves at its end (issue #295)", () => {
+  const PI = { PI_CODING_AGENT: "true" };
+  const print = { hasUI: false, mode: "print" } as const;
+
+  test("the first session of a pi -p, also with --mode json", () => {
+    expect(isAutoDistillEligible(print, PI, true)).toBe(true);
+    expect(isAutoDistillEligible({ ...print, mode: "json" }, PI, true)).toBe(
+      true,
+    );
+  });
+
+  test("not a later session of the process, nor a child with the parent's window", () => {
+    expect(isAutoDistillEligible(print, PI, false)).toBe(false);
+    expect(isAutoDistillEligible({ ...print, hasUI: true }, PI, true)).toBe(
+      false,
+    );
+  });
+
+  test.each([
+    ["an agent's shell started it", { PI_SESSION_ID: "abc" }],
+    ["it is a distill's own run", { NAPKIN_DISTILL_NO_RECURSE: "1" }],
+    ["the process opted out", { NAPKIN_DISTILL_AUTO: "off" }],
+    ["the program isn't pi", { PI_CODING_AGENT: undefined }],
+  ])("not when %s", (_why, env) => {
+    expect(isAutoDistillEligible(print, { ...PI, ...env }, true)).toBe(false);
+  });
+
+  test("not with a subagent's role entry", () => {
+    const sessionManager = SessionManager.inMemory("/vault");
+    sessionManager.appendCustomEntry(SUBAGENT_ROLE_CUSTOM_TYPE, { v: 1 });
+    expect(isAutoDistillEligible({ ...print, sessionManager }, PI, true)).toBe(
+      false,
+    );
+  });
+
+  test("only one session of a process is the first", () => {
+    const key = Symbol.for("pi-napkin.distill.sessions-seen");
+    Reflect.deleteProperty(globalThis, key);
+    expect([takeFirstSession(), takeFirstSession()]).toEqual([true, false]);
   });
 });
 
@@ -511,6 +554,33 @@ describe("auto-distill eligibility wiring (issue #116)", () => {
     expect(fs.existsSync(path.join(vault, ".git"))).toBe(false);
     expect(notifyCalls).toEqual([]);
     expect(armedIntervals).toHaveLength(0);
+  });
+
+  test("a person's own pi -p: arms no interval and spawns on shutdown", async () => {
+    vault = createVault(true);
+    const sm = createSession(vault);
+    const { api, captured } = makeMockExtensionAPI();
+    distillExtension(api as never);
+    const { ui } = makeFakeUI();
+    const ctx = { ...makeUICtx(sm, vault, ui, "print"), hasUI: false };
+    const saved = [process.env.PI_CODING_AGENT, process.env.PI_SESSION_ID];
+    process.env.PI_CODING_AGENT = "true";
+    delete process.env.PI_SESSION_ID;
+    Reflect.deleteProperty(
+      globalThis,
+      Symbol.for("pi-napkin.distill.sessions-seen"),
+    );
+    try {
+      await captured.handlers.session_start({ reason: "startup" }, ctx);
+      expect(armedIntervals).toHaveLength(0);
+      await captured.handlers.session_shutdown({ reason: "quit" }, ctx);
+      expect(countWorktrees(vault)).toBe(1);
+    } finally {
+      const [agent, session] = saved;
+      if (agent === undefined) delete process.env.PI_CODING_AGENT;
+      else process.env.PI_CODING_AGENT = agent;
+      if (session !== undefined) process.env.PI_SESSION_ID = session;
+    }
   });
 
   test("top-level TUI session: arms the interval and spawns on shutdown", async () => {
