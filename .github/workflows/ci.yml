@@ -137,12 +137,39 @@ jobs:
       - name: Assert the packed tarball contains the build helper and shared/
         run: |
           packed="$(npm pack --dry-run --json 2>/dev/null)"
-          for file in extensions/distill/create-workspace.mjs extensions/napkin-context/context-tool.mjs shared/distill/prompt.ts; do
+          for file in extensions/distill/create-workspace.mjs extensions/napkin-context/context-tool.mjs shared/distill/prompt.ts dist/pi-roam/notes/notes-tool.mjs dist/pi-roam/distill/land.mjs; do
             grep -q "$file" <<< "$packed" || {
               echo "::error::the packed tarball is missing $file"
               exit 1
             }
           done
+      # What an ordinary Pi Roam installs: the two programs answer in a tree without pi, and nothing is written unasked.
+      - name: Build the two plugins for Pi Roam and ask their programs
+        run: |
+          set -euo pipefail
+          node scripts/build-npm.mjs
+          for file in dist/pi-roam/*/README.md dist/pi-roam/*/plugin.json dist/pi-roam/*/worker.ts; do echo "$file"; done
+          test ! -e dist/pi-roam/notes/package.json
+          test ! -e dist/pi-roam/distill/package.json
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/node_modules/@cad0p" "$smoke/vault/.napkin"
+          ln -s "$PWD/node_modules/@cad0p/napkin" "$smoke/node_modules/@cad0p/napkin"
+          cp -r dist/pi-roam "$smoke/plugins"
+          echo '{"vault":{"root":".."}}' > "$smoke/vault/.napkin/config.json"
+          printf '# Vault\n\nthe zebracorn lives here\n' > "$smoke/vault/NAPKIN.md"
+          cd "$smoke"
+          export XDG_CONFIG_HOME="$smoke/config" XDG_STATE_HOME="$smoke/state"
+          node plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_read","params":{"file":"x"}}' | tee /dev/stderr | grep -q 'no notes folder'
+          node plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=refused'
+          cd vault
+          mkdir animals
+          printf '# Quokka\n\nquokkas live here\n' > animals/quokka.md
+          node ../plugins/notes/notes-tool.mjs '{"op":"notes"}' | tee /dev/stderr | grep -q zebracorn
+          node ../plugins/notes/notes-tool.mjs '{"op":"message"}' | tee /dev/stderr | grep -q animals
+          node ../plugins/notes/notes-tool.mjs '{"op":"call","tool":"kb_search","params":{"query":"zebracorn"}}' | tee /dev/stderr | grep -q NAPKIN
+          git init -q && git add -A && git commit -qm notes
+          node ../plugins/distill/land.mjs --check | tee /dev/stderr | grep -q 'outcome=ask'
       # What a slice lays: a file missing from its list, or an import that does not resolve, shows here.
       - name: Build the plugin folder for Pi Roam
         run: node scripts/build-durable.mjs "$(mktemp -d)/pc-distill"

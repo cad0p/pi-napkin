@@ -3,6 +3,9 @@ import { plugin } from "@earendil-works/pi-roam/v1";
 
 export const distillPlugin = plugin("pc.distill");
 
+/** Whether this Pi Roam shows one commit beside a chat, by a patch of its own. scripts/build-roam.mjs writes false. */
+export const PATCHED = true;
+
 export const messages = distillPlugin.messages({
   en: {
     run: "Distill: save to your notes now",

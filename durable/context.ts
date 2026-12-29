@@ -35,6 +35,8 @@ export type App = {
     context: Any,
   ): Promise<unknown> | undefined;
   log(message: string): void;
+  /** Said instead of ELSEWHERE_LINE; such a chat's requests then go without the sentence, and that is no failure. */
+  readonly elsewhere?: string;
   /** Where the app draws no entry of a plugin (bb): says the line itself. */
   told?(conversation: unknown, line: string): void;
 };
@@ -94,6 +96,7 @@ export async function ask(
   request: object,
   seconds: number,
   context: Any,
+  elsewhere?: string,
 ): Promise<Record<string, Any>> {
   let out = "";
   let err = "";
@@ -119,9 +122,12 @@ export async function ask(
     // The vault and its command are on the slice; a chat may run on another machine, over ssh.
     if (
       got?.value?.exitCode === 127 ||
-      /ENOENT|not[ _]found/i.test(String(got?.error?.message ?? ""))
-    )
-      return { error: ELSEWHERE_LINE, line: ELSEWHERE_LINE };
+      /ENOENT|not[ _]found/i.test(String(got?.error?.message ?? "")) ||
+      (elsewhere !== undefined && err.includes("Cannot find module"))
+    ) {
+      const line = elsewhere ?? ELSEWHERE_LINE;
+      return { error: line, line };
+    }
     return {
       error:
         errorLine(err) ||
@@ -268,6 +274,7 @@ export function contextExtension(app: App) {
                   { op },
                   op === "notes" ? PROMPT_S : OVERVIEW_S,
                   context,
+                  app.elsewhere,
                 );
       }
       const chat = await runtime.conversation(id, context);
@@ -491,6 +498,7 @@ export function contextExtension(app: App) {
                 { op: "call", tool: name, params },
                 CALL_S,
                 context,
+                app.elsewhere,
               );
         return got.error === undefined
           ? { output: got.content }
@@ -520,7 +528,14 @@ export function contextExtension(app: App) {
                   { op: "prompt" },
                   PROMPT_S,
                   context,
+                  app.elsewhere,
                 );
+          if (
+            app.elsewhere !== undefined &&
+            got.line === app.elsewhere &&
+            !shown
+          )
+            return undefined;
           if (got.section) {
             sentences.set(folder, String(got.section));
             return String(got.section);
