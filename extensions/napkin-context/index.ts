@@ -53,6 +53,7 @@ import { autoVaultSetting, makeVault, nameHint } from "./auto-vault";
 function makeVaultFromSettings(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
+  say?: (line: string) => void,
 ): VaultInfo | null {
   if (ctx.mode !== "tui") return null;
   let raw: unknown;
@@ -63,7 +64,10 @@ function makeVaultFromSettings(
   } catch {
     // A settings file pi cannot read is not a reason to leave the machine without notes.
   }
-  return makeVault(autoVaultSetting(raw));
+  const setting = autoVaultSetting(raw);
+  return say === undefined
+    ? makeVault(setting)
+    : makeVault(setting, undefined, say);
 }
 
 /**
@@ -77,13 +81,14 @@ function reportNoVault(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   e: unknown,
+  said?: string,
 ): void {
   if (!(e instanceof Error && e.name === "VaultNotFoundError")) return;
   sendCustomMessageOnce({
     poster: pi,
     sm: ctx.sessionManager as Partial<SessionManager>,
     customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
-    content: e.message,
+    content: said ?? e.message,
     onFallbackFailure: (err) => {
       if (ctx.hasUI) {
         ctx.ui.notify(
@@ -346,10 +351,15 @@ function overviewChildTimeoutMs(): number {
     : OVERVIEW_CHILD_TIMEOUT_MS;
 }
 
-function getNapkin(cwd: string): Napkin {
+function getNapkin(cwd: string, configDir?: string | null): Napkin {
   // The SDK is loaded here, on first use, not at extension load (#149).
   const { Napkin } = loadNapkinSdk();
-  return new Napkin(cwd, {
+  // THE VAULT THE SESSION RESOLVED, when there is one — by its CONFIG FOLDER, not its content folder: a vault
+  // whose `vault.root` points outside itself resolves back to a different vault (or to none) from its content
+  // path, and the tools would read the wrong notes. napkin's own resolver reads the config without a BOM and
+  // follows only the ordinary `.napkin` layout, so `findVault(cwd)` answers "no vault" for a named nested vault
+  // or a BOM'd config: both are cured from the config folder, which is the marker itself.
+  return new Napkin(configDir ?? cwd, {
     searchFreshnessMs: SEARCH_FRESHNESS_MS,
     backgroundRefresh: SEARCH_BACKGROUND_REFRESH,
   });
@@ -411,9 +421,12 @@ function formatOverview(overview: RawOverview): OverviewPayload | null {
  * freezes pi for seconds and keeps up to ~1 GB resident, and a child most
  * often fails on a heavily loaded machine, where that build is slowest.
  */
-async function getOverview(cwd: string): Promise<RawOverview> {
+async function getOverview(
+  cwd: string,
+  configDir?: string | null,
+): Promise<RawOverview> {
   try {
-    const n = getNapkin(cwd);
+    const n = getNapkin(cwd, configDir);
     // napkin >= 0.12.3 ships the fork's defaults (collapseDepth 2, maxRows
     // 100) in DEFAULT_CONFIG, so the extension must not diverge from napkin —
     // it relies on napkin's defaults, overridable via the vault config.
@@ -500,7 +513,10 @@ export default function (pi: ExtensionAPI) {
    * exit. The child is always SIGKILLed here once settled, so none of its
    * memory is retained and no orphan outlives the build.
    */
-  function runOverviewInChild(cwd: string): Promise<RawOverview> {
+  function runOverviewInChild(
+    cwd: string,
+    configDir?: string | null,
+  ): Promise<RawOverview> {
     return new Promise<RawOverview>((resolve, reject) => {
       __overviewChildPid.pid = null;
       let child: ChildProcess;
@@ -589,7 +605,9 @@ export default function (pi: ExtensionAPI) {
       });
 
       try {
-        child.send({ cwd }, (err) => {
+        // The config folder of the vault the session resolved, for the same reason the tools get it: a
+        // nested or BOM'd-config vault is not reachable from the session's folder (see getNapkin).
+        child.send({ cwd: configDir ?? cwd }, (err) => {
           if (err) settle(false, err);
         });
       } catch (err) {
@@ -617,8 +635,8 @@ export default function (pi: ExtensionAPI) {
     await new Promise<void>((resolve) => setImmediate(resolve));
     try {
       const raw = overviewChildDisabled()
-        ? await getOverview(ctx.cwd)
-        : await runOverviewInChild(ctx.cwd);
+        ? await getOverview(ctx.cwd, vaultConfigPath)
+        : await runOverviewInChild(ctx.cwd, vaultConfigPath);
       const problem = raw?.problem;
       if (
         problem &&
@@ -720,17 +738,31 @@ export default function (pi: ExtensionAPI) {
       // name another place. Only "no vault found" is cured: napkin throws the
       // same VaultNotFoundError for a refused legacy layout, which is a fact
       // about a vault that already exists, so the message is what says which.
+      // THE MAKER'S OWN LINE IS WHAT AN AGENT SHOULD READ WHEN IT REFUSED. napkin's sentence sends an agent
+      // to `napkin init`, and that init writes the machine's default when it makes a vault
+      // (napkin's commands/init.ts) — the very line a refusal may just have kept. A refusal that said
+      // nothing (two vaults beside the place, a folder inside a vault) leaves napkin's message alone.
+      const said: string[] = [];
       const made =
         e instanceof Error &&
         e.name === "VaultNotFoundError" &&
         e.message.startsWith("No napkin vault found")
-          ? makeVaultFromSettings(pi, ctx)
+          ? makeVaultFromSettings(pi, ctx, (line) => said.push(line))
           : null;
       if (made === null) {
         hasVault = false;
         vaultRoot = null;
         vaultConfigPath = null;
-        reportNoVault(pi, ctx, e);
+        reportNoVault(
+          pi,
+          ctx,
+          e,
+          said.length
+            ? said
+                .map((line) => line.replace(/^\[napkin-context\] /, ""))
+                .join("\n")
+            : undefined,
+        );
         return;
       }
       vault = made;
@@ -1017,7 +1049,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd);
+      const n = getNapkin(ctx.cwd, vaultConfigPath);
       const page = params.page ?? 1;
       // Async: on a large vault a sync search holds pi's event loop for
       // seconds (UI and timers frozen). Same results, same options; the
@@ -1100,7 +1132,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd);
+      const n = getNapkin(ctx.cwd, vaultConfigPath);
       const result = n.read(params.file, {
         section: params.section,
         page: params.page,
@@ -1139,7 +1171,7 @@ export default function (pi: ExtensionAPI) {
       file: Type.String({ description: "File name or path" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const n = getNapkin(ctx.cwd);
+      const n = getNapkin(ctx.cwd, vaultConfigPath);
       let headings: { level: number; text: string; line: number }[];
       try {
         headings = n.outline(params.file);

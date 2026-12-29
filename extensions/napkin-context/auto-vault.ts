@@ -12,6 +12,15 @@
  * settings can say another place or name (`napkin.autoVault` = {name, place}); that is how a piercloud
  * puts its notes where its Docs links them, and it is NOT the switch that turns this on.
  *
+ * WHEN THE NOTES ARE SOMEWHERE ELSE. A machine whose napkin config names a vault (`vault` in
+ * `$XDG_CONFIG_HOME/napkin/config.json`) has notes even when that folder is away right now (a disk
+ * that is not mounted, a folder somebody moved): finding nothing there is not the same as having
+ * none, and napkin reads a stale path as unset, so a maker that ran anyway would put `~/kb` beside
+ * the person's notes and REPLACE the line that names them. So nothing is made and nothing is
+ * written, and one line says the notes at that path are not there right now. A link sitting at the
+ * vault's own name and pointing at a folder that is away is left exactly as it is: `lstat` asks
+ * rather than `exists`, and only a folder this run made itself is ever removed again.
+ *
  * WHAT IT NEVER DOES. Nothing runs when napkin's own search answers: the folder's walk upward, or the
  * global default (`findVault`). His Goldmine, a vault cloned in a project, a vault a person made by
  * hand — the session uses that vault and this file is never reached. And it makes nothing inside an
@@ -38,6 +47,7 @@ import * as path from "node:path";
 import {
   findAncestorVault,
   findVault,
+  globalConfigPath,
   setGlobalVaultIfUnset,
   type VaultInfo,
 } from "@cad0p/napkin/vault";
@@ -153,6 +163,108 @@ function vaultUnder(place: string): { one: string | null; many: boolean } {
   return { one: found.length === 1 ? found[0] : null, many: found.length > 1 };
 }
 
+/**
+ * What napkin's own config says about a vault: one is named (`at`), none is (`none`), or the file
+ * cannot be told from (`unreadable` — and then nothing here may write, because napkin's own writer
+ * starts from an empty object on a parse error and would replace what it could not read).
+ */
+export type ConfigVault =
+  | { kind: "none" }
+  | { kind: "named"; at: string }
+  | { kind: "unreadable"; configPath: string; why: string };
+
+/**
+ * The vault napkin's own config already names — `vault` in `$XDG_CONFIG_HOME/napkin/config.json` —
+ * whether or not that folder is there right now.
+ *
+ * napkin's resolver counts a stale path (a disk that is not mounted, a folder that moved) as unset,
+ * so `findVault` says "no vault" and `setGlobalVaultIfUnset` would write over it. That is the one
+ * case where making a vault here would not fill a gap but destroy a choice: a machine whose notes are
+ * away has notes. This reads the line as it is written, in napkin's own resolution (`~` and `~/` in
+ * the person's home, anything else beside the config file), and says nothing about whether it exists.
+ *
+ * ONLY A CONFIG THAT IS NOT THERE SAYS "nothing is written down". One that is there and cannot be read
+ * or parsed is not empty — napkin's own writer starts from `{}` on a parse error and would write over
+ * it, losing every other key — so that is `unreadable`, and the caller refuses.
+ */
+export function namedVault(homeDir: string = os.homedir()): ConfigVault {
+  const configPath = globalConfigPath(homeDir);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(
+      fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, ""),
+    );
+  } catch (error) {
+    // A config that is itself a LINK to a file on a disk that is not mounted answers ENOENT too — and that
+    // is somebody's config, not an absent one: `lstat` tells them apart.
+    if (
+      (error as { code?: unknown }).code === "ENOENT" &&
+      !nameTaken(configPath)
+    )
+      return { kind: "none" };
+    return {
+      kind: "unreadable",
+      configPath,
+      why: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+    return { kind: "unreadable", configPath, why: "it is not a JSON object" };
+  const named = (raw as Record<string, unknown>).vault;
+  // napkin's own test for "no vault named": missing, null, or the empty string.
+  if (named === undefined || named === null || named === "")
+    return { kind: "none" };
+  if (typeof named !== "string" || named.trim() === "")
+    return {
+      kind: "unreadable",
+      configPath,
+      why: '"vault" holds something that is not a folder name',
+    };
+  const home = path.resolve(homeDir);
+  return {
+    kind: "named",
+    at:
+      named === "~" || named.startsWith("~/")
+        ? path.join(home, named.slice(1))
+        : path.resolve(path.dirname(configPath), named),
+  };
+}
+
+/** The one sentence about notes that are named and not there: stderr and an agent get the same words. */
+export function awaySentence(
+  at: string,
+  homeDir: string = os.homedir(),
+): string {
+  return `the notes at ${at} aren't there right now, and nothing was changed: if they are on a disk or a network folder, connect it; if that folder moved, name the new one as "vault" in ${globalConfigPath(homeDir)}`;
+}
+
+/** The one sentence about a config nothing can be told from: stderr and an agent get the same words. */
+export function unreadableSentence(configPath: string, why: string): string {
+  return `${configPath} can't be read (${why}), so no notes vault was made and nothing was changed: fix that file, or name the notes folder in it as "vault"`;
+}
+
+/** Whether the name is taken — by a folder, a file, or a link whose target is away. */
+function nameTaken(target: string): boolean {
+  try {
+    // `lstat`, never `exists`: a link to a folder that is not mounted is still somebody's link, and
+    // `exists` answers "no" for it (it follows the link into the disk that is not there).
+    fs.lstatSync(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The folder a link at `dir` points at (whether it is there or not); null when `dir` is not a link. */
+function linkTarget(dir: string): string | null {
+  try {
+    if (!fs.lstatSync(dir).isSymbolicLink()) return null;
+    return path.resolve(path.dirname(dir), fs.readlinkSync(dir));
+  } catch {
+    return null;
+  }
+}
+
 /** `dir`, followed through a symlink when it is one (`dir` itself when it cannot be read). */
 function realOr(dir: string): string {
   try {
@@ -171,6 +283,12 @@ function useVault(dir: string, homeDir: string): VaultInfo {
   // The default is read back only where `<dir>/.napkin` exists (napkin's own check), so a vault in the
   // nested `.obsidian/.napkin` layout cannot be one: writing it would leave a line nothing reads.
   if (!fs.existsSync(path.join(dir, ".napkin"))) return vault;
+  // A line that is already written down is the person's, even when it points at a folder that is away
+  // right now: napkin counts a stale path as unset, so writing here would replace their notes with
+  // this one. Only a machine with no name at all gets one. (`makeVault` refuses in that case before
+  // it gets here; this is the same rule, at the one place that writes — and a config nothing can be
+  // told from is not written over either.)
+  if (namedVault(homeDir).kind !== "none") return vault;
   try {
     // An existing choice is never overwritten. A read-only config folder is not a reason to lose a
     // vault that is on disk, so its failure stops here.
@@ -184,13 +302,18 @@ function useVault(dir: string, homeDir: string): VaultInfo {
 /**
  * Make the vault the setting names, or use the one already there.
  *
+ * Nothing is made, and nothing at all is written, when napkin's config already names a vault that is
+ * away right now (see {@link namedVault}): the person's notes are elsewhere, not missing.
+ *
  * Returns the resolved vault, or null when nothing was made. Never throws: a session that cannot make
- * a vault goes on as before, with napkin's own message, and the reason is one line on stderr — a
- * silent nothing is what leaves a person with three dead tools and no idea why.
+ * a vault goes on as before, with napkin's own message, and the reason is one line — a silent nothing is
+ * what leaves a person with three dead tools and no idea why. `say` is where that line goes (stderr by
+ * default; a caller that answers a person or an agent passes its own, so the two say the same words).
  */
 export function makeVault(
   setting: AutoVaultSetting,
   homeDir: string = os.homedir(),
+  say: (line: string) => void = (line) => console.error(line),
 ): VaultInfo | null {
   const place = expandHome(setting.place, homeDir);
   const target = path.join(place, setting.name);
@@ -198,28 +321,79 @@ export function makeVault(
   // this call's to remove again if the scaffolder breaks halfway.
   let halfMade = false;
   try {
+    // A VAULT THIS MACHINE NAMES IS NOT ONE TO MAKE BESIDE. Named by this package, by `napkin init`, or
+    // by the person by hand, the `vault` line is the one thing that says where somebody's notes are.
+    const config = namedVault(homeDir);
+    // A config that cannot be told from is not an empty one: making a vault here would end with napkin's
+    // writer replacing the file it could not parse (it starts from {}), taking every other key with it.
+    if (config.kind === "unreadable") {
+      say(
+        `[napkin-context] no notes vault was made: ${unreadableSentence(config.configPath, config.why)}`,
+      );
+      return null;
+    }
+    if (config.kind === "named") {
+      // Named and THERE — in either layout — is the machine's vault, and nothing is made beside it.
+      // (napkin's own resolver follows only the ordinary layout, so a nested one arrives here.)
+      if (isVaultRoot(config.at)) return useVault(config.at, homeDir);
+      // Named and AWAY is not absent: a disk that is not mounted, a folder that moved. Nothing is made,
+      // nothing is written — the line that names them stays exactly as it is.
+      say(
+        `[napkin-context] no notes vault was made: ${awaySentence(config.at, homeDir)}`,
+      );
+      return null;
+    }
     // Inside a vault that already exists, nothing is made: an inner vault would answer for everything
     // under it, and the outer one would keep answering for everything else. A place that is itself a
     // symlink hides that from the walk, so both the path and what it points at are asked.
     if (findAncestorVault(place) || findAncestorVault(realOr(place)))
       return null;
+    // A LINK at the vault's name that does not lead to a vault is this machine's own way to its notes, and
+    // its notes are not there: a disk that is not mounted, a folder that moved, a mount point standing empty.
+    // Asked BEFORE the listing, because the listing cannot always see such a link (nothing under it can be
+    // read) and would then take a vault beside it as the machine's instead. `lstat` and not `exists`,
+    // always: `exists` answers "no" for a link into a disk that is not mounted.
+    if (!isVaultRoot(target)) {
+      const linked = linkTarget(target);
+      if (linked !== null) {
+        say(
+          `[napkin-context] no notes vault was made: ${awaySentence(linked, homeDir)} (${target} is a link to that folder)`,
+        );
+        return null;
+      }
+    }
     const existing = vaultUnder(place);
     if (existing.one) return useVault(existing.one, homeDir);
     // Two vaults beside each other make every reader's "which one" answer ambiguous; a third made here
     // would be one more of them.
     if (existing.many) return null;
-    // A folder that is already there is somebody's: taken names are never written into, and a vault
-    // that is already one is used as it is.
-    if (fs.existsSync(target)) {
+    // A name that is already taken is somebody's: taken names are never written into, and a vault that
+    // is already one is used as it is. `lstat`, so a file, a folder and a link whose target is there all
+    // count (the link whose target is away was answered above).
+    if (nameTaken(target)) {
       if (isVaultRoot(target)) return useVault(target, homeDir);
-      console.error(
+      // Not a link (those are answered above), so this is a folder or a file that is not a vault: somebody's.
+      say(
         `[napkin-context] no notes vault was made in ${place}: ${target} is already a folder, and it is not a vault`,
       );
       return null;
     }
     const { Napkin } = loadNapkinSdk();
     fs.mkdirSync(place, { recursive: true });
-    halfMade = true;
+    // The folder this call makes is the only one it may remove again. `mkdir` without `recursive`
+    // is the test for it: it succeeds here, or the name became another session's in the meantime —
+    // and that one is never this call's to delete, nor one to write a second vault into.
+    try {
+      fs.mkdirSync(target);
+      halfMade = true;
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "EEXIST") throw error;
+      if (isVaultRoot(target)) return useVault(target, homeDir);
+      say(
+        `[napkin-context] no notes vault was made in ${place}: ${target} was taken while this was making one, and it is not a vault`,
+      );
+      return null;
+    }
     Napkin.scaffold(target);
     // A whole vault from here on: nothing below may remove it.
     halfMade = false;
@@ -236,9 +410,7 @@ export function makeVault(
       }
     }
     const why = error instanceof Error ? error.message : String(error);
-    console.error(
-      `[napkin-context] no notes vault was made in ${place}: ${why}`,
-    );
+    say(`[napkin-context] no notes vault was made in ${place}: ${why}`);
     return null;
   }
 }
