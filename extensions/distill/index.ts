@@ -11,6 +11,7 @@ import type {
   ExtensionContext,
   ExtensionUIContext,
   SessionEntry,
+  SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
@@ -76,6 +77,12 @@ import {
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
 import { shouldDistillOnShutdown } from "./should-distill-on-shutdown";
+import {
+  askVaultTrust,
+  trustPlace,
+  untrustedStatus,
+  vaultTrust,
+} from "./vault-trust";
 
 /**
  * Distill subprocesses run on forked session files for persistence isolation,
@@ -965,7 +972,10 @@ export default function (pi: ExtensionAPI) {
     );
   }
 
-  pi.on("session_start", async (event, ctx) => {
+  const onSessionStart = async (
+    event: SessionStartEvent,
+    ctx: ExtensionContext,
+  ): Promise<void> => {
     // Arm the session liveness guard FIRST — before any early-return path — so
     // a tick queued from a previous session can never observe a dead session
     // while this one is starting (issue #84).
@@ -1053,6 +1063,35 @@ export default function (pi: ExtensionAPI) {
 
     // Skip if this is a distill subprocess
     if (process.env.NAPKIN_DISTILL_NO_RECURSE) return;
+
+    // A cloned repository's own vault starts nothing before the person said
+    // yes to its folder (issue #292): no git setup, no timer, no run.
+    const trust = vaultTrust(ctx, napkinVault);
+    if (trust !== "yes") {
+      uiRef = null;
+      if (ctx.hasUI && showStatus) {
+        ctx.ui.setStatus(
+          "napkin-distill",
+          ctx.ui.theme.fg("dim", untrustedStatus(ctx.cwd, napkinVault)),
+        );
+      }
+      if (trust === "unasked" && ctx.hasUI) {
+        // Not awaited: a host that shows no dialog must still get its session.
+        const askedIn = sessionGeneration;
+        const model = config.model
+          ? `${config.model.provider}/${config.model.id}`
+          : undefined;
+        askVaultTrust(ctx, napkinVault, model)
+          .then((yes) => {
+            if (yes && sessionActive && askedIn === sessionGeneration)
+              return onSessionStart(event, ctx);
+          })
+          .catch((err) => {
+            console.error("[napkin-distill] trust question failed:", err);
+          });
+      }
+      return;
+    }
 
     // Auto-init git + scaffold .gitignore so subsequent worktree
     // operations have the invariants they need. Idempotent and
@@ -1322,7 +1361,8 @@ export default function (pi: ExtensionAPI) {
         }
       }
     }, AUTO_DISTILL_TICK_MS);
-  });
+  };
+  pi.on("session_start", onSessionStart);
 
   pi.on("session_shutdown", async (event, ctx) => {
     // Drop the liveness guard BEFORE clearing the timers — both are
@@ -1397,7 +1437,8 @@ export default function (pi: ExtensionAPI) {
             currentSize,
             lastSpawnedSize,
             lastSessionSize,
-          )
+          ) &&
+          vaultTrust(ctx, vaultInfo) === "yes"
         ) {
           // Q6 (e): the same claim skip the tick uses. In memory only, so
           // the shutdown path stays the cheap spawn-and-stat path it is today, and
@@ -1512,7 +1553,8 @@ export default function (pi: ExtensionAPI) {
   type RunCtx = Pick<
     ExtensionContext,
     "sessionManager" | "hasUI" | "ui" | "cwd"
-  >;
+  > &
+    Partial<Pick<ExtensionContext, "isProjectTrusted">>;
 
   /**
    * Strategy bundle for the shared runner. Each caller (tmpdir or worktree)
@@ -1763,6 +1805,13 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       throw err;
+    }
+    if (vaultTrust(ctx, vaultInfo) !== "yes") {
+      // Asked again at each run: the vault can appear or change under a session.
+      if (strategy.claimSkip) return;
+      // Typed by hand it runs, but what such a vault says about the run (its
+      // model above all) doesn't count: the person pays for it.
+      config = { ...DEFAULT_DISTILL, enabled: config.enabled };
     }
     const sessionFile = ctx.sessionManager.getSessionFile?.();
     if (!sessionFile) return;
@@ -2503,18 +2552,21 @@ export default function (pi: ExtensionAPI) {
       // Detect when distill is disabled in the vault config so we can warn that
       // toggling the session flag has no effect.
       let vaultDistillEnabled = false;
+      let vaultDisabledHint =
+        "distill is disabled in vault config — set distill.enabled=true in .napkin/config.json";
       const cfgVault = resolveDistillVault(ctx.cwd);
       try {
         if (cfgVault) {
           vaultDistillEnabled = loadVaultConfig(cfgVault.configPath).distill
             .enabled;
+          if (vaultDistillEnabled && vaultTrust(ctx, cfgVault) !== "yes") {
+            vaultDistillEnabled = false;
+            vaultDisabledHint = `Auto-distill is off: you haven't trusted this folder, and its own .napkin/config.json is what switches it on. Use /trust ${trustPlace(ctx.cwd, cfgVault)}, then restart pi. /distill works by hand.`;
+          }
         }
       } catch {
         // No vault — treat as disabled at vault level.
       }
-
-      const vaultDisabledHint =
-        "distill is disabled in vault config — set distill.enabled=true in .napkin/config.json";
 
       function describeState(suppressed: boolean): string {
         if (suppressed) return "Auto-distill is off for this session";
