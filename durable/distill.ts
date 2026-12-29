@@ -779,6 +779,39 @@ export function distillExtension(app: App) {
             }, context);
           }
         }
+        // A CHECK THAT REFUSES IS A SAVE THAT DID NOT HAPPEN (#9023). The landing step's own sentence
+        // goes into the chat it belongs to through the line every other refusal uses, and the try comes
+        // again on the interval. Until this, a save nobody pressed only wrote a log line, and a person
+        // lost notes without being told.
+        if (check.outcome === "refused" && !asked) {
+          const words = String(check.say ?? check.outcome);
+          const chat = await runtime.conversation(id, context);
+          app.log("notes: chat " + String(id) + " not saved: " + words);
+          let line: Any;
+          await runtime.commit(async (tx: Any) => {
+            const kept1 = await tx.doc(KeptDoc, id);
+            // Once per refusal, not once per try: the same words twice would be a pile.
+            if (kept1.failed !== words) {
+              line = { failed: words, again: true };
+              await tell(tx, chat, runtime, "late", line);
+              kept1.failed = words;
+            }
+            return go({
+              phase: "end",
+              saved: null,
+              keep: false,
+              failed: words,
+              fork: "",
+              at: 0,
+              heard,
+              startedAt: now,
+              leftMs: 0,
+              round: 0,
+            });
+          }, context);
+          if (line !== undefined) app.told?.(id, line);
+          return;
+        }
         if (check.outcome !== "on") {
           const chat = asked
             ? await runtime.conversation(id, context)
