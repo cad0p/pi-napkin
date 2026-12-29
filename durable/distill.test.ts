@@ -200,7 +200,7 @@ it("uses the vault --check named for the whole run, and adds none when it named 
       log: () => {},
     } as never);
     const phases = ext.tasks[0].definition.phases;
-    let state: any;
+    let state: any = { phase: "wait" };
     const tx = {
       doc: async () => ({}),
       createTask: async () => 1,
@@ -239,7 +239,10 @@ it("uses the vault --check named for the whole run, and adds none when it named 
     let saves: any;
     for (const name of ["wait", "answer", "land", "end"]) {
       await phases[name](
-        { state: { checkpoint: state }, input: { now: true } },
+        {
+          state: { checkpoint: state?.checkpoint ?? state },
+          input: { now: true },
+        },
         runtime,
         {},
       );
