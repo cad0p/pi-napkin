@@ -28,6 +28,9 @@ export default defineConfig({
     // An automatic distill is due at once instead of after the quiet time
     // (shared/distill/when.ts has its own tests for that).
     env: { NAPKIN_DISTILL_QUIET_MS: "0" },
-    setupFiles: ["scripts/test-setup/isolated-cache-root.ts"],
+    setupFiles: [
+      "scripts/test-setup/isolated-cache-root.ts",
+      "scripts/test-setup/trusted-temp.ts",
+    ],
   },
 });

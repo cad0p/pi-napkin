@@ -125,6 +125,8 @@ Auto-distill (the interval and the final distill on shutdown) runs only in a **t
 2. **The process opt-out**, `NAPKIN_DISTILL_AUTO=off` (also `0` or `false`; case-insensitive, surrounding whitespace ignored). An opted-out session arms no interval, paints no status entry and spawns no shutdown distill; unset, empty or any other value changes nothing. This is the carrier for an orchestrator that runs one `pi --mode rpc` worker per process, where an RPC session is eligible by design. Manual `/distill` and `/distill-auto-this-session` are unaffected, and the variable arms **no fence**: the child marker stays `NAPKIN_DISTILL_NO_RECURSE`, which `isDistillChild` uses to fence a distill child's tools. The variable is read once, at `session_start`.
 3. **The `hasUI` / mode backstop** for hosts that write no marker: `ctx.hasUI` plus a host-bound mode that is not `"print"` (`"tui"` in the TUI, `"rpc"` under RPC).
 
+A `pi -p` that you run yourself has no window, but it is saved once, at its end. A `pi -p` that a pi agent started from its shell isn't: pi's bash tool gives it `PI_SESSION_ID`. Nothing marks a `pi -p` that a script, cron, an extension or another program's agent starts, so it is saved as yours is; start it with `NAPKIN_DISTILL_AUTO=off` when you don't want that. A terminal opened from an agent's shell (a tmux server started there) hands `PI_SESSION_ID` on, so a `pi -p` typed in it isn't saved either; `unset PI_SESSION_ID` there changes that.
+
 Hosts that load extensions in-process — subagent extensions such as `@cad0p/pi-subagents-tintinweb`, SDK embedders — activate this extension once per child session with their own `session_start` / `session_shutdown`. The role entry refuses them wherever their host binds them. Today pi-subagents passes no mode when it binds extensions and the child reports pi's default `mode === "print"`, so both the entry and the backstop refuse it; a host that binds a child with `"tui"`/`"rpc"` is refused by the entry alone. In every case a child arms no interval and spawns no distill: its work already reaches the vault through the parent's tool result, which the parent's own distill captures.
 
 A session's header `parentSession` is intentionally **not** the signal: pi also sets it for `/fork`, `/tree` branch creation, clone and `/new` with a parent, and those top-level sessions stay eligible. Manual `/distill` is unaffected — it works in any session that can invoke the command.
@@ -226,6 +228,7 @@ Use `/distill` in pi to manually trigger distillation of the full conversation.
 | `distill: 59m30s` | Auto-distill is on — countdown to next run |
 | `distill: off (session)` | Auto-distill is off for this session |
 | `distill: off` | Distill is disabled at the vault level (`distill.enabled=false`) |
+| `distill: off (folder not trusted, use /trust here)` | The vault came with this folder, and you haven't said yes to it ([why](../../README.md#a-vault-that-comes-with-a-repository)) |
 | `● distill 12s` | A distillation is currently running |
 
 ### Persistence

@@ -93,6 +93,18 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
  * arms no fence, and manual `/distill` and `/distill-auto-this-session`
  * ignore it.
  *
+ * ## A person's own `pi -p` saves at its end (issue #295)
+ *
+ * `pi -p` binds no UI and says "print" ("json" under `--mode json`), like a
+ * child whose host marks nothing. {@link isPersonsOwnPrintRun} tells them
+ * apart: a child is never the first session of its process, and a `pi -p`
+ * that an agent started from its shell carries the `PI_SESSION_ID` pi puts
+ * there. A person's terminal that was opened from an agent's shell (a tmux
+ * server started there) carries it too, so a `pi -p` typed in it isn't saved.
+ * A script, cron, an extension or another program's agent that starts
+ * `pi -p` looks like a person, and is saved, as in 0.7.3;
+ * `NAPKIN_DISTILL_AUTO=off` is how such a caller refuses it.
+ *
  * A host that writes no role entry and binds a child with an explicit
  * non-"print" mode would still pass this gate; that is exactly why the mode
  * stays a backstop rather than the signal. Every host that records a role is
@@ -194,9 +206,38 @@ export function isAutoDistillDisabledByEnv(env: NodeJS.ProcessEnv): boolean {
   return AUTO_DISTILL_OFF_VALUES.has(raw.trim().toLowerCase());
 }
 
+const SESSIONS_SEEN = Symbol.for("pi-napkin.distill.sessions-seen");
+
+/**
+ * Whether this is the first session of its process; true once. Kept on
+ * `globalThis`: an in-process child can load this module a second time.
+ */
+export function takeFirstSession(): boolean {
+  const seen = globalThis as { [SESSIONS_SEEN]?: true };
+  if (seen[SESSIONS_SEEN]) return false;
+  seen[SESSIONS_SEEN] = true;
+  return true;
+}
+
+/** Whether a person ran this `pi -p` (see the head of this file). */
+function isPersonsOwnPrintRun(
+  ctx: AutoDistillSessionCtx,
+  env: NodeJS.ProcessEnv,
+  firstSession: boolean,
+): boolean {
+  return (
+    firstSession &&
+    !ctx.hasUI &&
+    (ctx.mode === "print" || ctx.mode === "json") &&
+    env.PI_CODING_AGENT === "true" &&
+    !env.PI_SESSION_ID &&
+    !env.NAPKIN_DISTILL_NO_RECURSE
+  );
+}
+
 /**
  * True when this session may run auto-distill: an interactive top-level
- * session, never a subagent child, and never a process that opted out with
+ * session or a person's own `pi -p` (which has only its end to save at), never a subagent child, and never a process that opted out with
  * `NAPKIN_DISTILL_AUTO=off|0|false`. Decided once, at `session_start`, from
  * the `env` read there; the role marker is re-read at each auto spawn (see
  * ./index.ts) with {@link sessionRecordsSubagentRole}.
@@ -208,10 +249,12 @@ export function isAutoDistillDisabledByEnv(env: NodeJS.ProcessEnv): boolean {
 export function isAutoDistillEligible(
   ctx: AutoDistillSessionCtx,
   env: NodeJS.ProcessEnv,
+  firstSession = false,
 ): boolean {
   if (ctx.sessionManager && sessionRecordsSubagentRole(ctx.sessionManager))
     return false;
   if (isAutoDistillDisabledByEnv(env)) return false;
+  if (isPersonsOwnPrintRun(ctx, env, firstSession)) return true;
   if (!ctx.hasUI) return false;
   return ctx.mode !== "print";
 }
