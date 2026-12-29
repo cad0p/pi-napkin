@@ -55,7 +55,12 @@ const notes = (text: string): string => {
 };
 
 it("says in words why there is nothing to save into", () => {
-  expect(landed(landing(["--check"], dir)).say).toContain("napkin init");
+  // A SAVE MAKES NOTHING, so its sentence says what is missing, not that a making was tried: the chat's own
+  // answer (with the maker's reason) is vaultHere's.
+  const said = landed(landing(["--check"], dir)).say;
+  expect(said).toContain("no notes folder");
+  expect(said).toContain("vault");
+  expect(said).not.toContain("one was not made");
   expect(ask("--check")).toMatchObject({ outcome: "refused" });
   expect(ask("--check").say).toContain("isn't a git repository");
   git("init", "-q", "-b", "main");
@@ -195,18 +200,28 @@ it("lets only so many runs go at once, and takes no path for a name", () => {
 });
 
 it("answers a chat without notes in one sentence, and a chat with them as the CLI does", async () => {
-  expect(
-    await answerHere({ op: "call", tool: "kb_read", params: {} }, dir),
-  ).toEqual({
+  // A MACHINE THAT CANNOT MAKE ONE: ~/kb is a folder that is not a vault, and the home's only vault sits two
+  // levels down, where this listing (the home's top level, as the CLI's is) does not look.
+  fs.mkdirSync(path.join(dir, "kb"));
+  fs.writeFileSync(path.join(dir, "kb", "mine.md"), "# mine\n");
+  const deeper = path.join(dir, "personal", "github");
+  fs.mkdirSync(deeper, { recursive: true });
+  const moved = path.join(deeper, "my notes");
+  fs.renameSync(vault, moved);
+  const said = await answerHere({ op: "call", tool: "kb_read", params: {} }, dir);
+  expect(said).toEqual({
     content: [
       { type: "text", text: expect.stringContaining("no notes folder") },
     ],
   });
+  // The maker's own reason is in it, so nobody is sent to run `napkin init` (that init writes the machine's
+  // default when it makes a vault, which is the line a refusal may just have kept).
+  expect(JSON.stringify(said)).toContain("is not a vault");
   expect(await answerHere({ op: "prompt" }, dir)).toEqual({});
   expect(await answerHere({ op: "message" }, dir)).toEqual({ messages: [] });
   const read = await answerHere(
     { op: "call", tool: "kb_read", params: { file: "a" } },
-    vault,
+    moved,
   );
   expect(JSON.stringify(read)).toContain("one");
 }, 30_000);
