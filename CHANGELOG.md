@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.1] - 2026-12-29
+
+<!-- USER-EDITABLE SECTION START -->
+**A notes folder on a disk that is not mounted is no longer replaced by a new one.**
+
+- The maker (the vault a machine gets when it has none, called `kb`) now reads napkin's own `vault` line first. If that line names a folder that is not there right now — a disk that was unmounted, a folder that moved — nothing is made and nothing is written, and one line says the notes at that path aren't there right now. Before, it made `~/kb` and wrote that in as the machine's default, and the person's own line was gone for good.
+- A `~/kb` that is a link to such a folder is left exactly as it is: the maker asks `lstat` whether a name is taken, and only a folder it created itself is ever removed again. Before, a failed scaffold deleted the link — the person's way to their notes, gone, on a machine where the notes were only unplugged.
+- A napkin config that cannot be read or parsed is not an empty one: the maker refuses in one line naming the file, instead of letting napkin's writer replace it from scratch and take every other key with it.
+- A vault the config names and that is there wins even where napkin's own resolver cannot follow it (the nested `.obsidian/.napkin` layout), and a link at the name that leads to no vault — a dangling one, or a mount point standing empty — is refused instead of letting a vault beside it become the machine's.
+- The session's notes tools and its overview resolve the vault it uses by the vault's own config folder, so a vault whose content root lies outside its folder reads its own notes.
+<!-- USER-EDITABLE SECTION END -->
+
+### 🐛 Bug Fixes
+
+- *(napkin-context)* A vault that is away is not made beside, and a link to it is never deleted (closes #313)
+
+
 ## [0.8.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
