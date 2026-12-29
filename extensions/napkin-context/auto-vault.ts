@@ -1,0 +1,272 @@
+/**
+ * A vault a machine makes for itself, and the one sentence it says about its name.
+ *
+ * WHY. napkin never creates a vault implicitly (`findVault` throws `VaultNotFoundError`; a silent
+ * `.napkin` in an arbitrary folder was reported as surprising more than once). That is right for a
+ * library, and it leaves a person with no vault with three dead notes tools and a message telling them
+ * to run `napkin init`. A piercloud's person cannot run that — their Docs folder is not a place a vault
+ * may be put — and on a laptop it is a chore before the first note. So it is ON BY DEFAULT (Pier,
+ * 2026-12-29): the first interactive session that finds no vault makes one.
+ *
+ * WHERE. `~/kb`, one vault for the machine and set as its default — not one per folder. pi's own
+ * settings can say another place or name (`napkin.autoVault` = {name, place}); that is how a piercloud
+ * puts its notes where its Docs links them, and it is NOT the switch that turns this on.
+ *
+ * WHAT IT NEVER DOES. Nothing runs when napkin's own search answers: the folder's walk upward, or the
+ * global default (`findVault`). His Goldmine, a vault cloned in a project, a vault a person made by
+ * hand — the session uses that vault and this file is never reached. And it makes nothing inside an
+ * existing vault (findAncestorVault), beside two vaults already in the place (a third would make every
+ * reader's "which folder is the vault" answer ambiguous), or into a folder that already holds
+ * something. It uses napkin's own scaffolder (`Napkin.scaffold`, the function behind `napkin init`),
+ * never a copy of its rules.
+ *
+ * WHEN NOT. Only an interactive session makes one (index.ts asks `ctx.mode === "tui"`): a one-off
+ * `pi -p` run, an agent's child session and an app's one call per process (`one-call.ts`) make
+ * nothing. A print run leaves no vault behind, and two sessions opening at once still find one vault —
+ * the scaffolder writes a vault only where there is none.
+ *
+ * THE NAME. The vault is called `kb` (Pier, 2026-12-29) until its person gives it another. While the
+ * vault's own folder is still named `kb`, {@link nameHint} gives the one sentence an agent acts on. A
+ * vault is named by its folder — napkin has no rename of its own (`napkin rename` renames a note) — so
+ * the sentence says what renaming takes: the person moves the folder, and the machine's default
+ * (`vault` in the napkin config) is pointed at the new path. A person who says "not now" leaves
+ * `<vault>/.napkin/keep-name` behind and the sentence stops for good.
+ */
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  findAncestorVault,
+  findVault,
+  setGlobalVaultIfUnset,
+  type VaultInfo,
+} from "@cad0p/napkin/vault";
+import { loadNapkinSdk } from "../shared/napkin-sdk";
+
+/** The name a vault carries until its person gives it one (Pier, 2026-12-29). */
+export const DEFAULT_VAULT_NAME = "kb";
+
+/** Where a machine with no settings keeps its notes: one vault in the person's home. */
+export const DEFAULT_PLACE = "~";
+
+/**
+ * In `<vault>/.napkin/`: the person would rather keep this vault's name. It is the remembered no —
+ * written by whoever the person tells, read here, and nothing else.
+ */
+export const KEEP_NAME_MARKER = "keep-name";
+
+/** Where a machine's own settings may put the vault instead of `~/kb`. */
+export interface AutoVaultSetting {
+  name: string;
+  place: string;
+}
+
+/**
+ * The place and name to use: the defaults, with whatever pi's settings say that is usable.
+ *
+ * A field that is absent or malformed keeps its default rather than turning the step off: a typo in a
+ * setting must not leave a machine with no notes and three dead tools. A name is one path segment a
+ * filesystem, a shell and an address can all hold; a place is a path, with `~` alone or `~/` for the
+ * person's home (`~bob/notes` is somebody else's home, not ours, and is refused).
+ */
+export function autoVaultSetting(raw: unknown): AutoVaultSetting {
+  const setting: AutoVaultSetting = {
+    name: DEFAULT_VAULT_NAME,
+    place: DEFAULT_PLACE,
+  };
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+    return setting;
+  const { name, place } = raw as Record<string, unknown>;
+  if (typeof name === "string" && usableName(name)) setting.name = name;
+  if (typeof place === "string" && usablePlace(place)) setting.place = place;
+  return setting;
+}
+
+/** One word, printed back, typed again and put in an address without surprise. */
+function usableName(name: string): boolean {
+  if (name.trim() !== name || name === "" || name === "." || name === "..")
+    return false;
+  if (name.includes("/") || name.includes("\\")) return false;
+  // A name is what the person is asked for — one word, no spaces — and a leading
+  // `-` reads as a switch to every shell that is handed the path.
+  if (/\s/.test(name) || name.startsWith("-")) return false;
+  for (const ch of name) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function usablePlace(place: string): boolean {
+  if (place.trim() !== place || place === "") return false;
+  if (place.startsWith("~") && place !== "~" && !place.startsWith("~/"))
+    return false;
+  // A relative place (`notes`, `.`) would put a vault in whatever folder a
+  // session happens to run in — one per folder, which is what this never does.
+  return place === "~" || place.startsWith("~/") || path.isAbsolute(place);
+}
+
+/** A path with a leading `~` (alone or before `/`) in the person's home. */
+function expandHome(given: string, home: string): string {
+  if (given === "~") return home;
+  if (given.startsWith("~/")) return path.join(home, given.slice(2));
+  return path.resolve(given);
+}
+
+/**
+ * Whether `dir` is a vault's content root, in either layout napkin resolves: `.napkin/config.json`
+ * (the ordinary one) or `.obsidian/.napkin/config.json` (the nested one). Reads files only, no git.
+ */
+function isVaultRoot(dir: string): boolean {
+  for (const marker of [".napkin", path.join(".obsidian", ".napkin")]) {
+    try {
+      if (fs.statSync(path.join(dir, marker, "config.json")).isFile())
+        return true;
+    } catch {
+      // not there, or not readable: not a vault this can see
+    }
+  }
+  return false;
+}
+
+/**
+ * The vaults directly under `place`: the one there, when there is exactly one, and whether two or
+ * more make the answer ambiguous. Symlinked folders count (a person's vault is often a link).
+ */
+function vaultUnder(place: string): { one: string | null; many: boolean } {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(place);
+  } catch {
+    return { one: null, many: false };
+  }
+  const found = entries
+    .filter((name) => !name.startsWith("."))
+    .map((name) => path.join(place, name))
+    .filter((dir) => {
+      try {
+        return fs.statSync(dir).isDirectory() && isVaultRoot(dir);
+      } catch {
+        return false;
+      }
+    });
+  return { one: found.length === 1 ? found[0] : null, many: found.length > 1 };
+}
+
+/** `dir`, followed through a symlink when it is one (`dir` itself when it cannot be read). */
+function realOr(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+/**
+ * Use the vault at `dir`, and let it answer from any folder when the machine has no default yet — the
+ * same thing `napkin init` does, and the reason `napkin` outside the vault finds the notes.
+ */
+function useVault(dir: string, homeDir: string): VaultInfo {
+  const vault = findVault(dir);
+  // The default is read back only where `<dir>/.napkin` exists (napkin's own check), so a vault in the
+  // nested `.obsidian/.napkin` layout cannot be one: writing it would leave a line nothing reads.
+  if (!fs.existsSync(path.join(dir, ".napkin"))) return vault;
+  try {
+    // An existing choice is never overwritten. A read-only config folder is not a reason to lose a
+    // vault that is on disk, so its failure stops here.
+    setGlobalVaultIfUnset(dir, homeDir);
+  } catch {
+    // the vault is there; only the default could not be written down
+  }
+  return vault;
+}
+
+/**
+ * Make the vault the setting names, or use the one already there.
+ *
+ * Returns the resolved vault, or null when nothing was made. Never throws: a session that cannot make
+ * a vault goes on as before, with napkin's own message, and the reason is one line on stderr — a
+ * silent nothing is what leaves a person with three dead tools and no idea why.
+ */
+export function makeVault(
+  setting: AutoVaultSetting,
+  homeDir: string = os.homedir(),
+): VaultInfo | null {
+  const place = expandHome(setting.place, homeDir);
+  const target = path.join(place, setting.name);
+  // Set only while a folder this call made is not yet a whole vault: that one is
+  // this call's to remove again if the scaffolder breaks halfway.
+  let halfMade = false;
+  try {
+    // Inside a vault that already exists, nothing is made: an inner vault would answer for everything
+    // under it, and the outer one would keep answering for everything else. A place that is itself a
+    // symlink hides that from the walk, so both the path and what it points at are asked.
+    if (findAncestorVault(place) || findAncestorVault(realOr(place)))
+      return null;
+    const existing = vaultUnder(place);
+    if (existing.one) return useVault(existing.one, homeDir);
+    // Two vaults beside each other make every reader's "which one" answer ambiguous; a third made here
+    // would be one more of them.
+    if (existing.many) return null;
+    // A folder that is already there is somebody's: taken names are never written into, and a vault
+    // that is already one is used as it is.
+    if (fs.existsSync(target)) {
+      if (isVaultRoot(target)) return useVault(target, homeDir);
+      console.error(
+        `[napkin-context] no notes vault was made in ${place}: ${target} is already a folder, and it is not a vault`,
+      );
+      return null;
+    }
+    const { Napkin } = loadNapkinSdk();
+    fs.mkdirSync(place, { recursive: true });
+    halfMade = true;
+    Napkin.scaffold(target);
+    // A whole vault from here on: nothing below may remove it.
+    halfMade = false;
+    return useVault(target, homeDir);
+  } catch (error) {
+    if (halfMade && !isVaultRoot(target)) {
+      // Half a vault is worse than none: a folder with a `.napkin/` and no config would answer "this
+      // name is taken" to every later session, for ever. A second session may have finished the same
+      // vault in the meantime — a whole one is never removed.
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch {
+        // not ours to remove any more; the one line below still says what happened
+      }
+    }
+    const why = error instanceof Error ? error.message : String(error);
+    console.error(
+      `[napkin-context] no notes vault was made in ${place}: ${why}`,
+    );
+    return null;
+  }
+}
+
+/**
+ * The one sentence an agent is told about a vault that is still called `kb`: suggest a name of the
+ * person's own, once, at a fitting moment — and everything that has to be said with it, because a
+ * rename that is done wrong leaves the vault unreachable from where the person opens it.
+ *
+ * What it says about renaming is what is true today: napkin has no vault rename (`napkin rename` is a
+ * note), the name IS the folder, and the machine's default is the `vault` line in the napkin config. So
+ * the person moves the folder and that line follows it; where the vault is published, only that
+ * machine's own step can move its address, and where there is none the agent changes nothing.
+ *
+ * Null once the vault has any other name, and null after `keep-name` says the person declined.
+ */
+export function nameHint(
+  vault: Pick<VaultInfo, "contentPath" | "configPath">,
+): string | null {
+  if (path.basename(vault.contentPath) !== DEFAULT_VAULT_NAME) return null;
+  const keep = path.join(vault.configPath, KEEP_NAME_MARKER);
+  if (fs.existsSync(keep)) return null;
+  return (
+    `This notes vault is still called "${DEFAULT_VAULT_NAME}". At a fitting moment — not in the middle of a task — suggest once that the person give it a name of their own: one word, no spaces. ` +
+    "A vault is named by its folder, and nothing renames it in place: ask the person to move the folder themselves (their file manager, or `mv` — the files are theirs, not yours). Then read `~/.config/napkin/config.json` (`$XDG_CONFIG_HOME/napkin/config.json` where that is set), which is where this machine keeps its default vault: only if its `vault` line names this vault, write the new absolute path there — a bare `mv` otherwise leaves the default pointing at nothing — and if it names another vault, change nothing. " +
+    "Where the vault is published (a piercloud's Docs), its address follows only through that machine's own rename step: use it, and where there is none, say so and change nothing. " +
+    `If the person would rather keep "${DEFAULT_VAULT_NAME}", write the file ${keep} and never suggest a name again. ` +
+    "If they want no notes in this folder at all, offer to turn this extension off for the folder — this entry in its `.pi/settings.json`, with `source` as the package is installed here, leaves the rest of it (distill and its skills) on, whether it is installed for the machine or only for this folder: " +
+    '`{"packages":[{"source":"npm:@cad0p/pi-napkin","autoload":false,"extensions":["-extensions/napkin-context/index.ts","extensions/distill/*.ts"],"skills":["skills/**"]}]}` — and no vault is made there from then on.'
+  );
+}
