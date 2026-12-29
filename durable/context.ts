@@ -73,6 +73,8 @@ const GENERATION = "pi.generation";
 const OVERVIEW_WAIT_MS = 2000;
 /** So many chats' first messages are kept until the chat holds them in front of its first words. */
 const FIRST_KEPT = 500;
+/** After so many entries of a chat's own, what its first request took along is in it, or never comes. */
+const OWN_LOOKED_AT = 300;
 /** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
 const RETRY_MS = [1, 5, 15, 60].map((minutes) => minutes * 60_000);
 
@@ -106,8 +108,7 @@ type Op = "notes" | "message";
 
 /** What folding a chat's notes finds: nothing to move, an entry that carries them not in the chat yet, or the edit. */
 type Standing =
-  /** "kept": the texts stay where they are, and each request puts them in front (a copy can't edit its chat's words). */
-  | { readonly kind: "done"; readonly kept?: true }
+  | { readonly kind: "done" }
   | { readonly kind: "waiting" }
   | {
       readonly kind: "move";
@@ -199,8 +200,7 @@ export function contextExtension(app: App) {
       scope: "conversation",
       history: "latest",
       fork: "current",
-      /** "settled": the chat's entries need no moving any more, so its requests aren't looked at. */
-      initial: (): { by?: string; settled?: boolean } => ({}),
+      initial: (): { by?: string } => ({}),
       checkpointWhen: () => true,
     },
   };
@@ -334,8 +334,8 @@ export function contextExtension(app: App) {
       }
       cursor = page.next;
     } while (cursor !== undefined);
-    // The first words are those of the chat it was copied from.
-    if (copy && (expected ?? 0) > 0) return { kind: "done", kept: true };
+    // The first words are those of the chat it was copied from, not this one's to edit: each request puts the texts there.
+    if (copy && (expected ?? 0) > 0) return { kind: "done" };
     // Done, or nothing to move: no words were written yet, or they came after the notes.
     if (done || person === 0) return { kind: "done" };
     // Such an entry is placed when the chat's work allows it, so it may not be in the chat yet.
@@ -532,8 +532,6 @@ export function contextExtension(app: App) {
                   ...(expected === undefined ? {} : { expected }),
                 },
               };
-            if (move !== undefined || (found.kind === "done" && !found.kept))
-              (await tx.doc(ByDoc, runtime.conversationId)).settled = true;
             return DONE;
           }, context);
           const coming = first.get(String(runtime.conversationId));
@@ -556,13 +554,11 @@ export function contextExtension(app: App) {
       const coming = first.get(String(id));
       coming?.came("notes");
       coming?.came("message");
-      if (doc.settled) first.delete(String(id));
       return;
     }
     // A copy: what its chat's first request took along may not be in the entries yet, and stands in front here too.
     const from = doc.by === undefined ? undefined : first.get(doc.by);
     doc.by = String(id);
-    delete doc.settled;
     const made = expectFirst(id);
     if (from?.taken?.length && !from.folded) {
       made.given.notes = from.given.notes;
@@ -589,9 +585,16 @@ export function contextExtension(app: App) {
     asked.add(key);
     await done;
   };
-  /** The same read from the entries, for a chat whose first request this process didn't see: taken along, not moved yet. */
-  const begunWith = async (api: Any, context: Any): Promise<readonly Any[]> => {
+  /**
+   * The same read from the entries, for a chat whose first request this process didn't see: taken along, not moved yet.
+   * Undefined once nothing can come: moved, or so many entries of the chat without one that its first run is long over.
+   */
+  const begunWith = async (
+    api: Any,
+    context: Any,
+  ): Promise<readonly Any[] | undefined> => {
     const taken: Any[] = [];
+    let own = 0;
     let cursor: Any;
     do {
       const page: Any = await api.entries(
@@ -600,11 +603,13 @@ export function contextExtension(app: App) {
         cursor,
         context,
       );
-      for (const { kind, data, model } of page.items) {
-        if (kind === app.name + ":order") return [];
+      for (const { kind, data, model, conversationId } of page.items) {
+        if (kind === app.name + ":order") return undefined;
         if (kind === app.name + ":overview" && data?.first === true)
           taken.push(...(model ?? []));
+        if (String(conversationId) === String(api.conversationId)) own++;
       }
+      if (own > OWN_LOOKED_AT) return taken.length > 0 ? taken : undefined;
       cursor = page.next;
     } while (cursor !== undefined);
     return taken;
@@ -636,13 +641,12 @@ export function contextExtension(app: App) {
               coming.taken ??= [...coming.given.notes, ...coming.given.message];
             }
             // Nothing taken along here: a copy of a chat, or the app was started again. An entry from before may still be
-            // placed behind any round of tools, so each request looks until the fold is through.
+            // placed behind the next round of tools, so each request looks until nothing can come.
             const own = coming.taken.length > 0;
             const taken = own ? coming.taken : await begunWith(api, context);
-            if (taken.length === 0) {
-              if (coming.folded) first.delete(key);
-              return;
-            }
+            if (taken === undefined || (taken.length === 0 && coming.folded))
+              first.delete(key);
+            if (taken === undefined || taken.length === 0) return;
             // Placed behind a round of tools in the meantime, they still stand in front, where the request before had them.
             const others = messages.filter(
               (message: Any) =>

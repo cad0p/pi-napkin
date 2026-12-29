@@ -397,6 +397,59 @@ it("reads from the entries what a chat began with, when the app was started agai
   expect(await before([hello, answer])).toBeUndefined();
 });
 
+it("moves them for good only when the edit is in the chat, not when it is on its way", async () => {
+  const hello = { role: "user", content: "Hello" };
+  const note = { role: "user", content: "The notes." };
+  const answer = { role: "assistant", content: [] };
+  const items: any[] = [
+    { id: 1, conversationId: 7, kind: "pi.user", model: [hello] },
+    {
+      id: 2,
+      conversationId: 7,
+      kind: "pc.napkin:overview",
+      data: { op: "notes", first: true },
+      model: [note],
+    },
+  ];
+  const { napkin, tx, did, run, before } = await chat({}, items);
+  // The fold wrote its edit into a chat that is at work again, and then the app was started again.
+  expect((await run("fold", { expected: 1 })).status).toBe("terminal");
+  expect(did.at(-1).kind).toBe("pc.napkin:order");
+  await napkin.start(tx, 7);
+  expect(await before([hello, note, answer])).toEqual({
+    messages: [note, hello, answer],
+  });
+  items.push({ id: 3, conversationId: 7, ...did.at(-1) });
+  expect(await before([note, hello, answer])).toBeUndefined();
+});
+
+it("leaves the chat's words alone in a copy that holds its chat's notes", async () => {
+  const hello = { role: "user", content: "Hello" };
+  const note = { role: "user", content: "The notes." };
+  const answer = { role: "assistant", content: [] };
+  const more = { role: "user", content: "More" };
+  const items: any[] = [
+    { id: 1, conversationId: 6, kind: "pi.user", model: [hello] },
+    { id: 2, conversationId: 6, kind: "pi.assistant", model: [answer] },
+    {
+      id: 3,
+      conversationId: 6,
+      kind: "pc.napkin:overview",
+      data: { op: "notes", first: true },
+      model: [note],
+    },
+    { id: 4, conversationId: 7, kind: "pi.user", model: [more] },
+  ];
+  const { did, run, before } = await chat({ message: { messages: [] } }, items);
+  const second = (await run("notes", {})).checkpoint;
+  const third = (await run("message", second)).checkpoint;
+  expect((await run("fold", third)).status).toBe("terminal");
+  expect(did).toEqual([]);
+  expect(await before([hello, answer, note, more])).toEqual({
+    messages: [note, hello, answer, more],
+  });
+});
+
 it("puts notes in front that were still on their way when the app was started again", async () => {
   const hello = { role: "user", content: "Hello" };
   const note = { role: "user", content: "The notes." };
