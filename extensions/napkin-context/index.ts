@@ -33,6 +33,68 @@ import {
 } from "../shared/custom-types";
 import { readNotes } from "../shared/folder-notes";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
+import { autoVaultSetting, makeVault, nameHint } from "./auto-vault";
+
+/**
+ * The vault this machine was told to make for itself, if any (auto-vault.ts).
+ *
+ * The setting is `napkin.autoVault` in pi's own settings.json: {name, place}.
+ * Absent is OFF. `getSettings` is read through optional calls because this same
+ * extension also runs one call per process for an app that is not pi
+ * (one-call.ts), where there is no settings file to read and nothing may be
+ * made on a chat's first message: a piercloud makes its vault once, by its own
+ * release, and every chat after that finds it.
+ */
+function makeVaultFromSettings(pi: ExtensionAPI): VaultInfo | null {
+  let raw: unknown;
+  try {
+    raw = (
+      pi.getSettings?.() as { napkin?: { autoVault?: unknown } } | undefined
+    )?.napkin?.autoVault;
+  } catch {
+    return null;
+  }
+  const setting = autoVaultSetting(raw);
+  return setting === null ? null : makeVault(setting);
+}
+
+/**
+ * No usable vault (none found, or a refused legacy-layout vault): surface
+ * napkin's own actionable error to BOTH the user (TUI) and the agent (context),
+ * so a session is self-documenting — without this, the kb_* tools are the only
+ * discovery path, and a session that never calls them never learns a vault is
+ * expected or how to create/configure one.
+ */
+function reportNoVault(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  e: unknown,
+): void {
+  if (!(e instanceof Error && e.name === "VaultNotFoundError")) return;
+  sendCustomMessageOnce({
+    poster: pi,
+    sm: ctx.sessionManager as Partial<SessionManager>,
+    customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
+    content: e.message,
+    onFallbackFailure: (err) => {
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `napkin-context: could not surface no-vault guidance (${
+            err instanceof Error ? err.message : String(err)
+          })`,
+          "warning",
+        );
+      }
+    },
+  });
+  if (ctx.hasUI) {
+    // Unconditional on purpose — unlike the success path it cannot consult
+    // loadShowStatus(): no vault exists, so there is no vault config.json to
+    // read. The hint must render even when the user never configured
+    // showStatus, or nothing explains why no vault context was injected.
+    ctx.ui.setStatus("napkin", ctx.ui.theme.fg("dim", "napkin: no vault"));
+  }
+}
 
 function loadShowStatus(vaultPath: string): boolean {
   const configPath = path.join(vaultPath, "config.json");
@@ -404,6 +466,9 @@ export const OVERVIEW_CHILD_ENV: Readonly<Record<string, string>> = {
 export default function (pi: ExtensionAPI) {
   let hasVault = false;
   let vaultRoot: string | null = null;
+  // The resolved vault's config dir, for the one sentence about its name
+  // (auto-vault.ts, nameHint): null while no vault resolves.
+  let vaultConfigPath: string | null = null;
   // Bumped by every session_start and session_shutdown. A background
   // overview build captures the value and drops its result when the session
   // it was started for is gone (/new, /resume, /fork, quit).
@@ -642,44 +707,31 @@ export default function (pi: ExtensionAPI) {
     try {
       vault = findVault(ctx.cwd);
     } catch (e) {
-      hasVault = false;
-      vaultRoot = null;
-      // No usable vault (none found, or a refused legacy-layout vault).
-      // Surface napkin's own actionable error to BOTH the user (TUI) and the
-      // agent (context), so the first session is self-documenting: without
-      // this, the kb_* tools are the only discovery path, and a session
-      // that never calls them never learns a vault is expected or how to
-      // create/configure one.
-      if (e instanceof Error && e.name === "VaultNotFoundError") {
-        sendCustomMessageOnce({
-          poster: pi,
-          sm: ctx.sessionManager as Partial<SessionManager>,
-          customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
-          content: e.message,
-          onFallbackFailure: (err) => {
-            if (ctx.hasUI) {
-              ctx.ui.notify(
-                `napkin-context: could not surface no-vault guidance (${
-                  err instanceof Error ? err.message : String(err)
-                })`,
-                "warning",
-              );
-            }
-          },
-        });
-        if (ctx.hasUI) {
-          // Unconditional on purpose — unlike the success path it cannot
-          // consult loadShowStatus(): no vault exists, so there is no vault
-          // config.json to read. The hint must render even when the user
-          // never configured showStatus, or nothing explains why no vault
-          // context was injected.
-          ctx.ui.setStatus(
-            "napkin",
-            ctx.ui.theme.fg("dim", "napkin: no vault"),
-          );
-        }
+      // A MACHINE TOLD TO MAKE ITS OWN VAULT MAKES ONE (auto-vault.ts, and the
+      // reason it exists is written there). Off unless pi's settings name it —
+      // napkin.autoVault = {name, place} — so the package behaves as it did
+      // before this line, and a piercloud, whose person cannot run `napkin
+      // init` in their docs, is told here how to carry a vault from its first
+      // session. Only "no vault found" is cured: a refused legacy-layout vault
+      // is a fact about a vault that already exists.
+      const made =
+        e instanceof Error && e.name === "VaultNotFoundError"
+          ? makeVaultFromSettings(pi)
+          : null;
+      if (made === null) {
+        hasVault = false;
+        vaultRoot = null;
+        vaultConfigPath = null;
+        reportNoVault(pi, ctx, e);
+        return;
       }
-      return;
+      vault = made;
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `napkin: made the notes vault ${made.contentPath}`,
+          "info",
+        );
+      }
     }
 
     // Derive vault presence/root from the resolved vault, not from the
@@ -688,6 +740,7 @@ export default function (pi: ExtensionAPI) {
     // prompt.
     hasVault = true;
     vaultRoot = vault.contentPath;
+    vaultConfigPath = vault.configPath;
 
     const showStatus = ctx.hasUI && loadShowStatus(vault.configPath);
 
@@ -922,8 +975,18 @@ export default function (pi: ExtensionAPI) {
   // after project_context and skills, so the mandate still outranks a repo's
   // AGENTS.md.
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!hasVault || !vaultRoot) return;
-    event.systemPromptOptions.sections.napkin = `A napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.`;
+    if (!hasVault || !vaultRoot || !vaultConfigPath) return;
+    // The mandate, and — only while the vault still carries the name it was
+    // made with — the one sentence asking the agent to suggest a name. It is
+    // the same section both apps read, so a piercloud's chat and the CLI are
+    // told the same thing (auto-vault.ts, nameHint).
+    const hint = nameHint({
+      contentPath: vaultRoot,
+      configPath: vaultConfigPath,
+    });
+    event.systemPromptOptions.sections.napkin =
+      `A napkin obsidian vault with the user context is available at ${vaultRoot}. Before answering, you must consult it via kb_search.` +
+      (hint === null ? "" : ` ${hint}`);
     // The next request pays for the whole chat again: nothing is lost by
     // replacing the first messages themselves.
     if (cacheIsCold(ctx)) await bringUpToDate(ctx, vaultRoot, true);
