@@ -41,6 +41,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { chatName } from "../../shared/distill/chat-name.ts";
 import { ensureVaultReadyForDistill } from "./auto-setup";
 import { buildDistillOpsPrompt, buildDistillPrompt } from "./distill-prompt";
 import {
@@ -49,6 +50,7 @@ import {
   resolveMaxParallel,
   waitForQueueSlot,
 } from "./distill-queue";
+import { DISTILL_SESSION_NAME_SUFFIX } from "./distill-session-name";
 import {
   cleanupDistillWorkspace,
   cleanupStaleWorktrees,
@@ -808,6 +810,19 @@ function previousBoundaryAnchor(
   return readBoundaryAnchor(prefixPath, previous.through);
 }
 
+/**
+ * What the commit says of the chat its notes came from (Distill-Chat): the
+ * parent's own name, as it handed it over for the child's (#223), or "".
+ */
+function chatOf(req: DistillRunState): string {
+  const child = req.distillSessionName ?? "";
+  return chatName(
+    child.endsWith(DISTILL_SESSION_NAME_SUFFIX)
+      ? child.slice(0, -DISTILL_SESSION_NAME_SUFFIX.length)
+      : child,
+  );
+}
+
 /** Emit shell-quoted assignments the wrapper evals in --request mode. */
 function emitEnv(stateFile: string): void {
   const req = readRunState(stateFile);
@@ -860,6 +875,8 @@ function emitEnv(stateFile: string): void {
       "RUN_LABEL",
       req.parentSessionId ? req.parentSessionId.slice(0, 8) : "unknown",
     ],
+    ["RUN_CHAT", req.pipeline === "ops" ? chatOf(req) : ""],
+    ["RUN_CHAT_ID", req.parentSessionId ?? ""],
     [
       "NAPKIN_CLI",
       req.pipeline === "ops" ? (resolveBundledNapkinCli() ?? "") : "",
