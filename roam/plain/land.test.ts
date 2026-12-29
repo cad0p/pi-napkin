@@ -88,6 +88,14 @@ it("stays out of notes whose settings are elsewhere, where napkin would look for
 it("names a notes folder that is there and can't be used", () => {
   fs.writeFileSync(path.join(vault, ".napkin", "config.json"), "{}");
   expect(ask("--check").say).toContain(vault + " can't be used");
+  expect(ask("--check").say).toContain('"root": ".."');
+  // Obsidian's own place for it is one folder deeper.
+  fs.mkdirSync(path.join(vault, ".obsidian"));
+  fs.renameSync(
+    path.join(vault, ".napkin"),
+    path.join(vault, ".obsidian", ".napkin"),
+  );
+  expect(ask("--check").say).toContain('"root": "../.."');
 });
 
 it("writes nothing into a folder nobody allowed, whatever the folder says of itself", () => {
@@ -129,6 +137,22 @@ it("saves into a folder that was allowed, once per run, and pushes nowhere", () 
     execFileSync("git", ["-C", far, "for-each-ref"], { encoding: "utf8" }),
   ).toBe("");
   expect(ask(...argv).sha).toBe(got.sha);
+}, 30_000);
+
+it("never follows a link in the vault out of it: what is there stays", () => {
+  const far = path.join(dir, "Documents");
+  const old = path.join(far, "letters");
+  fs.mkdirSync(old, { recursive: true });
+  fs.utimesSync(old, new Date(0), new Date(0));
+  const land = path.join(vault, ".napkin", "distill", "land");
+  fs.mkdirSync(land, { recursive: true });
+  fs.symlinkSync(far, path.join(land, "runs"));
+  repository();
+  ask("--allow");
+  expect(ask("--run", "r-1", "--ops-file", notes("- two")).outcome).toBe(
+    "landed",
+  );
+  expect(fs.readdirSync(far)).toEqual(["letters"]);
 }, 30_000);
 
 it("waits for a note somebody is writing in", () => {

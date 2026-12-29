@@ -74,10 +74,13 @@ function placeOf(cwd: string): Place {
     !config.startsWith(root + path.sep)
   )
     throw new Refused(
-      "Distill saves only where the .napkin folder is inside the notes folder, and the notes in " +
-        root +
-        " have theirs in " +
-        config,
+      config === root
+        ? "Distill doesn't save notes that are kept inside the .napkin folder, as in " +
+            root
+        : "Distill saves only where the .napkin folder is inside the notes folder, and the notes in " +
+            root +
+            " have theirs in " +
+            config,
     );
   const top = git(root, "rev-parse", "--show-toplevel");
   if (top === undefined)
@@ -211,14 +214,12 @@ function leaveOut({ root, config, gitDir }: Place): void {
   const file = path.join(gitDir, "info", "exclude");
   const has = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   const folder = path.relative(root, config).split(path.sep).join("/");
-  const missing = [folder + "/*cache*", folder + "/distill/"].filter(
-    (one) => !has.split("\n").includes(one),
-  );
-  if (missing.length === 0) return;
+  const caches = folder + "/*cache*";
+  if (has.split("\n").includes(caches)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(
     file,
-    (has === "" || has.endsWith("\n") ? "" : "\n") + missing.join("\n") + "\n",
+    (has === "" || has.endsWith("\n") ? "" : "\n") + caches + "\n",
   );
 }
 
@@ -229,7 +230,7 @@ function napkinCommand(): string {
 }
 
 function save(place: Place, flags: ReadonlyMap<string, string>): string {
-  const { root, config, gitDir, branch } = place;
+  const { root, gitDir, branch } = place;
   const given = flags.get("--ops-file");
   // Without notes of its own a run saves nothing: the person's other changes wait for one that has some.
   if (given === undefined) return answer("nothing");
@@ -277,11 +278,12 @@ function save(place: Place, flags: ReadonlyMap<string, string>): string {
   );
   if (before) return landedAs(before, "0");
   leaveOut(place);
-  const runs = path.join(config, "distill", "land", "runs");
+  // Beside git's own files, never in the vault: a folder there can be a link somebody committed, to any place at all.
+  const runs = path.join(gitDir, "pi-napkin", "saves");
   fs.mkdirSync(runs, { recursive: true });
   for (const name of fs.readdirSync(runs)) {
     const old = path.join(runs, name);
-    if (Date.now() - fs.statSync(old).mtimeMs > KEEP_MS)
+    if (Date.now() - fs.lstatSync(old).mtimeMs > KEEP_MS)
       fs.rmSync(old, { recursive: true, force: true });
   }
   const scratch = path.join(runs, run);
