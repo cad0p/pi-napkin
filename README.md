@@ -167,13 +167,13 @@ Both extensions use napkin's built-in vault resolution. The resolution order is:
 }
 ```
 
-Local project vaults take priority when present. No vault yet? Run `napkin init` in the directory you want as the vault root (see `napkin init --list` for templates) — the napkin-context extension surfaces a no-vault guidance message on session start when no vault resolves (no local project vault and no global fallback), so a fresh setup is self-documenting.
+Local project vaults take priority when present. No vault yet? An interactive session makes one for you (`~/kb`, below); `napkin init` in any directory you name makes one there instead (see `napkin init --list` for templates). Where none can be made — a read-only home, a name already taken by somebody's folder — the napkin-context extension surfaces napkin's own message on session start with the reason, so a fresh setup is self-documenting.
 
 ### A vault made for you when the machine has none — on by default
 
 **No vault found, so one is made, called `kb`** (Pier, 2026-12-29). The first *interactive* session that resolves no vault runs napkin's own scaffolder (`Napkin.scaffold`, the function behind `napkin init`) at `~/kb` and makes it the machine's default vault. One vault for the machine, not one per folder: a folder where nobody wants notes turns the extension off (below) rather than growing a vault.
 
-Nothing is made when napkin's own search answers — a vault above the folder, or the global default. A vault somebody cloned, a vault a person made by hand, and a vault already called anything at all are used as they are. Nothing is made inside an existing vault, beside two vaults already there (a third would make "which folder is the vault" ambiguous), or into a folder that already holds something.
+Nothing is made when napkin's own search answers — a vault above the folder, or the global default. A vault somebody cloned, a vault a person made by hand, and the one vault directly under the configured place (whatever it is called) are used as they are; the one under the place becomes the machine's default too, so `napkin` finds it from anywhere. Nothing is made inside an existing vault, beside two vaults already there (a third would make "which folder is the vault" ambiguous), or into a folder that already holds something — that last case says one line on stderr naming the folder it would not write into.
 
 Only an interactive session makes one. A one-off `pi -p` run, an agent's child session and an app's one call per process make nothing: a print run leaves no vault behind, and two windows opening at once still find one vault.
 
@@ -185,9 +185,13 @@ A machine whose notes belong elsewhere says where, in pi's own settings — this
 }
 ```
 
-**How the name comes up.** While the vault's own folder is still called `kb`, the prompt section both apps read carries one sentence: suggest a name of the person's own once — one word, no spaces — and rename the vault with the machine's own rename step (a bare `mv` leaves the default vault pointing at nothing, and a published vault's address dead). A person who would rather keep `kb` leaves `.napkin/keep-name` in the vault and is never asked again; that file is the whole "no".
+**How the name comes up.** While the vault's own folder is still called `kb`, the prompt section both apps read carries one sentence: suggest a name of the person's own once, at a fitting moment — one word, no spaces.
 
-**Turning it off for a folder.** Add this to the folder's `.pi/settings.json`; every other extension stays on, and no vault is made in that folder from then on:
+A vault is named by its folder, and napkin has no vault rename of its own (`napkin rename` renames a note), so the sentence says what a rename takes. The person moves the folder (their file manager, or `mv` — the agent does not move people's files), and then `vault` in `$XDG_CONFIG_HOME/napkin/config.json` (defaults to `~/.config/napkin/config.json`) is rewritten to the new absolute path: that line is the machine's default vault, and until it moves a bare `mv` leaves it pointing at nothing. Where the vault is published (a piercloud's Docs), its address follows only through that machine's own rename step, and where there is none the agent says so and changes nothing.
+
+A person who would rather keep `kb` leaves `.napkin/keep-name` in the vault and is never asked again; that file is the whole "no".
+
+**Turning it off for a folder.** Add this to the folder's `.pi/settings.json`; no vault is made in that folder from then on, and the rest of the package — distill and its skills — stays on:
 
 ```json
 {
@@ -195,11 +199,17 @@ A machine whose notes belong elsewhere says where, in pi's own settings — this
     {
       "source": "npm:@cad0p/pi-napkin",
       "autoload": false,
-      "extensions": ["-extensions/napkin-context/index.ts"]
+      "extensions": [
+        "-extensions/napkin-context/index.ts",
+        "extensions/distill/*.ts"
+      ],
+      "skills": ["skills/**"]
     }
   ]
 }
 ```
+
+The two positive patterns are what make this entry work in both install shapes. `autoload: false` is a *delta* over a machine-wide install of the package: there, the `-path` alone removes this one file and leaves the rest loaded. Where the package is installed **only in that folder**, the same entry is a delta over nothing — only the files a pattern names load at all — so without them `pi` would start with no distill and no skills either. (Proven both ways against pi 1.12.0.)
 
 ## Steering integration
 
