@@ -169,23 +169,37 @@ Both extensions use napkin's built-in vault resolution. The resolution order is:
 
 Local project vaults take priority when present. No vault yet? Run `napkin init` in the directory you want as the vault root (see `napkin init --list` for templates) — the napkin-context extension surfaces a no-vault guidance message on session start when no vault resolves (no local project vault and no global fallback), so a fresh setup is self-documenting.
 
-### A vault made for you, when the machine has none
+### A vault made for you when the machine has none — on by default
 
-Where nobody can run `napkin init` — a managed machine whose notes folder is not a place a vault may be put, such as a piercloud — the session can make one itself. It is **off unless you ask**, in pi's own `settings.json`:
+**No vault found, so one is made, called `kb`** (Pier, 2026-12-29). The first *interactive* session that resolves no vault runs napkin's own scaffolder (`Napkin.scaffold`, the function behind `napkin init`) at `~/kb` and makes it the machine's default vault. One vault for the machine, not one per folder: a folder where nobody wants notes turns the extension off (below) rather than growing a vault.
+
+Nothing is made when napkin's own search answers — a vault above the folder, or the global default. A vault somebody cloned, a vault a person made by hand, and a vault already called anything at all are used as they are. Nothing is made inside an existing vault, beside two vaults already there (a third would make "which folder is the vault" ambiguous), or into a folder that already holds something.
+
+Only an interactive session makes one. A one-off `pi -p` run, an agent's child session and an app's one call per process make nothing: a print run leaves no vault behind, and two windows opening at once still find one vault.
+
+A machine whose notes belong elsewhere says where, in pi's own settings — this is *not* a switch, only a place and a name:
 
 ```json
 {
-  "napkin": {
-    "autoVault": { "name": "kb", "place": "~/personal/github" }
-  }
+  "napkin": { "autoVault": { "place": "~/personal/github", "name": "kb" } }
 }
 ```
 
-On the first session that finds no vault, the extension runs napkin's own scaffolder (`Napkin.scaffold`, the function behind `napkin init`) at `place/name`, writes `NAPKIN.md` if the scaffolder left none, and makes it the global default when no other vault is configured. It looks in `place` first: **one** vault there is used as it is, **two or more** are left alone (a third would make every reader's "which folder is the vault" ambiguous), and a folder that is already there and is not a vault is never written into.
+**How the name comes up.** While the vault's own folder is still called `kb`, the prompt section both apps read carries one sentence: suggest a name of the person's own once — one word, no spaces — and rename the vault with the machine's own rename step (a bare `mv` leaves the default vault pointing at nothing, and a published vault's address dead). A person who would rather keep `kb` leaves `.napkin/keep-name` in the vault and is never asked again; that file is the whole "no".
 
-Whoever makes such a vault leaves `.napkin/name-suggested-by-machine` in it — this extension when the setting makes one, and a managed machine's own release step when it makes one — and **only a vault carrying that file is asked for a name**. Every vault that exists today carries no marker, so a person who simply called their vault `kb` is never asked, and the setting being off changes nothing for anybody.
+**Turning it off for a folder.** Add this to the folder's `.pi/settings.json`; every other extension stays on, and no vault is made in that folder from then on:
 
-While that file is there and the vault still carries the name it was made with (`kb`), the prompt section both apps read adds one sentence: suggest a name of the person's own once — one word, no spaces — and rename the vault with the machine's own rename step, never a bare `mv` (which leaves the default vault pointing at nothing). Deleting `.napkin/name-suggested-by-machine` ends the sentence for good: that is also what a person who would rather keep `kb` does.
+```json
+{
+  "packages": [
+    {
+      "source": "npm:@cad0p/pi-napkin",
+      "autoload": false,
+      "extensions": ["-extensions/napkin-context/index.ts"]
+    }
+  ]
+}
+```
 
 ## Steering integration
 

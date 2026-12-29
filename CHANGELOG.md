@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.0]
+
+<!-- USER-EDITABLE SECTION START -->
+**A notes vault when a machine has none — on by default, called `kb`:**
+
+- No vault found, so the first interactive session makes one: napkin's own scaffolder at `~/kb`, made the machine's default vault. One vault per machine, not one per folder. Nothing is made when a vault already answers napkin's search (a folder's own vault, or the global default), and nothing is made in a print run (`pi -p`) or an agent's child session.
+- `napkin.autoVault` = `{place, name}` in `settings.json` puts the vault somewhere else (a piercloud's `~/personal/github`); it is not a switch.
+- While the vault is still called `kb`, the notes section asks the person for a name of their own, once: one word, no spaces. Renaming is only through the machine's own rename step. A person who wants to keep `kb` leaves `.napkin/keep-name` and is not asked again.
+- **Turn it off for a folder** with a project `.pi/settings.json`: `{"packages":[{"source":"npm:@cad0p/pi-napkin","autoload":false,"extensions":["-extensions/napkin-context/index.ts"]}]}` — every other extension stays on, and no vault is made there.
+<!-- USER-EDITABLE SECTION END -->
+
 ## [0.7.3] - 2026-08-24
 
 <!-- USER-EDITABLE SECTION START -->

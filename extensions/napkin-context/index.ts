@@ -36,26 +36,34 @@ import { loadNapkinSdk } from "../shared/napkin-sdk";
 import { autoVaultSetting, makeVault, nameHint } from "./auto-vault";
 
 /**
- * The vault this machine was told to make for itself, if any (auto-vault.ts).
+ * The vault this machine makes for itself when it has none (auto-vault.ts).
  *
- * The setting is `napkin.autoVault` in pi's own settings.json: {name, place}.
- * Absent is OFF. `getSettings` is read through optional calls because this same
- * extension also runs one call per process for an app that is not pi
- * (one-call.ts), where there is no settings file to read and nothing may be
- * made on a chat's first message: a piercloud makes its vault once, by its own
- * release, and every chat after that finds it.
+ * ON BY DEFAULT, and only in an interactive session: a one-off `pi -p` run, an
+ * agent's child session and an app's one call per process (one-call.ts, whose
+ * context has no `mode`) make nothing. So a print run leaves no vault behind,
+ * and two windows opening at once still find one vault — the scaffolder writes
+ * only where there is none.
+ *
+ * pi's own settings may say another place or name (`napkin.autoVault`);
+ * `getSettings` is read through optional calls because one-call.ts has no
+ * settings file at all, and there the defaults are nobody's business: a
+ * piercloud makes its vault once, by its own release, and every chat after
+ * that finds it.
  */
-function makeVaultFromSettings(pi: ExtensionAPI): VaultInfo | null {
+function makeVaultFromSettings(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+): VaultInfo | null {
+  if (ctx.mode !== "tui") return null;
   let raw: unknown;
   try {
     raw = (
       pi.getSettings?.() as { napkin?: { autoVault?: unknown } } | undefined
     )?.napkin?.autoVault;
   } catch {
-    return null;
+    // A settings file pi cannot read is not a reason to leave the machine without notes.
   }
-  const setting = autoVaultSetting(raw);
-  return setting === null ? null : makeVault(setting);
+  return makeVault(autoVaultSetting(raw));
 }
 
 /**
@@ -707,16 +715,16 @@ export default function (pi: ExtensionAPI) {
     try {
       vault = findVault(ctx.cwd);
     } catch (e) {
-      // A MACHINE TOLD TO MAKE ITS OWN VAULT MAKES ONE (auto-vault.ts, and the
-      // reason it exists is written there). Off unless pi's settings name it —
-      // napkin.autoVault = {name, place} — so the package behaves as it did
-      // before this line, and a piercloud, whose person cannot run `napkin
-      // init` in their docs, is told here how to carry a vault from its first
-      // session. Only "no vault found" is cured: a refused legacy-layout vault
-      // is a fact about a vault that already exists.
+      // A MACHINE WITH NO VAULT MAKES ONE (auto-vault.ts, and the reason it
+      // exists is written there) — called `kb`, in `~/kb` unless pi's settings
+      // name another place. Only "no vault found" is cured: napkin throws the
+      // same VaultNotFoundError for a refused legacy layout, which is a fact
+      // about a vault that already exists, so the message is what says which.
       const made =
-        e instanceof Error && e.name === "VaultNotFoundError"
-          ? makeVaultFromSettings(pi)
+        e instanceof Error &&
+        e.name === "VaultNotFoundError" &&
+        e.message.startsWith("No napkin vault found")
+          ? makeVaultFromSettings(pi, ctx)
           : null;
       if (made === null) {
         hasVault = false;
