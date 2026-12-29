@@ -2,6 +2,7 @@
 //   dist/pc/napkin      pc.json with its bb page and its durable half (what scripts/pc-pack.sh packs)
 //   dist/pc/pc-napkin   the plugin folders for Pi Roam and bb
 //   dist/pc/pc-distill
+//   dist/pi-roam        the two plugins an ordinary Pi Roam installs, made from those (scripts/build-roam.mjs)
 // npm runs it before it packs. The version is package.json's: the publish job writes the release's there first.
 import { execFileSync } from "node:child_process";
 import {
@@ -27,6 +28,7 @@ for (const [script, folder] of [
   ["build-helper.mjs"],
   ["build-context.mjs", "dist/pc/pc-napkin"],
   ["build-durable.mjs", "dist/pc/pc-distill"],
+  ["build-roam.mjs"],
 ])
   execFileSync(
     process.execPath,

@@ -68,6 +68,13 @@ export type App = {
   chat(conversationId: unknown): { readonly name: string; readonly id: string };
   /** After a line about the notes is in the chat, for an app that shows its lines in a way of its own (bb). */
   told?(conversationId: unknown, line: Any): void;
+  /**
+   * The task that copies the chat and asks the copy, for an app without the subagent engine: the same input and result as
+   * pc.subagents.chat-fork. The app registers it.
+   */
+  readonly fork?: Any;
+  /** Said to the person who asks for a run in a chat whose machine doesn't have the landing step. */
+  readonly elsewhere?: string;
   log(message: string): void;
 };
 
@@ -88,6 +95,8 @@ type Kept = {
   others?: boolean;
   /** Somebody wrote here when the app couldn't say whether the owner is alone: the first time, until it can. */
   unsure?: number;
+  /** The vault a person was asked about here, before anything is written into it, and when. */
+  asked?: { root: string; at: number };
   /** Why the last run saved nothing, as the chat was told; the same words are not said twice in a row. */
   failed?: string;
   /** Runs in a row that saved nothing though they should have, and the person's newest message at the last of them. */
@@ -152,6 +161,9 @@ const ChatFork = {
 };
 /** The fork's name in the chat's list of subagents. */
 export const FORK_NAME = "distill";
+
+/** Asked for again so soon after the question, it is the same press and no answer to it. */
+const PRESS_MS = 2_000;
 
 /** After so many runs in a row that failed, a chat waits for the person's next message: each costs a model's work. */
 const FAILURES = 3;
@@ -470,6 +482,7 @@ async function read(runtime: Any, first: number, context: Any): Promise<Any[]> {
 }
 
 export function distillExtension(app: App) {
+  const Fork = app.fork ?? ChatFork;
   /** The person's message whose work was not done at the entry `at`, up to which a run read; 0 when it was. */
   const cutAt = async (runtime: Any, at: number, context: Any) => {
     let cursor: Any;
@@ -509,7 +522,7 @@ export function distillExtension(app: App) {
     merge?: { ops: string; id: string },
   ) => {
     const id = await tx.createTask(
-      ChatFork,
+      Fork,
       { ...input, forMs: one.leftMs },
       {
         ownership: { kind: "task", taskId: runtime.taskId },
@@ -701,7 +714,42 @@ export function distillExtension(app: App) {
         const env = await runtime.env(context);
         if (env === undefined) return runtime.commit(() => DONE, context);
         const look = await run(env, [...app.land(), "--check"], context);
-        const check = landed(look.out, look.err);
+        let check = landed(look.out, look.err);
+        if (
+          app.elsewhere !== undefined &&
+          (look.code === 127 || look.err.includes("Cannot find module"))
+        )
+          check = { outcome: "refused", say: app.elsewhere };
+        // The vault's own switch: off, a run comes only by hand. A landing step that doesn't say has looked itself.
+        if (!asked && check.auto === "no")
+          return runtime.commit(() => DONE, context);
+        if (check.outcome === "ask") {
+          // Nobody allowed this vault yet: the person is told what a run does there, and asking for one again allows it.
+          const root = text64(String(check.root ?? ""));
+          const pressed = Number(task.input?.at ?? 0);
+          if (
+            asked &&
+            kept.asked?.root === root &&
+            pressed > kept.asked.at + PRESS_MS
+          ) {
+            const allow = await run(env, [...app.land(), "--allow"], context);
+            check = landed(allow.out, allow.err);
+          } else {
+            const tells = asked || check.told !== "yes";
+            const words = String(check.say ?? "");
+            const chat = tells
+              ? await runtime.conversation(id, context)
+              : undefined;
+            if (tells) await run(env, [...app.land(), "--told"], context);
+            return runtime.commit(async (tx: Any) => {
+              if (tells) {
+                await say(tx, chat, words);
+                (await tx.doc(KeptDoc, id)).asked = { root, at: runtime.now() };
+              }
+              return DONE;
+            }, context);
+          }
+        }
         if (check.outcome !== "on") {
           const chat = asked
             ? await runtime.conversation(id, context)
@@ -747,7 +795,10 @@ export function distillExtension(app: App) {
             describePreviousBoundary(await previous(runtime, kept, context)),
           ],
           ["{{tools}}", app.tools],
-          ["{{vaultPath}}", app.vaultPath],
+          [
+            "{{vaultPath}}",
+            check.root === undefined ? app.vaultPath : text64(check.root),
+          ],
         ]);
         let late = false;
         await runtime.commit(async (tx: Any) => {
@@ -1145,7 +1196,7 @@ export function distillExtension(app: App) {
           // Put away, so the list of subagents keeps what is running apart; its name is free for the next run.
           if (fork !== "")
             await tx.createTask(
-              ChatFork,
+              Fork,
               { to: fork, archive: true },
               {
                 ownership: { kind: "conversation" },
@@ -1217,7 +1268,7 @@ export function distillExtension(app: App) {
         await say(tx, chat, "Distill already running.");
         return false;
       }
-      await start(tx, chat.id, { now: true });
+      await start(tx, chat.id, { now: true, at: Date.now() });
       return true;
     },
     /** /distill-auto-this-session [on|off|status]: on again waits a full interval before the next run. */

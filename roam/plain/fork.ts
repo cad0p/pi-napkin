@@ -7,7 +7,10 @@
 // read the whole chat again; a call of one is refused when it is made, also from inside a script. The list is written
 // in the commit that makes the copy, so it can't run a moment without it.
 import { AssistantEntry, withTicks } from "@earendil-works/pi-roam/v1";
-import { conversationKey, inputDraft } from "@earendil-works/pi-roam/v1/harness";
+import {
+  conversationKey,
+  inputDraft,
+} from "@earendil-works/pi-roam/v1/harness";
 import {
   chord,
   defineExtension,
@@ -80,7 +83,11 @@ export function plainFork(name: string, now: SessionNow) {
     return may;
   };
   const rows = (): Any => now().settings?.conversations;
-  const wait = async (test: () => boolean, signal: AbortSignal, what: string) => {
+  const wait = async (
+    test: () => boolean,
+    signal: AbortSignal,
+    what: string,
+  ) => {
     const end = Date.now() + ROW_MS;
     while (!test()) {
       if (signal.aborted || Date.now() > end) throw new Error(what);
@@ -195,7 +202,11 @@ export function plainFork(name: string, now: SessionNow) {
           };
           await runtime.commit(async (tx: Any) => {
             await target.admit(tx, {
-              ...inputDraft(author as never, String(task.input.prompt ?? ""), []),
+              ...inputDraft(
+                author as never,
+                String(task.input.prompt ?? ""),
+                [],
+              ),
               whenBusy: "steer",
               requestId: requestOf(runtime.taskId),
               notify: { taskId: runtime.taskId, key: KEY },

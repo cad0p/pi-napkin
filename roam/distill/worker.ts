@@ -21,6 +21,7 @@ import {
   getThingWith,
   HarnessPlugins,
   SessionHarness,
+  SessionSettings,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { beganBy } from "./began.ts";
@@ -145,6 +146,7 @@ export default defineFacet((host, worker) => {
     | undefined;
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
+    const settings = self.registry(SessionSettings);
     const session = String(self.registry(WorkerRuntime).value.session);
     const docs =
       env("PC_VAULT_DIR") || (env("PC_PERSON_HOME") || env("HOME")) + "/docs";
@@ -165,11 +167,15 @@ export default defineFacet((host, worker) => {
           | undefined;
         return { name: String(here?.info?.value?.name ?? ""), id: session };
       },
+      // For a build that makes the copy of the chat itself (roam/plain/fork.ts); the subagent engine's asks nothing here.
+      session: () => ({ harness: harness.value, settings: settings.value }),
       log: (message: string) => console.log("pc.distill: " + message),
     });
     byHand = extension.byHand;
     self.contribute(HarnessPlugins, [
       ownerOnlyHooks(extension as never, holding) as never,
+      // Never behind that question: the limits of a copy hold in every chat.
+      ...((extension as { also?: readonly never[] }).also ?? []),
     ]);
   });
   host.serve(

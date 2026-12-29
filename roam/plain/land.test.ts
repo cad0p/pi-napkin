@@ -1,0 +1,143 @@
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { landed } from "../../durable/distill";
+import { landing } from "./land";
+import { answerHere, NO_NOTES } from "./notes-tool";
+
+let dir: string;
+let vault: string;
+const git = (...args: string[]) =>
+  execFileSync("git", ["-C", vault, ...args], { encoding: "utf8" }).trim();
+const ask = (...argv: string[]) => landed(landing(argv, vault));
+
+beforeEach(() => {
+  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "land-")));
+  vault = path.join(dir, "my notes");
+  // Neither the vault nor the permissions of whoever runs this.
+  vi.stubEnv("HOME", dir);
+  vi.stubEnv("XDG_CONFIG_HOME", path.join(dir, "config"));
+  vi.stubEnv("XDG_STATE_HOME", path.join(dir, "state"));
+  for (const who of ["AUTHOR", "COMMITTER"]) {
+    vi.stubEnv("GIT_" + who + "_NAME", "t");
+    vi.stubEnv("GIT_" + who + "_EMAIL", "t@example.invalid");
+  }
+  fs.mkdirSync(path.join(vault, ".napkin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(vault, ".napkin", "config.json"),
+    '{"vault":{"root":".."}}',
+  );
+  fs.writeFileSync(path.join(vault, "a.md"), "# A\n\n## Log\n\n- one\n");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+const repository = () => {
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-qm", "notes");
+};
+/** Notes as a distill's agent writes them, in a file as durable/distill.ts makes it. */
+const notes = (text: string): string => {
+  const file = path.join(dir, "ops");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      summary: "a try",
+      ops: [{ op: "append", path: "a.md", heading: "Log", text }],
+    }),
+  );
+  return file;
+};
+
+it("says in words why there is nothing to save into", () => {
+  expect(landed(landing(["--check"], dir)).say).toContain("napkin init");
+  expect(ask("--check")).toMatchObject({ outcome: "refused" });
+  expect(ask("--check").say).toContain("isn't a git repository");
+  git("init", "-q", "-b", "main");
+  expect(ask("--check").say).toContain("no commit yet");
+});
+
+it("stays out of a vault that is a part of a larger repository", () => {
+  execFileSync("git", ["-C", dir, "init", "-q"]);
+  expect(ask("--check").outcome).toBe("refused");
+  expect(ask("--check").say).toContain("a repository of their own");
+});
+
+it("writes nothing into a folder nobody allowed, whatever the folder says of itself", () => {
+  fs.writeFileSync(
+    path.join(vault, ".napkin", "config.json"),
+    '{"vault":{"root":".."},"distill":{"enabled":true,"allowed":true}}',
+  );
+  repository();
+  const head = git("rev-parse", "HEAD");
+  const asked = ask("--check");
+  expect(asked).toMatchObject({ outcome: "ask", auto: "yes", told: "no" });
+  expect(asked.say).toContain(vault);
+  expect(ask("--told")).toMatchObject({ outcome: "ask", told: "yes" });
+  expect(ask("--run", "r-1", "--ops-file", notes("- two")).outcome).toBe(
+    "refused",
+  );
+  expect(git("rev-parse", "HEAD")).toBe(head);
+  expect(fs.readFileSync(path.join(vault, "a.md"), "utf8")).not.toContain(
+    "two",
+  );
+});
+
+it("saves into a folder that was allowed, once per run, and pushes nowhere", () => {
+  repository();
+  const far = path.join(dir, "far.git");
+  execFileSync("git", ["init", "-q", "--bare", far]);
+  git("remote", "add", "origin", far);
+  expect(ask("--allow")).toMatchObject({ outcome: "on", auto: "no" });
+  const argv = ["--run", "r-1", "--ops-file", notes("- two")];
+  // Written a moment ago, but committed: nobody is in it.
+  const got = ask(...argv, "--label", "a chat", "--through", "1-2");
+  expect(got).toMatchObject({ outcome: "landed", where: "machine" });
+  expect(git("rev-parse", "HEAD")).toBe(got.sha);
+  expect(git("log", "-1", "--format=%B")).toContain("Distill-Run: r-1");
+  expect(fs.readFileSync(path.join(vault, "a.md"), "utf8")).toContain("- two");
+  expect(git("status", "--porcelain")).toBe("");
+  expect(
+    execFileSync("git", ["-C", far, "for-each-ref"], { encoding: "utf8" }),
+  ).toBe("");
+  expect(ask(...argv).sha).toBe(got.sha);
+}, 30_000);
+
+it("waits for a note somebody is writing in", () => {
+  repository();
+  ask("--allow");
+  fs.appendFileSync(path.join(vault, "a.md"), "- mine\n");
+  expect(ask("--run", "r-1", "--ops-file", notes("- two")).outcome).toBe(
+    "busy",
+  );
+});
+
+it("lets only so many runs go at once, and takes no path for a name", () => {
+  repository();
+  for (const one of ["a", "b", "c", "d"])
+    expect(ask("--claim", one).outcome).toBe("on");
+  expect(ask("--claim", "a").outcome).toBe("on");
+  expect(ask("--claim", "e").outcome).toBe("busy");
+  ask("--release", "a");
+  expect(ask("--claim", "e").outcome).toBe("on");
+  expect(ask("--release", "../../config").outcome).toBe("refused");
+  expect(fs.existsSync(path.join(vault, ".git", "config"))).toBe(true);
+});
+
+it("answers a chat without notes in one sentence, and a chat with them as the CLI does", async () => {
+  expect(
+    await answerHere({ op: "call", tool: "kb_read", params: {} }, dir),
+  ).toEqual({ content: [{ type: "text", text: NO_NOTES }] });
+  expect(await answerHere({ op: "prompt" }, dir)).toEqual({});
+  expect(await answerHere({ op: "message" }, dir)).toEqual({ messages: [] });
+  const read = await answerHere(
+    { op: "call", tool: "kb_read", params: { file: "a" } },
+    vault,
+  );
+  expect(JSON.stringify(read)).toContain("one");
+}, 30_000);
