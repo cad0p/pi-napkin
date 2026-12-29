@@ -71,6 +71,7 @@ import {
   hasSubagentRoleEntry,
   isAutoDistillEligible,
   sessionRecordsSubagentRole,
+  takeFirstSession,
 } from "./session-eligibility";
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
@@ -1000,7 +1001,11 @@ export default function (pi: ExtensionAPI) {
     // The environment is read here, once (issue #188): `NAPKIN_DISTILL_AUTO`
     // = off|0|false turns auto-distill off for this pi process only. Manual
     // `/distill` and `/distill-auto-this-session` never consult this flag.
-    autoDistillEligible = isAutoDistillEligible(ctx, process.env);
+    autoDistillEligible = isAutoDistillEligible(
+      ctx,
+      process.env,
+      takeFirstSession(),
+    );
     if (!autoDistillEligible) {
       // A session replacement/reload in a child must not leave a stale
       // `uiRef` pointing at the previous session's UI.
@@ -1109,20 +1114,20 @@ export default function (pi: ExtensionAPI) {
       // count, undo command, opt-out hint) that the structured
       // per-finding render can't. Fires alongside
       // `surfaceHealthFindings`'s info notify on the first session in a
-      // fresh vault.
-      if (setup.initialized && ctx.hasUI) {
+      // fresh vault. A `pi -p` has no window: it says it on stderr, which
+      // no script reads as the answer.
+      if (setup.initialized) {
         const tracked = countTrackedFiles(vaultContentPath);
         const files = tracked >= 0 ? tracked : setup.scaffolded.length;
-        ctx.ui.notify(
-          [
-            "Initialized git repo in your vault for auto-distill.",
-            `Commit: 'napkin: initial vault commit (auto-distill setup)'`,
-            `Files tracked: ${files}`,
-            `To undo: rm -rf ${path.join(vaultContentPath, ".git")} (removes history, keeps files)`,
-            "To opt out: set distill.enabled: false in vault config.json",
-          ].join("\n"),
-          "info",
-        );
+        const words = [
+          "Initialized git repo in your vault for auto-distill.",
+          `Commit: 'napkin: initial vault commit (auto-distill setup)'`,
+          `Files tracked: ${files}`,
+          `To undo: rm -rf ${path.join(vaultContentPath, ".git")} (removes history, keeps files)`,
+          "To opt out: set distill.enabled: false in vault config.json",
+        ].join("\n");
+        if (ctx.hasUI) ctx.ui.notify(words, "info");
+        else console.error(words);
       }
     } catch (err) {
       // Truly unexpected (ensureVaultReadyForDistill is supposed to not
@@ -1138,21 +1143,22 @@ export default function (pi: ExtensionAPI) {
     // notice is deliberately NOT folded into `setupFailed` — auto-distill
     // stays armed, so installing the CLI mid-session repairs the next
     // tick without a pi restart.
-    maybeInjectNapkinSetupNotice({
-      poster: pi,
-      sm: ctx.sessionManager as Partial<SessionManager>,
-      probe: probeNapkinCli({ smokeTest: false }),
-      onFallbackFailure: (err) => {
-        if (ctx.hasUI) {
+    // Not in a person's `pi -p`: its one answer is for something else, and
+    // nobody is there to agree to an install.
+    if (ctx.hasUI)
+      maybeInjectNapkinSetupNotice({
+        poster: pi,
+        sm: ctx.sessionManager as Partial<SessionManager>,
+        probe: probeNapkinCli({ smokeTest: false }),
+        onFallbackFailure: (err) => {
           ctx.ui.notify(
             `napkin-distill: could not inject the missing-napkin setup notice (${
               err instanceof Error ? err.message : String(err)
             })`,
             "warning",
           );
-        }
-      },
-    });
+        },
+      });
 
     // Sweep out stale distill worktrees left behind by crashed pi sessions.
     // Idempotent, best-effort — never throws, never blocks session_start.
@@ -1198,9 +1204,10 @@ export default function (pi: ExtensionAPI) {
       // session_start).
     }
     // Ephemeral runs (--no-session) have no session file to fork. (The role
-    // gate above already refused non-interactive and child sessions.) Nothing
-    // can ever be distilled: arm nothing, paint nothing.
-    if (!ctx.sessionManager.getSessionFile()) return;
+    // gate above already refused child sessions.) Nothing can ever be
+    // distilled: arm nothing, paint nothing. A person's own `pi -p` has its
+    // end to save at, and no window: no timer that would keep it running.
+    if (!ctx.sessionManager.getSessionFile() || !ctx.hasUI) return;
 
     uiRef = {
       hasUI: ctx.hasUI,
