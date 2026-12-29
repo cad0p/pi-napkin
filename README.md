@@ -27,7 +27,7 @@ pi-roam plugin install npm:@cad0p/pi-napkin
 
 This installs two plugins. [Notes for the agent](roam/context/README.md): the agent in a chat searches and reads the notes of the folder it works in. [Distill](roam/distill/README.md): saves what is worth keeping from a chat into those notes, after it asked you once. Both need a notes folder on the machine Pi Roam runs on: `npx @cad0p/napkin init` makes one. The two sections that follow are about the pi CLI only.
 
-In bb: not available.
+**bb:** on a piercloud, bb has Memory, the context tools and distill from this package. A plain bb is not supported.
 
 ### Requirements
 
