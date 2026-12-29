@@ -27,7 +27,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useEffect } from "react";
 import { DistillControl } from "./contract.ts";
-import { distillPlugin, messages } from "./plugin.ts";
+import { distillPlugin, messages, NOT_HERE } from "./plugin.ts";
 
 const RunNow: Command = {
   id: distillPlugin.id("run"),
@@ -45,24 +45,35 @@ type Typed = (args: string) => Promise<void>;
 type Act = (what: "run" | "auto", to: string) => Promise<void>;
 /** The chats this page shows. The patch doesn't say where a command was typed, so with two of them none is guessed. */
 const shown = new Set<Act>();
-/** How many chats have their box on this page, ready or not. None: the start page, where no chat has begun. */
+/**
+ * How many chats with this side part are on the page, ready or not. None: the start page, where no chat has begun, or a
+ * view of a chat that shows no side parts.
+ */
 let boxes = 0;
 let menu: CommandMenuValue | undefined;
 
 /**
  * The start page's box is emptied by a typed command and shows nothing of its failure, so a person would believe that
- * saving is off. It is said on a page of the command menu, which stays until it is closed.
+ * saving is off. It is said on a page of the command menu, which stays until it is closed; the browser says it when
+ * Commands is turned off.
  */
-function sayNotBegun(): void {
-  if (menu === undefined) throw new Error("No chat has begun here yet.");
+function sayNotHere(): void {
+  if (menu === undefined) {
+    globalThis.alert(NOT_HERE);
+    return;
+  }
   menu.open(
-    <CommandGroup title={messages.message("notBegun")}>{null}</CommandGroup>,
+    <CommandGroup title={messages.message("notHere")}>{null}</CommandGroup>,
   );
 }
 
-/** Keeps the page's command menu at hand for a command typed where no chat is. */
+/** Keeps the page's command menu at hand for a command typed where no chat is, and the names while Distill is on. */
 function MenuAtHand() {
   const now = useRegistry(CommandMenu);
+  useEffect(() => {
+    takeNames();
+    return dropNames;
+  }, []);
   useEffect(() => {
     menu = now;
     return () => {
@@ -75,7 +86,7 @@ function MenuAtHand() {
 const typed =
   (what: "run" | "auto"): Typed =>
   async (args) => {
-    if (boxes === 0) return sayNotBegun();
+    if (boxes === 0) return sayNotHere();
     const [act, another] = shown;
     if (act === undefined)
       throw new Error(
@@ -93,6 +104,12 @@ function takeNames(): void {
   const page = globalThis as { [TYPED]?: Map<string, Typed> };
   page[TYPED] ??= new Map();
   for (const [name, run] of NAMES) page[TYPED].set(name, run);
+}
+/** Distill was turned off: what is typed goes to the agent again. A newer Distill's names stay. */
+function dropNames(): void {
+  const page = globalThis as { [TYPED]?: Map<string, Typed> };
+  for (const [name, run] of NAMES)
+    if (page[TYPED]?.get(name) === run) page[TYPED].delete(name);
 }
 
 /** What came of it is said by a line in the chat, so nothing is shown here. */
