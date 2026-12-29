@@ -150,6 +150,65 @@ test("a folder that is not a vault is never written into, and the session is tol
   fs.rmSync(other, { recursive: true, force: true });
 });
 
+test("a vault the machine's own config names is left alone when it is away: nothing made, nothing written, one line", () => {
+  // The notes are on a disk that is not mounted: napkin's config still names them, and its resolver
+  // answers "no vault" (a stale path counts as unset). Making ~/kb here would put a second vault on
+  // the machine AND write the default over the line that says where the person's notes are.
+  const configDir = path.join(home, ".config", "napkin");
+  fs.mkdirSync(configDir, { recursive: true });
+  const away = path.join(home, "mnt", "notes");
+  const config = path.join(configDir, "config.json");
+  const written = JSON.stringify({ vault: away, theme: "dark" }, null, 2);
+  fs.writeFileSync(config, written);
+  const said: string[] = [];
+  const before = console.error;
+  console.error = (...args: unknown[]) => {
+    said.push(args.join(" "));
+  };
+  try {
+    expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+    // Also when there is a vault beside the place: the name is written down, so the line is not.
+    const place = path.join(home, "personal", "github");
+    vaultAt(path.join(place, "Garden"));
+    expect(makeVault(setting)).toBeNull();
+  } finally {
+    console.error = before;
+  }
+  expect(fs.existsSync(path.join(home, DEFAULT_VAULT_NAME))).toBe(false);
+  // Nothing written: the person's line, and every other key, as they were.
+  expect(fs.readFileSync(config, "utf-8")).toBe(written);
+  expect(said.join("\n")).toContain(away);
+  expect(said.join("\n")).toContain("aren't there right now");
+});
+
+test("a link at the vault's name whose target is away is not deleted: nothing made, one line", () => {
+  // `~/kb` is a link to notes on a disk that is not mounted. `exists` answers no for it, so the
+  // scaffolder used to fail and its error path removed the link — the person's way to their notes.
+  const away = path.join(home, "mnt", "notes");
+  const link = path.join(home, DEFAULT_VAULT_NAME);
+  fs.symlinkSync(away, link);
+  const said: string[] = [];
+  const before = console.error;
+  console.error = (...args: unknown[]) => {
+    said.push(args.join(" "));
+  };
+  try {
+    expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+  } finally {
+    console.error = before;
+  }
+  expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+  expect(fs.readlinkSync(link)).toBe(away);
+  expect(said.join("\n")).toContain(away);
+  expect(said.join("\n")).toContain("aren't there right now");
+  // And once the disk is there, the vault behind the link is the machine's, used as it is: the link
+  // is the name, so nothing is made beside it.
+  vaultAt(away);
+  const used = makeVault(autoVaultSetting(undefined));
+  expect(used?.contentPath).toBe(link);
+  expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+});
+
 test("two vaults beside each other leave nothing, and never a vault inside a vault", () => {
   const place = path.join(home, "personal", "github");
   const real = vaultAt(path.join(place, "Goldmine"));
