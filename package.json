@@ -1,6 +1,6 @@
 {
   "name": "@cad0p/pi-napkin",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Your agent searches and reads your Markdown notes, and saves what is worth keeping from a chat into them. For pi and Pi Roam.",
   "type": "module",
   "exports": {
