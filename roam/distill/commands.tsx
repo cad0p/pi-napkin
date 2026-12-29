@@ -54,8 +54,8 @@ let menu: CommandMenuValue | undefined;
 
 /**
  * The start page's box is emptied by a typed command and shows nothing of its failure, so a person would believe that
- * saving is off. It is said on a page of the command menu, which stays until it is closed; the browser says it when
- * Commands is turned off.
+ * saving is off. It is said on a page of the command menu, which stays until it is closed; the browser says it while
+ * that menu isn't there.
  */
 function sayNotHere(): void {
   if (menu === undefined) {
