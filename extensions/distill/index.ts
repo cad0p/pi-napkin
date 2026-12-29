@@ -76,7 +76,12 @@ import {
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
 import { shouldDistillOnShutdown } from "./should-distill-on-shutdown";
-import { askVaultTrust, UNTRUSTED_STATUS, vaultTrust } from "./vault-trust";
+import {
+  askVaultTrust,
+  trustPlace,
+  untrustedStatus,
+  vaultTrust,
+} from "./vault-trust";
 
 /**
  * Distill subprocesses run on forked session files for persistence isolation,
@@ -1062,7 +1067,7 @@ export default function (pi: ExtensionAPI) {
       if (ctx.hasUI && showStatus) {
         ctx.ui.setStatus(
           "napkin-distill",
-          ctx.ui.theme.fg("dim", UNTRUSTED_STATUS),
+          ctx.ui.theme.fg("dim", untrustedStatus(ctx.cwd, napkinVault)),
         );
       }
       if (trust === "unasked" && ctx.hasUI) {
@@ -2549,8 +2554,7 @@ export default function (pi: ExtensionAPI) {
             .enabled;
           if (vaultDistillEnabled && vaultTrust(ctx, cfgVault) !== "yes") {
             vaultDistillEnabled = false;
-            vaultDisabledHint =
-              "Auto-distill is off: you haven't trusted this folder, and its own .napkin/config.json is what switches it on. Use /trust, then restart pi. /distill works by hand.";
+            vaultDisabledHint = `Auto-distill is off: you haven't trusted this folder, and its own .napkin/config.json is what switches it on. Use /trust ${trustPlace(ctx.cwd, cfgVault)}, then restart pi. /distill works by hand.`;
           }
         }
       } catch {

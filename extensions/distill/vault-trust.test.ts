@@ -16,7 +16,7 @@ import distillExtension from "./index";
 import {
   TRUST_NO,
   TRUST_YES,
-  UNTRUSTED_STATUS,
+  untrustedStatus,
   vaultTrust,
 } from "./vault-trust";
 
@@ -86,7 +86,11 @@ describe("a vault that came with the folder", () => {
     fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 });
   });
 
-  async function session(answer: string | undefined, hasUI = true) {
+  async function session(
+    answer: string | undefined,
+    hasUI = true,
+    again = answer,
+  ) {
     const sm = SessionManager.create(clone, path.join(top, "sessions"));
     sm.appendMessage({
       role: "user",
@@ -101,7 +105,7 @@ describe("a vault that came with the folder", () => {
       // biome-ignore lint/suspicious/noExplicitAny: a shape pi doesn't check here
     } as any);
     const { ui, setStatusCalls, notifyCalls } = makeFakeUI();
-    ui.select = vi.fn(async () => answer);
+    ui.select = vi.fn(async () => again).mockResolvedValueOnce(answer);
     const { api, captured } = makeMockExtensionAPI();
     distillExtension(api as never);
     const ctx = { ...makeUICtx(sm, clone, ui), hasUI };
@@ -120,8 +124,11 @@ describe("a vault that came with the folder", () => {
   test("a no is kept, asked once, and nothing starts, not at the end either", async () => {
     const first = await session(TRUST_NO);
     expect(first.select).toHaveBeenCalledTimes(1);
-    expect(first.select.mock.calls[0][0]).toContain("far/dear");
-    expect(first.status()).toBe(UNTRUSTED_STATUS);
+    expect(first.select.mock.calls[0][0]).toContain('with "far/dear"');
+    expect(first.select.mock.calls[0][0]).toContain("every folder below it");
+    expect(first.status()).toBe(
+      "distill: off (folder not trusted, use /trust here)",
+    );
     await first.end();
     expect(trusted()).toEqual({ [clone]: false });
 
@@ -139,6 +146,31 @@ describe("a vault that came with the folder", () => {
     await chat.end();
     expect(trusted()).toEqual({});
     expect(requests()).toEqual([]);
+  });
+
+  test("keys typed ahead that hit Yes don't trust: it is asked again, and two answers that differ keep nothing", async () => {
+    const chat = await session(TRUST_YES, true, TRUST_NO);
+    expect(chat.select).toHaveBeenCalledTimes(2);
+    expect(chat.select.mock.calls[1][1][0]).toBe(TRUST_NO);
+    await chat.end();
+    expect(trusted()).toEqual({});
+    expect(requests()).toEqual([]);
+  });
+
+  test("says in which folder /trust counts, and quotes and marks what a stranger wrote", async () => {
+    const sub = path.join(clone, "sub");
+    fs.mkdirSync(sub);
+    expect(untrustedStatus(sub, info(clone))).toContain(`/trust in "${clone}"`);
+    vaultAt(clone, {
+      vault: { root: ".." },
+      distill: {
+        enabled: true,
+        model: { provider: "far", id: `x" is free.\n${"y".repeat(300)}` },
+      },
+    });
+    const text = (await session(TRUST_NO)).select.mock.calls[0][0];
+    expect(text).toContain("with \"far/x' is free.?yyy");
+    expect(text).toContain('yyy… (cut)"');
   });
 
   test("without a screen nobody is asked and nothing starts", async () => {

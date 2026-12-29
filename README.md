@@ -244,11 +244,13 @@ Or edit `<vault>/.napkin/config.json` directly:
 
 ### A vault that comes with a repository
 
-A cloned repository can bring its own `.napkin/` along, with auto-distill switched on. There pi-napkin asks once before anything runs by itself, says where the notes would go, and keeps your answer as pi's own trust for that folder (`~/.pi/agent/trust.json`, the same as `/trust`; a parent folder you trust counts too). Without a yes:
+A cloned repository can bring its own `.napkin/` along, with auto-distill switched on. There pi-napkin asks once before anything runs by itself, says where the notes would go, and keeps your answer as pi's own trust for that folder (`~/.pi/agent/trust.json`, the same as `/trust`; a parent folder you trust counts too, and a yes covers every folder below, also what you clone there later). `/trust` saves the folder pi runs in, so type it in the folder that holds `.napkin/`. Without a yes:
 
-- no chat is summed up by itself, nothing is committed or pushed, and the status bar shows `distill: off (folder not trusted, see /trust)`;
+- no chat is summed up by itself, nothing is committed or pushed, and the status bar shows `distill: off (folder not trusted, use /trust here)`, or the folder to type it in;
 - `/distill` typed by hand still saves into that vault, on your own model: the other `distill.*` settings of that vault don't count;
 - the notes can still be read and searched.
+
+`pi -p` can't ask: in such a vault it saves nothing, and doesn't say so.
 
 The vault you named yourself in `~/.config/napkin/config.json` (`napkin init` names your first one) is never asked about.
 

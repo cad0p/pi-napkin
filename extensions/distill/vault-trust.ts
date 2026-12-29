@@ -81,13 +81,33 @@ export function vaultTrust(
 export const TRUST_NO = "No, don't save by itself and don't trust this folder";
 export const TRUST_YES = "Yes, trust this folder";
 
+/**
+ * Words out of a stranger's settings, as they may stand in a question: one line, nothing invisible, in quotes, so that
+ * they can't pass for the question's own, and with a mark where a long one is cut.
+ */
+function shown(text: string): string {
+  const plain = text.replace(/\p{C}/gu, "?").replaceAll('"', "'");
+  return `"${plain.length > 200 ? `${plain.slice(0, 200)}… (cut)` : plain}"`;
+}
+
+/** Where /trust has to be typed: it saves the folder pi runs in, and a yes to a subfolder says nothing about the vault above it. */
+export function trustPlace(cwd: string, vault: Pick<Vault, "configPath">) {
+  const folder = vaultFolder(vault);
+  return real(cwd) === real(folder) ? "here" : `in ${shown(folder)}`;
+}
+
 /** The status line of a session whose vault may not start anything. */
-export const UNTRUSTED_STATUS = "distill: off (folder not trusted, see /trust)";
+export const untrustedStatus = (
+  cwd: string,
+  vault: Pick<Vault, "configPath">,
+) => `distill: off (folder not trusted, use /trust ${trustPlace(cwd, vault)})`;
 
-/** Words out of a stranger's settings, as they may stand in a question: one line, nothing invisible, not endless. */
-const shown = (text: string) => text.replace(/\p{C}/gu, "?").slice(0, 200);
-
-/** Ask once and keep the answer in pi's trust.json. Escape keeps nothing: the next session asks again. */
+/**
+ * Ask once and keep the answer in pi's trust.json. Escape keeps nothing: the next session asks again.
+ *
+ * A yes is asked for twice, with the no in front each time: the question comes up while the person may be typing, and in
+ * pi's list a "j" and an Enter out of their words choose the second line. Two answers that differ keep nothing either.
+ */
 export async function askVaultTrust(
   ctx: Pick<ExtensionContext, "ui">,
   vault: Vault,
@@ -103,12 +123,20 @@ export async function askVaultTrust(
         (model ? ` with ${shown(model)}` : "") +
         `, committed to ${shown(vault.contentPath)} and pushed to that repository's remote.`,
       "",
-      "Your answer is pi's own trust for this folder: a yes also lets pi load its .pi settings and extensions, a no keeps them out. /trust changes it later, /distill by hand works either way.",
+      "Your answer is pi's own trust for this folder and every folder below it, repositories you clone into it later included: a yes also lets pi load the .pi settings and extensions they bring, a no keeps them out. /trust changes it later, /distill by hand works either way.",
     ].join("\n"),
     [TRUST_NO, TRUST_YES],
     { blockedKind: "permission" },
   );
   if (answer !== TRUST_YES && answer !== TRUST_NO) return false;
+  if (answer === TRUST_YES) {
+    const again = await ctx.ui.select(
+      `Trust ${shown(folder)} and every folder below it?`,
+      [TRUST_NO, TRUST_YES],
+      { blockedKind: "permission" },
+    );
+    if (again !== TRUST_YES) return false;
+  }
   new ProjectTrustStore(getAgentDir()).set(folder, answer === TRUST_YES);
   return answer === TRUST_YES;
 }
