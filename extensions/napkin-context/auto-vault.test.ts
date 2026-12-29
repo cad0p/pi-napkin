@@ -230,7 +230,16 @@ test("a rename follows in the machine's default only when the line names that va
   expect(pointDefaultAt(moved, old).moved).toBe(false);
   expect(fs.existsSync(config)).toBe(false);
 
-  // The line names this vault: it follows, and the other keys are kept.
+  // A folder that is not a vault is refused, and a relative path is refused (it would resolve against the process).
+  expect(pointDefaultAt(path.join(home, "nope"), old).moved).toBe(false);
+  expect(pointDefaultAt("relative", old).moved).toBe(false);
+
+  // The line names this vault: it follows, and the other keys are kept. The moved folder IS a vault by then.
+  fs.mkdirSync(path.join(moved, NAPKIN_MARKER), { recursive: true });
+  fs.writeFileSync(
+    path.join(moved, NAPKIN_MARKER, "config.json"),
+    JSON.stringify({ vault: { root: ".." } }),
+  );
   const written = JSON.stringify({ vault: old, theme: "dark" }, null, 2);
   fs.writeFileSync(config, `${written}\n`);
   const followed = pointDefaultAt(moved, old);

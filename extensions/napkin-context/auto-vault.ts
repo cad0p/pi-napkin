@@ -304,6 +304,22 @@ export function pointDefaultAt(
   homeDir: string = os.homedir(),
 ): { moved: boolean; configPath: string; why?: string } {
   const configPath = globalConfigPath(homeDir);
+  // BOTH FOLDERS ARE ABSOLUTE PATHS. A relative one resolves against whatever folder the caller's process happens to
+  // run in, which is how two different folders can look like the same vault.
+  if (!path.isAbsolute(to) || !path.isAbsolute(from))
+    return {
+      moved: false,
+      configPath,
+      why: "both folders must be absolute paths",
+    };
+  // THE NEW FOLDER IS A VAULT, NOW: a default pointing at a folder that holds no notes is worse than no default,
+  // because it answers "no vault" for every folder outside it and looks like somebody else's problem.
+  if (!isVaultRoot(to))
+    return {
+      moved: false,
+      configPath,
+      why: `${to} is not a notes vault (it has no .napkin/config.json)`,
+    };
   const config = namedVault(homeDir);
   if (config.kind === "none")
     return { moved: false, configPath, why: "no default is written down" };
@@ -313,7 +329,7 @@ export function pointDefaultAt(
       configPath,
       why: `${configPath} can't be read (${config.why})`,
     };
-  // The same folder under two names (a link, a relative path) is the same vault: asked here and at the real path.
+  // The same folder under two names (a link, a trailing slash) is the same vault: asked here and at the real path.
   const same = (one: string, other: string) =>
     path.resolve(one) === path.resolve(other) || realOr(one) === realOr(other);
   if (!same(config.at, from))
@@ -322,6 +338,9 @@ export function pointDefaultAt(
       configPath,
       why: `${configPath} names another folder (${config.at}), which is its person's choice`,
     };
+  // WRITTEN BESIDE AND RENAMED INTO PLACE: a write that fails halfway (a full disk, a kill) must not leave the person
+  // with a config of nothing. Until the rename lands, the old file is exactly as it was.
+  const beside = `${configPath}.${process.pid}.tmp`;
   try {
     const raw = JSON.parse(
       fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, ""),
@@ -332,13 +351,19 @@ export function pointDefaultAt(
         : {};
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(
-      configPath,
+      beside,
       `${JSON.stringify({ ...document, vault: path.resolve(to) }, null, 2)}\n`,
     );
+    fs.renameSync(beside, configPath);
     return { moved: true, configPath };
   } catch (error) {
     // A read-only config folder is not a lost vault: the notes are where the person put them, and the line is one
-    // more step they can do by hand. Said, never silently dropped.
+    // more step they can do by hand. Said, never silently dropped — and never after emptying the file.
+    try {
+      fs.rmSync(beside, { force: true });
+    } catch {
+      // nothing of ours to remove
+    }
     return {
       moved: false,
       configPath,
