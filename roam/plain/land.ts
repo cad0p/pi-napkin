@@ -293,6 +293,11 @@ function save(place: Place, flags: ReadonlyMap<string, string>): string {
   const file = path.join(scratch, "ops.json");
   fs.writeFileSync(file, text);
   const through = flags.get("--through");
+  const label = flags.get("--label") ?? "chat";
+  // Which chat the notes came from, for the commit; a chat without a name has its number there, which says nothing.
+  const chat = /^chat-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})-/.exec(
+    run,
+  )?.[1];
   const done = spawnSync(
     process.execPath,
     [
@@ -300,7 +305,7 @@ function save(place: Place, flags: ReadonlyMap<string, string>): string {
       "land",
       ...["--ops", file],
       ...["--run", run],
-      ...["--label", flags.get("--label") ?? "chat"],
+      ...["--label", label],
       ...["--scratch", scratch],
       ...["--default-branch", branch],
       ...["--origin", NO_REMOTE],
@@ -319,6 +324,10 @@ function save(place: Place, flags: ReadonlyMap<string, string>): string {
             ([key]) => !key.startsWith("NAPKIN_DISTILL_"),
           ),
         ),
+        ...(chat === undefined ? {} : { NAPKIN_DISTILL_CHAT_ID: chat }),
+        ...(chat === undefined || /^chat( \S+)?$/.test(label)
+          ? {}
+          : { NAPKIN_DISTILL_CHAT: label }),
         GIT_TERMINAL_PROMPT: "0",
       },
     },

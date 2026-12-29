@@ -139,6 +139,24 @@ it("saves into a folder that was allowed, once per run, and pushes nowhere", () 
   expect(ask(...argv).sha).toBe(got.sha);
 }, 30_000);
 
+it("says in the commit which chat the notes came from", () => {
+  repository();
+  ask("--allow");
+  const id = "01a2bfe5-c376-73a3-b103-2e94520e077f";
+  const save = (n: number, label: string) => {
+    ask(
+      ...["--run", "chat-" + id + "-" + n, "--label", label],
+      ...["--ops-file", notes("- " + n)],
+    );
+    return git("log", "-1", "--format=%B");
+  };
+  expect(save(1, "Boat repairs")).toContain("Distill-Chat: Boat repairs\n");
+  const nameless = save(2, "chat 7");
+  expect(nameless).toContain("Distill-Run: chat-" + id + "-2");
+  expect(nameless).toContain("Distill-Chat-Id: " + id);
+  expect(nameless).not.toContain("Distill-Chat: ");
+}, 30_000);
+
 it("never follows a link in the vault out of it: what is there stays", () => {
   const far = path.join(dir, "Documents");
   const old = path.join(far, "letters");
