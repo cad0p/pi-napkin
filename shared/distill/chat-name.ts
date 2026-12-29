@@ -18,13 +18,19 @@ function plainName(name: string, max: number): string {
   return titleHoldsSecret(name) || titleHoldsSecret(plain) ? "" : plain;
 }
 
-/** From here on a name holds a path of this machine or a web address. A path can have spaces, so where it ends is unknown. */
+/** From here on a name holds a path of this machine or a web address, in the usual spellings. A path can have spaces, so where it ends is unknown. */
 const PLACE =
-  /(?:^|[^\p{L}\p{N}])(?:~|\/|\\\\|[a-z]:[\\/]|[a-z][a-z0-9+.-]*:\/\/)[^\s].*$/isu;
+  /(?:^|[^\p{L}\p{N}])(?:~|\$[a-z_]\w*\/|www\.|\/|\\\\|[a-z]:[\\/]|[a-z][a-z0-9+.-]*:\/\/)[^\s].*$/isu;
 
 /** The name a chat was given, as a reader may see it: up to a path or a web address, without mail addresses; else "". */
 export function chatName(name: string | undefined, max = 60): string {
   const own = name ?? "";
   if (titleHoldsSecret(own)) return "";
-  return plainName(own.replace(PLACE, "").replace(/\S*@\S*/g, " "), max);
+  return plainName(
+    own
+      .slice(0, 500)
+      .replace(PLACE, "")
+      .replace(/\S*@\S*/g, " "),
+    max,
+  );
 }

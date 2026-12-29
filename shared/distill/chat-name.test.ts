@@ -12,6 +12,8 @@ test("a path, a web address and a mail address stay out of it", () => {
   expect(chatName("/home/x/clients/acme")).toBe("");
   expect(chatName("look at '/home/x/My Client/plan.md'")).toBe("look at");
   expect(chatName("tidy ~/notes")).toBe("tidy");
+  expect(chatName("tidy $HOME/clients/acme")).toBe("tidy");
+  expect(chatName("see www.example.com/private?id=3")).toBe("see");
   expect(chatName("read https://example.com/a?b=c now")).toBe("read");
   expect(chatName("mail to bob@example.com, again")).toBe("mail to again");
   expect(chatName("cad0p/pc-tenant 12")).toBe("cad0p pc-tenant 12");
