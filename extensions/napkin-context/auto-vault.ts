@@ -232,7 +232,9 @@ export function makeVault(
       }
     }
     const why = error instanceof Error ? error.message : String(error);
-    console.error(`[napkin-context] no notes vault was made in ${place}: ${why}`);
+    console.error(
+      `[napkin-context] no notes vault was made in ${place}: ${why}`,
+    );
     return null;
   }
 }
@@ -260,7 +262,7 @@ export function nameHint(
     "A vault is named by its folder, and nothing renames it in place: ask the person to move the folder themselves (their file manager, or `mv` — the files are theirs, not yours), then write the new absolute path as `vault` in `~/.config/napkin/config.json` (`$XDG_CONFIG_HOME/napkin/config.json` where that is set), which is where this machine keeps its default vault; until that line moves, a bare `mv` leaves the default pointing at nothing. " +
     "Where the vault is published (a piercloud's Docs), its address follows only through that machine's own rename step: use it, and where there is none, say so and change nothing. " +
     `If the person would rather keep "${DEFAULT_VAULT_NAME}", write the file ${keep} and never suggest a name again. ` +
-    "If they want no notes in this folder at all, offer to turn this extension off for the folder — this entry in its `.pi/settings.json` leaves the rest of the package (distill and its skills) on, whether the package is installed for the machine or only for this folder: " +
+    "If they want no notes in this folder at all, offer to turn this extension off for the folder — this entry in its `.pi/settings.json`, with `source` as the package is installed here, leaves the rest of it (distill and its skills) on, whether it is installed for the machine or only for this folder: " +
     '`{"packages":[{"source":"npm:@cad0p/pi-napkin","autoload":false,"extensions":["-extensions/napkin-context/index.ts","extensions/distill/*.ts"],"skills":["skills/**"]}]}` — and no vault is made there from then on.'
   );
 }
