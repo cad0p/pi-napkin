@@ -19,6 +19,25 @@ Then install the pi-napkin extension:
 pi install npm:@cad0p/pi-napkin
 ```
 
+### In Pi Roam
+
+```bash
+pi-roam plugin install npm:@cad0p/pi-napkin
+```
+
+This installs two plugins. [Notes for the agent](roam/context/README.md): the agent in a chat searches and reads the notes of the folder it works in. [Distill](roam/distill/README.md): saves what is worth keeping from a chat into those notes, after it asked you once. Both need a notes folder on the machine Pi Roam runs on: `npx @cad0p/napkin init` makes one. The two sections that follow are about the pi CLI only.
+
+Distill in Pi Roam differs from `/distill` in the pi CLI:
+
+- It asks once per notes folder before it writes there, and only the owner of the Pi can allow it.
+- It never pushes, also when the folder has a remote.
+- It makes no git repository; it says how to make one.
+- It refuses a notes folder that is a part of a larger repository, or whose `.napkin` folder is outside it.
+- The chat's own model writes the notes; `distill.model` isn't used.
+- It runs from the command menu (Cmd+K or Ctrl+K), or by itself where `distill.enabled` says so. A typed `/distill` goes to the agent.
+
+**bb:** not supported.
+
 ### Requirements
 
 - **bash 4+** — the auto-distill wrapper uses bash arrays, `local -n`, and other bash-4 features. macOS ships bash 3.2 by default; install a newer one via `brew install bash` (the wrapper resolves bash via its `#!/usr/bin/env bash` shebang, so it picks up homebrew's bash if `brew` is on `PATH`).

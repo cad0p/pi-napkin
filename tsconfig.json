@@ -18,7 +18,9 @@
     "extensions/**/*.ts",
     "scripts/**/*.ts",
     "shared/**/*.ts",
-    "durable/**/*.ts"
+    "durable/**/*.ts",
+    "roam/plain/land.ts",
+    "roam/plain/notes-tool.ts"
   ],
   "exclude": [
     "extensions/**/*.test.ts",

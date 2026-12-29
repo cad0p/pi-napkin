@@ -17,7 +17,7 @@ import { ChangesPaneToken } from "@earendil-works/pi-roam/v1/web/vcs";
 import { distillCommands } from "./commands.tsx";
 // Laid beside this file by scripts/build-durable.mjs, from roam/docs-address.ts.
 import { docsNote, docsPlaces, docsUrl, PLACES } from "./docs-address.ts";
-import { messages } from "./plugin.ts";
+import { messages, PATCHED } from "./plugin.ts";
 import { readable } from "./readable.ts";
 import styles from "./web.module.css";
 
@@ -59,7 +59,10 @@ function Line({ entry }: EntryRendererProps<Saved>) {
   const side = useSessionSide();
   const { root, sha } = entry.data ?? {};
   const show =
-    side !== undefined && root?.startsWith("/") && FULL_ID.test(sha ?? "")
+    PATCHED &&
+    side !== undefined &&
+    root?.startsWith("/") &&
+    FULL_ID.test(sha ?? "")
       ? // A slice's own patch lets the Changes pane show one commit; the published types know a conversation only.
         () => side.open(ChangesPaneToken, { root, commit: sha } as never)
       : undefined;

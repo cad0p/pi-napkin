@@ -29,6 +29,7 @@
  * land exactly where the unbundled code expects them.
  */
 import { build } from "esbuild";
+import { noTerminal } from "./no-terminal.mjs";
 
 await build({
   entryPoints: ["extensions/distill/create-workspace.ts"],
@@ -60,10 +61,8 @@ console.log("built extensions/distill/create-workspace.mjs");
  * for one call in plain node (see one-call.ts). It sits beside the
  * sources for the same reason: overview-child.mjs is found there.
  *
- * pi's own two packages are not resolvable here either (see above), and what
- * the extension takes from them only draws in pi's terminal, which nothing
- * calls in this process. So they are replaced by empty ones; a new import from
- * them that isn't listed fails this build.
+ * pi's own two packages are not resolvable here either (see above):
+ * no-terminal.mjs replaces them.
  */
 await build({
   entryPoints: ["extensions/napkin-context/context-tool-main.ts"],
@@ -73,21 +72,7 @@ await build({
   format: "esm",
   target: "node22",
   external: ["@cad0p/napkin", "@cad0p/napkin/*"],
-  plugins: [
-    {
-      name: "no-terminal",
-      setup(built) {
-        built.onResolve({ filter: /^@earendil-works\/pi-/ }, ({ path }) => ({
-          path,
-          namespace: "no-terminal",
-        }));
-        built.onLoad({ filter: /.*/, namespace: "no-terminal" }, () => ({
-          contents:
-            "export const keyHint = () => ''; export class Text {} export class Markdown {}",
-        }));
-      },
-    },
-  ],
+  plugins: [noTerminal],
   banner: {
     js: "// GENERATED FILE — built by scripts/build-helper.mjs from extensions/napkin-context/context-tool-main.ts. Do not edit.",
   },
