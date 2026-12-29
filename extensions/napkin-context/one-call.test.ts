@@ -1,12 +1,12 @@
 /**
  * One call of this extension without a pi session (one-call.ts): what
  * Pi Roam and bb run. It must say what a pi session is told, word for word,
- * but for a chat without a vault, where only its tools say so.
+ * also where there is no vault.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { NAPKIN_MARKER } from "@cad0p/napkin/vault";
+import { findVault, NAPKIN_MARKER } from "@cad0p/napkin/vault";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { answer } from "./one-call";
 
@@ -14,6 +14,16 @@ let vault: string;
 let bare: string;
 const before = process.env.HOME;
 const config = process.env.XDG_CONFIG_HOME;
+
+/** What napkin says where it finds no vault it can use: the pi CLI hands on these words. */
+function refusal(cwd: string): string {
+  try {
+    findVault(cwd);
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error("a vault was found");
+}
 
 beforeAll(() => {
   vault = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-context-tool-"));
@@ -114,8 +124,12 @@ test("searches and reads", async () => {
   expect(JSON.stringify(read.content)).toContain("the zebracorn lives here");
 });
 
-test("without a vault gives the model nothing, but each tool says it; refuses an unknown call", async () => {
+test("without a vault says napkin's own words once, with the notes, and so does each tool; refuses an unknown call", async () => {
   expect((await answer({ op: "prompt" }, bare)).section).toBeUndefined();
+  expect(await answer({ op: "notes" }, bare)).toEqual({
+    messages: [refusal(bare)],
+  });
+  expect(refusal(bare)).toMatch(/No napkin vault found[\s\S]*napkin init/);
   expect(await answer({ op: "message" }, bare)).toEqual({ messages: [] });
   for (const [tool, params] of [
     ["kb_search", { query: "x" }],
@@ -131,27 +145,29 @@ test("without a vault gives the model nothing, but each tool says it; refuses an
   });
 });
 
-test("tells the person, not the model, of a notes folder that is set and gone", async () => {
+test("says the same words of a notes folder that is set and gone", async () => {
   const file = path.join(bare, ".config", "napkin", "config.json");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const gone = path.join(bare, "moved-away");
-  fs.writeFileSync(file, JSON.stringify({ vault: gone }));
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ vault: path.join(bare, "moved-away") }),
+  );
   try {
-    const { messages, person } = await answer({ op: "message" }, bare);
-    expect(messages).toEqual([]);
-    expect(person).toContain(gone);
-    expect(person).toContain(file);
+    expect(await answer({ op: "notes" }, bare)).toEqual({
+      messages: [refusal(bare)],
+    });
+    expect(await answer({ op: "message" }, bare)).toEqual({ messages: [] });
   } finally {
     fs.rmSync(file);
   }
 });
 
-test("tells the person of a vault of an old napkin, and the tool says the repair", async () => {
+test("says the repair of a vault of an old napkin, and so does the tool", async () => {
   const old = fs.mkdtempSync(path.join(bare, "old-"));
   fs.mkdirSync(path.join(old, NAPKIN_MARKER));
-  const { messages, person } = await answer({ op: "message" }, old);
-  expect(messages).toEqual([]);
-  expect(person).toContain("an old napkin");
+  const { messages } = await answer({ op: "notes" }, old);
+  expect(messages).toEqual([refusal(old)]);
+  expect(refusal(old)).toContain("legacy embedded layout");
   expect(
     (
       await answer(

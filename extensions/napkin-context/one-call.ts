@@ -7,16 +7,15 @@
  *
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
- *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes
+ *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes,
+ *                                                                            or without a vault napkin's own words for that
  *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} and once it is built: the overview, or {"error": "..."}; "warnings" beside it when its database failed;
- *                                                                            without a vault none, and "person": "..." when one is set that can't be opened
+ *                                                                            without a vault none
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
  *
  * Built into context-tool.mjs by scripts/build-helper.mjs: plain node can't load this package's TypeScript.
  */
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { findVault, globalConfigPath } from "@cad0p/napkin/vault";
+import { findVault } from "@cad0p/napkin/vault";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { renderNotes } from "../shared/context-refresh";
 import {
@@ -42,33 +41,11 @@ type Tool = {
   ): Promise<{ content: unknown }>;
 };
 
-/**
- * What a person is told of a vault that can't be opened, and nothing where none is set. NOT FOR THE MODEL: the pi CLI
- * gives it napkin's own words before the first message, but an app's message can arrive in the middle of a task, and a
- * model that read "run napkin init" there dropped what it was doing. The tools still answer with those words.
- */
-function unusable(error: unknown): { person?: string } {
-  if (!(error instanceof Error) || error.name !== "VaultNotFoundError")
-    return {};
-  if (!error.message.startsWith("No napkin vault found"))
-    return {
-      person:
-        "The notes folder of this chat was set up by an old napkin and can't be opened. Ask your agent to search your notes: what it gets back says how to repair them.",
-    };
-  const file = globalConfigPath();
-  let named: unknown;
-  try {
-    named = JSON.parse(fs.readFileSync(file, "utf-8")).vault;
-  } catch {
-    // No such file, or one napkin can't read either: no vault is set.
-  }
-  if (typeof named !== "string" || named === "") return {};
-  const folder = /^~(?=\/|$)/.test(named)
-    ? named
-    : path.resolve(path.dirname(file), named);
-  return {
-    person: `Your notes folder, ${folder}, is gone or holds no napkin vault. Ask your agent to find your notes and to correct ${file}.`,
-  };
+/** Napkin's own words for "no vault", as a pi session gets them: with the notes, so that they stand before the first message. */
+function noVault(error: unknown): string[] {
+  return error instanceof Error && error.name === "VaultNotFoundError"
+    ? [error.message]
+    : [];
 }
 
 export async function answer(
@@ -79,8 +56,8 @@ export async function answer(
     let vault: string;
     try {
       vault = findVault(cwd).contentPath;
-    } catch {
-      return { messages: [] };
+    } catch (error) {
+      return { messages: noVault(error) };
     }
     const text = renderNotes(readNotes(cwd, vault));
     return { messages: text === "" ? [] : [text] };
@@ -148,8 +125,8 @@ export async function answer(
   if (request.op === "message") {
     try {
       findVault(cwd);
-    } catch (error) {
-      return { messages: [], ...unusable(error) };
+    } catch {
+      return { messages: [] };
     }
     await start(false);
     while (__overviewBuildsPending.count > 0)

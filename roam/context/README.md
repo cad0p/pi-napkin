@@ -16,4 +16,4 @@ npx @cad0p/napkin init
 
 The first folder you make this way is also the one for chats that work elsewhere.
 
-Without a notes folder nothing happens, and the tools say so. If the folder you named is gone, one line in a chat says that, once. A chat that runs on another machine can't read your notes, and says that in one line.
+Without a notes folder, or when the one you named is gone, a new chat starts with a folded message that says how to make one. The agent reads it too, as in the pi CLI. A chat that runs on another machine can't read your notes, and says that in one line.
