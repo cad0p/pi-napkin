@@ -168,7 +168,10 @@ describe("the landing step's line", () => {
 
 it("uses the vault --check named for the whole run, and adds none when it named none", async () => {
   const land = ["/usr/bin/pc-distill-land", "--docs", "/home/x/docs"];
-  const runWith = async (check: string) => {
+  const runWith = async (
+    check: string,
+    answer = "outcome=landed sha=ab files=1 where=github",
+  ) => {
     const calls: string[][] = [];
     const env = {
       exec: async (argv: string[], options: any) => {
@@ -177,7 +180,7 @@ it("uses the vault --check named for the whole run, and adds none when it named 
           ? check
           : argv.includes("--claim") || argv.includes("--release")
             ? "pc-distill-land outcome=ok"
-            : "pc-distill-land outcome=landed sha=ab files=1 where=github";
+            : "pc-distill-land " + answer;
         options.onOutput(line + "\n", undefined, { stream: "stdout" });
         return { ok: true, value: { exitCode: 0 } };
       },
@@ -233,13 +236,17 @@ it("uses the vault --check named for the whole run, and adds none when it named 
         return next;
       },
     };
-    for (const name of ["wait", "answer", "land", "end"])
+    let saves: any;
+    for (const name of ["wait", "answer", "land", "end"]) {
       await phases[name](
         { state: { checkpoint: state }, input: { now: true } },
         runtime,
         {},
       );
-    return calls;
+      if (name === "land") saves = state;
+      if (state?.status === "sleeping") break;
+    }
+    return Object.assign(calls, { saves });
   };
 
   const named = await runWith(
@@ -252,10 +259,7 @@ it("uses the vault --check named for the whole run, and adds none when it named 
     "chat-7-7-3",
   ]);
   const namedLand = named.find((argv) => argv.includes("--label"));
-  expect(namedLand?.slice(0, land.length + 1)).toEqual([
-    ...land,
-    "/a vault/x",
-  ]);
+  expect(namedLand?.slice(0, land.length + 1)).toEqual([...land, "/a vault/x"]);
   expect(namedLand?.[land.length + 1]).toBe("--label");
   expect(named.find((argv) => argv.includes("--release"))).toEqual([
     ...land,
@@ -278,4 +282,25 @@ it("uses the vault --check named for the whole run, and adds none when it named 
     "chat-7-7-3",
   ]);
   expect(unnamed.flat()).not.toContain("/a vault/x");
+
+  // The plain Pi Roam's own landing step says root; words after it are no path.
+  const plain = await runWith(
+    "pc-distill-land outcome=on every=9 max=10 root=L24= say=in /n vault=/x",
+  );
+  expect(plain.find((argv) => argv.includes("--claim"))?.[land.length]).toBe(
+    "--claim",
+  );
+
+  // The vault went away while the notes were written: they wait, and the chat isn't counted as saved.
+  const gone = await runWith(
+    "pc-distill-land outcome=on every=9 max=10 vault=/a vault/x",
+    "outcome=nothing say=this folder has no notes setting",
+  );
+  expect(gone.saves.status).toBe("sleeping");
+  expect(gone.saves.checkpoint.ops).toContain("notes/a.md");
+  const none = await runWith(
+    "pc-distill-land outcome=on every=9 max=10",
+    "outcome=nothing",
+  );
+  expect(none.saves.checkpoint).toMatchObject({ phase: "end", keep: true });
 });

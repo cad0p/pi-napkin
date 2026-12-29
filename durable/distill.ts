@@ -810,7 +810,8 @@ export function distillExtension(app: App) {
           return undefined;
         }, context);
         if (other) return sleep(now + BUSY_MS);
-        const vault = vaultOf(look.out);
+        // A landing step that answers with root finds the vault by itself and takes no path.
+        const vault = check.root === undefined ? vaultOf(look.out) : undefined;
         // At most so many at once in this vault, as in the pi CLI (distill.maxParallel).
         const claim = await run(
           env,
@@ -1114,7 +1115,8 @@ export function distillExtension(app: App) {
               },
             });
           }
-          if (got.outcome === "nothing")
+          // With words it is no land with nothing new: the vault was gone or switched off, and these notes wait for it.
+          if (got.outcome === "nothing" && !got.say)
             return go({ ...one, phase: "end", saved: null, keep: true });
           if (got.outcome === "busy" && tries < BUSY_TRIES)
             return again({ tries: tries + 1 }, BUSY_MS);
