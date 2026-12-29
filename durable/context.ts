@@ -4,8 +4,15 @@
 // ALL OF IT IS THE CLI'S EXTENSION (extensions/napkin-context), run once per call where the chat's tools run
 // (context-tool.mjs): this file only spells its answers as pi-durable takes them, so a chat reads what a pi session does.
 //
-// THE OVERVIEW IS A MESSAGE, ONCE PER CHAT, placed as soon as it is built, as in the CLI: in the system prompt it would
-// change with the vault, and the provider would read the whole chat again. A fork keeps the copy of its chat, if it has one.
+// THE OVERVIEW IS A MESSAGE, ONCE PER CHAT: in the system prompt it would change with the vault, and the provider would
+// read the whole chat again. A fork keeps the copy of its chat, if it has one.
+//
+// NOTHING OF THIS REACHES THE MODEL IN THE MIDDLE OF A TASK. A write into a chat at work is placed behind the next round of
+// tools, where it reads as the person's newest word, and a model has dropped its task for it. What the first request took
+// along stands in front of the person's first words in every request of that run; what comes later waits for the chat to
+// be idle, so the model has it from the person's next message on. (The CLI places a late overview after the turn.)
+//
+// WITHOUT A VAULT the model is told nothing: the tools say it when they are called.
 //
 // THE FOLDERS' NOTES ARE IN THE FIRST REQUEST, as in the CLI. An app may make a chat together with its first message, and
 // what is written into a chat at work lands behind the answer: the first request waits for them and takes them along,
@@ -62,8 +69,10 @@ const FOLD_TRIES = 5;
 const PROMPT_S = 10;
 /** The hooks around a request belong to this task of pi-durable. */
 const GENERATION = "pi.generation";
-/** So many chats' first notes are kept for a request that is sent again. */
-const FIRST_KEPT = 50;
+/** The first request waits so much longer for the overview: what the CLI's rewind waits for it (REWIND_OVERVIEW_MS). */
+const OVERVIEW_WAIT_MS = 2000;
+/** So many chats' first messages are kept until the chat holds them in front of its first words. */
+const FIRST_KEPT = 500;
 /** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
 const RETRY_MS = [1, 5, 15, 60].map((minutes) => minutes * 60_000);
 
@@ -76,18 +85,57 @@ export function errorLine(stderr: string): string | undefined {
   return lines.findLast((line) => /^\w*Error\b.*: /.test(line)) ?? lines.at(-1);
 }
 
-/** What folding a chat's notes finds: nothing to move, the entry that carries them not in the chat yet, or the edit. */
+/** What goes in front of a new chat's first words, on its way there. */
+type First = {
+  /** Resolved when the texts are there, or won't be. */
+  readonly notes: Promise<void>;
+  readonly overview: Promise<void>;
+  /** The two texts, while the first request can still take them along. */
+  readonly given: Record<Op, readonly Any[]>;
+  /** Whether the first request takes it along, or did; "came" says that nothing more is coming. */
+  give(op: Op, model: readonly Any[], answered: boolean): boolean;
+  came(op: Op): void;
+  /** What the first request took along; from then on each request of the chat has these in front. */
+  taken?: readonly Any[];
+  /** The chat's own entries hold them in front now, or never will: no request needs to put them there. */
+  folded?: boolean;
+};
+type Op = "notes" | "message";
+
+/** What folding a chat's notes finds: nothing to move, an entry that carries them not in the chat yet, or the edit. */
 type Standing =
   | { readonly kind: "done" }
   | { readonly kind: "waiting" }
   | {
       readonly kind: "move";
-      /** The entry carrying the notes, and the entry with the person's first words. */
-      readonly carrying: number;
+      /** The entries carrying the notes and the overview, and the entry with the person's first words. */
+      readonly carrying: readonly number[];
       readonly person: number;
       readonly notes: readonly Any[];
       readonly said: readonly Any[];
     };
+
+/** Waits for `what`, no longer than `ms` and not past an abort. */
+async function within(
+  what: Promise<void>,
+  ms: number,
+  context: Any,
+): Promise<void> {
+  const signal: AbortSignal | undefined = context?.abortSignal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop: () => void = () => {};
+  await Promise.race([
+    what,
+    new Promise<void>((resolve) => {
+      stop = resolve;
+      timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", stop, { once: true });
+      if (signal?.aborted) resolve();
+    }),
+  ]);
+  clearTimeout(timer);
+  signal?.removeEventListener("abort", stop);
+}
 
 /** One call of the extension; an error's words when it gave no answer. */
 export async function ask(
@@ -152,20 +200,40 @@ export function contextExtension(app: App) {
       checkpointWhen: () => true,
     },
   };
-  /** The notes on their way into a new chat, by chat: none when there are none, or when they failed. */
-  const first = new Map<
-    string,
-    { notes: Promise<Any[]>; came(notes: Any[]): void }
-  >();
-  const expectNotes = (id: unknown) => {
+  /** What the person was told of a notes folder that can't be opened: each line is said once in a store. */
+  const ToldDoc = {
+    definition: {
+      kind: app.name + ":told",
+      version: 1,
+      scope: "session",
+      initial: (): { lines: string[] } => ({ lines: [] }),
+      checkpointWhen: () => true,
+    },
+  };
+  const first = new Map<string, First>();
+  const expectFirst = (id: unknown): First => {
     const key = String(id);
     const known = first.get(key);
     if (known !== undefined) return known;
-    let came: (notes: Any[]) => void = () => {};
-    const notes = new Promise<Any[]>((resolve) => {
-      came = resolve;
-    });
-    const made = { notes, came };
+    const done: Record<Op, () => void> = { notes: () => {}, message: () => {} };
+    const given: Record<Op, readonly Any[]> = { notes: [], message: [] };
+    const made: First = {
+      notes: new Promise((resolve) => {
+        done.notes = resolve;
+      }),
+      overview: new Promise((resolve) => {
+        done.message = resolve;
+      }),
+      given,
+      give(op, model, answered) {
+        // A phase that runs again brings the same text again: the first one stays.
+        if (made.taken !== undefined) return given[op].length > 0;
+        if (answered) return false;
+        given[op] = model;
+        return true;
+      },
+      came: (op) => done[op](),
+    };
     first.set(key, made);
     for (const old of first.keys()) {
       if (first.size <= FIRST_KEPT) break;
@@ -173,8 +241,9 @@ export function contextExtension(app: App) {
     }
     return made;
   };
-  /** Whether the chat holds this text: a fork has those of before its point. */
-  const holds = async (op: string, runtime: Any, context: Any) => {
+  /** Whether the chat holds this text (a fork has those of before its point), and whether its first request is long gone. */
+  const look = async (op: Op, runtime: Any, context: Any) => {
+    let answered = false;
     let cursor: Any;
     do {
       const page = await runtime.entries(
@@ -184,28 +253,34 @@ export function contextExtension(app: App) {
         context,
       );
       // An entry of an older version names no text: it has both.
-      for (const { kind, data } of page.items)
+      for (const { kind, data, model } of page.items) {
         if (kind === app.name + ":overview" && (data?.op ?? op) === op)
-          return true;
+          return { holds: true, answered: true };
+        answered ||= (model ?? []).some((one: Any) => one.role === "assistant");
+      }
       cursor = page.next;
     } while (cursor !== undefined);
-    return false;
+    return { holds: false, answered };
   };
   /**
-   * The folders' notes in front of the chat's first words in every request that reads the chat, as the CLI has them.
-   * The entry that carries them lands behind the answer (a chat is busy while it works) while the first request puts
-   * them in front of what the person wrote: an edit moves them where that request has them, and leaves the carrying
-   * entry itself out of the context, as the edit holds its text. A copy of the chat, and the chat's own next turns,
-   * read the same messages, so the provider's cache still fits them.
+   * The folders' notes, and an overview that came with them, in front of the chat's first words for good. The entries that
+   * carry them land behind the first round of tools or the answer (a chat is busy while it works), while the requests of
+   * the first run have them in front of what the person wrote: an edit moves them where those requests have them, and
+   * leaves the carrying entries themselves out of the context, as the edit holds their text. A copy of the chat, and the
+   * chat's own next turns, read the same messages, so the provider's cache still fits them.
    *
    * READS ONLY: the phase that asks it commits the edit it finds, together with the state the task goes to next
    * (pi-durable faults a phase that returns without writing one, and the retry would go with the fault).
    */
-  const standing = async (runtime: Any, context: Any): Promise<Standing> => {
+  const standing = async (
+    runtime: Any,
+    context: Any,
+    expected: number | undefined,
+  ): Promise<Standing> => {
     let person = 0;
-    let carrying = 0;
+    const carrying: number[] = [];
     let done = false;
-    let notes: readonly Any[] = [];
+    const notes: Any[] = [];
     let said: readonly Any[] = [];
     let cursor: Any;
     do {
@@ -226,10 +301,13 @@ export function contextExtension(app: App) {
           done = true;
         if (
           entry.kind === app.name + ":overview" &&
-          entry.data?.op === "notes"
+          // A task of an older version says no number, and its entries no "first": there it is the notes alone.
+          (expected === undefined
+            ? entry.data?.op === "notes"
+            : entry.data?.first === true)
         ) {
-          carrying = Number(entry.id);
-          notes = entry.model ?? [];
+          carrying.push(Number(entry.id));
+          notes.push(...(entry.model ?? []));
         }
         if (person === 0 && !mine) {
           const word = (entry.model ?? []).find(
@@ -243,102 +321,126 @@ export function contextExtension(app: App) {
       }
       cursor = page.next;
     } while (cursor !== undefined);
-    // Done, or nothing to move: the notes are already in front of the first words, or no words were written yet.
-    if (done || person === 0 || (carrying > 0 && person > carrying))
-      return { kind: "done" };
-    // The notes' entry is placed behind the answer (a chat is busy while it works), so it may not be in the chat yet.
-    if (carrying === 0) return { kind: "waiting" };
+    // Done, or nothing to move: no words were written yet, or they came after the notes.
+    if (done || person === 0) return { kind: "done" };
+    // Such an entry is placed when the chat's work allows it, so it may not be in the chat yet.
+    if (carrying.length < (expected ?? 1)) return { kind: "waiting" };
+    if (carrying.every((id) => id < person)) return { kind: "done" };
     return { kind: "move", carrying, person, notes, said };
   };
   /** One of the two texts: asked for, written into the chat, and tried again when it fails. */
-  const phase =
-    (op: "notes" | "message") =>
-    async (task: Any, runtime: Any, context: Any) => {
-      const id = runtime.conversationId;
-      let got: Record<string, Any> = {};
-      if (!(await holds(op, runtime, context))) {
-        let broken: string | undefined;
-        const env = await runtime.env(context).catch((error: unknown) => {
-          if (context?.abortSignal?.aborted) throw error;
-          broken = String((error as Error)?.message ?? error);
-        });
-        if (broken !== undefined) got = { error: broken };
-        else
-          got =
-            env === undefined
-              ? // Nothing failed: such a chat has no tools at all, so nothing is said in it.
-                { error: "the chat has no machine yet", line: "" }
-              : await ask(
-                  env,
-                  app.command(),
-                  { op },
-                  op === "notes" ? PROMPT_S : OVERVIEW_S,
-                  context,
-                  app.elsewhere,
-                );
-      }
-      const chat = await runtime.conversation(id, context);
-      if (got.error !== undefined)
-        app.log(op + " of chat " + String(id) + ": " + got.error);
-      for (const warning of (got.warnings ?? []) as string[])
-        app.log(op + " of chat " + String(id) + ": " + warning);
-      const model = ((got.messages ?? []) as string[]).map((content) => ({
-        role: "user",
-        content,
-        timestamp: runtime.now(),
-      }));
-      // Said once, when the second try failed too: a slice that has just started is ready a minute later.
-      const say: string =
-        got.error !== undefined && task.state.checkpoint.failed === 1
-          ? (got.line ?? FAILED_LINE)
-          : "";
-      await runtime.commit(async (tx: Any) => {
-        if (got.error !== undefined) {
-          const failed: number = task.state.checkpoint.failed;
-          const wait = RETRY_MS[failed];
-          // Without a model message: the chat's agent never reads it, and the provider's cache stays whole.
-          if (say !== "")
-            await chat?.admit(tx, {
-              type: "write",
-              entry: {
-                kind: app.name + ":failed",
-                data: { line: say, reason: String(got.error) },
-              },
-              requestId: app.name + ":" + String(runtime.taskId) + ":" + op,
-            });
-          if (wait !== undefined)
-            return {
-              status: "sleeping",
-              until: runtime.now() + wait,
-              checkpoint: { phase: op, failed: failed + 1 },
-            };
-          // Given up until the app starts again, as a resumed pi session tries again.
-          delete (await tx.doc(ByDoc, id)).by;
-          return DONE;
-        }
-        // One entry for all of them: a commit can admit only one.
-        if (model.length > 0)
+  const phase = (op: Op) => async (task: Any, runtime: Any, context: Any) => {
+    const id = runtime.conversationId;
+    let got: Record<string, Any> = {};
+    const { holds, answered } = await look(op, runtime, context);
+    if (!holds) {
+      let broken: string | undefined;
+      const env = await runtime.env(context).catch((error: unknown) => {
+        if (context?.abortSignal?.aborted) throw error;
+        broken = String((error as Error)?.message ?? error);
+      });
+      if (broken !== undefined) got = { error: broken };
+      else
+        got =
+          env === undefined
+            ? // Nothing failed: such a chat has no tools at all, so nothing is said in it.
+              { error: "the chat has no machine yet", line: "" }
+            : await ask(
+                env,
+                app.command(),
+                { op },
+                op === "notes" ? PROMPT_S : OVERVIEW_S,
+                context,
+                app.elsewhere,
+              );
+    }
+    const chat = await runtime.conversation(id, context);
+    if (got.error !== undefined)
+      app.log(op + " of chat " + String(id) + ": " + got.error);
+    for (const warning of (got.warnings ?? []) as string[])
+      app.log(op + " of chat " + String(id) + ": " + warning);
+    const model = ((got.messages ?? []) as string[]).map((content) => ({
+      role: "user",
+      content,
+      timestamp: runtime.now(),
+    }));
+    // Said once, when the second try failed too: a slice that has just started is ready a minute later.
+    const say: string =
+      got.error !== undefined && task.state.checkpoint.failed === 1
+        ? (got.line ?? FAILED_LINE)
+        : "";
+    const coming = first.get(String(id));
+    // An answer means that the first request is gone.
+    const early =
+      model.length > 0 && (coming?.give(op, model, answered) ?? false);
+    coming?.came(op);
+    // Too late for it: not into work that is going on. A run that begins in the moment after is the one it can meet.
+    if (model.length > 0 && !early) await chat?.waitForIdle(context);
+    // A notes folder that is set and can't be opened: the person's to know, once, and never the model's.
+    let tell = "";
+    const expected: number =
+      (task.state?.checkpoint?.expected ?? 0) + (early ? 1 : 0);
+    await runtime.commit(async (tx: Any) => {
+      if (got.error !== undefined) {
+        const failed: number = task.state.checkpoint.failed;
+        const wait = RETRY_MS[failed];
+        // Without a model message: the chat's agent never reads it, and the provider's cache stays whole.
+        if (say !== "")
           await chat?.admit(tx, {
             type: "write",
             entry: {
-              kind: app.name + ":overview",
-              data: { op },
-              model,
+              kind: app.name + ":failed",
+              data: { line: say, reason: String(got.error) },
             },
+            requestId: app.name + ":" + String(runtime.taskId) + ":" + op,
           });
-        return op === "notes"
-          ? {
-              status: "running",
-              checkpoint: { phase: "message", failed: 0 },
-            }
-          : {
-              status: "running",
-              checkpoint: { phase: "fold", failed: 0, fold: 0 },
-            };
-      }, context);
-      if (say !== "") app.told?.(id, say);
-      if (op === "notes") first.get(String(id))?.came(model);
-    };
+        if (wait !== undefined)
+          return {
+            status: "sleeping",
+            until: runtime.now() + wait,
+            checkpoint: {
+              phase: op,
+              failed: failed + 1,
+              ...(expected > 0 ? { expected } : {}),
+            },
+          };
+        // Given up until the app starts again, as a resumed pi session tries again.
+        delete (await tx.doc(ByDoc, id)).by;
+        return DONE;
+      }
+      // One entry for all of them: a commit can admit only one.
+      if (model.length > 0)
+        await chat?.admit(tx, {
+          type: "write",
+          entry: {
+            kind: app.name + ":overview",
+            data: early ? { op, first: true } : { op },
+            model,
+          },
+        });
+      else if (typeof got.person === "string") {
+        const told = await tx.doc(ToldDoc);
+        tell = told.lines.includes(got.person) ? "" : got.person;
+        if (tell !== "") {
+          told.lines.push(tell);
+          await chat?.admit(tx, {
+            type: "write",
+            entry: { kind: app.name + ":failed", data: { line: tell } },
+          });
+        }
+      }
+      return op === "notes"
+        ? {
+            status: "running",
+            checkpoint: { phase: "message", failed: 0, expected },
+          }
+        : {
+            status: "running",
+            checkpoint: { phase: "fold", failed: 0, fold: 0, expected },
+          };
+    }, context);
+    if (say !== "" || tell !== "") app.told?.(id, say || tell);
+  };
   const Bring: Any = {
     definition: {
       name: app.name + ":overview",
@@ -350,16 +452,17 @@ export function contextExtension(app: App) {
         message: phase("message"),
         // After both, so that the chat's own next turns and a copy of it begin as its first request did.
         fold: async (task: Any, runtime: Any, context: Any) => {
-          let found = await standing(runtime, context);
+          const expected: number | undefined = task.state.checkpoint.expected;
+          let found = await standing(runtime, context, expected);
           if (found.kind === "waiting") {
-            // The entry that carries the notes is placed at the end of a run, because a write that changes what the model
-            // sees waits while the chat works. A run can take an hour: the wait is the chat going idle, not a clock.
+            // A write that changes what the model sees waits while the chat works. A run can take an hour: the wait is the
+            // chat going idle, not a clock.
             const idle = await runtime.conversation(
               runtime.conversationId,
               context,
             );
             await idle?.waitForIdle(context);
-            found = await standing(runtime, context);
+            found = await standing(runtime, context, expected);
           }
           const move = found.kind === "move" ? found : undefined;
           const waiting = found.kind === "waiting";
@@ -383,7 +486,10 @@ export function contextExtension(app: App) {
                   kind: app.name + ":order",
                   data: { op: "notes" },
                   edits: [
-                    { target: move.carrying, action: "omit" },
+                    ...move.carrying.map((target) => ({
+                      target,
+                      action: "omit",
+                    })),
                     {
                       target: move.person,
                       action: "replace",
@@ -396,10 +502,17 @@ export function contextExtension(app: App) {
               return {
                 status: "sleeping",
                 until: runtime.now() + 1000,
-                checkpoint: { phase: "fold", failed: 0, fold: tried + 1 },
+                checkpoint: {
+                  phase: "fold",
+                  failed: 0,
+                  fold: tried + 1,
+                  ...(expected === undefined ? {} : { expected }),
+                },
               };
             return DONE;
           }, context);
+          const coming = first.get(String(runtime.conversationId));
+          if (!again && coming !== undefined) coming.folded = true;
         },
         // A task of an older version, from before the notes had a step of their own.
         bring: phase("notes"),
@@ -415,9 +528,14 @@ export function contextExtension(app: App) {
   /** The same inside a commit that is open already: the one that makes the chat, where the host has it (bb). */
   const start = async (tx: Any, id: unknown): Promise<void> => {
     const doc = await tx.doc(ByDoc, id);
-    if (doc.by === String(id)) return first.get(String(id))?.came([]);
+    if (doc.by === String(id)) {
+      const coming = first.get(String(id));
+      coming?.came("notes");
+      coming?.came("message");
+      return;
+    }
     doc.by = String(id);
-    expectNotes(id);
+    expectFirst(id);
     await tx.createTask(
       Bring,
       {},
@@ -435,8 +553,28 @@ export function contextExtension(app: App) {
     const done = app.commit((tx: Any) => start(tx, id), context);
     if (done === undefined) return;
     asked.add(key);
-    expectNotes(id);
+    expectFirst(id);
     await done;
+  };
+  /** What a chat's requests have in front though its entries hold it further back: it was taken along and not moved yet. */
+  const begunWith = async (api: Any, context: Any): Promise<readonly Any[]> => {
+    const taken: Any[] = [];
+    let cursor: Any;
+    do {
+      const page: Any = await api.entries(
+        { order: "ascending" },
+        500,
+        cursor,
+        context,
+      );
+      for (const { kind, data, model } of page.items) {
+        if (kind === app.name + ":order") return [];
+        if (kind === app.name + ":overview" && data?.first === true)
+          taken.push(...(model ?? []));
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return taken;
   };
   const sentences = new Map<string, string>();
 
@@ -453,33 +591,40 @@ export function contextExtension(app: App) {
             const key = String(api.conversationId);
             const coming = first.get(key);
             if (coming === undefined) return;
-            // Later ones have them from the chat.
-            if (messages.some((message: Any) => message.role === "assistant")) {
-              first.delete(key);
-              return;
+            if (coming.taken === undefined) {
+              // A chat that has answered: a copy of one, or the app was started again. Its entries say what it began with.
+              if (messages.some((message: Any) => message.role === "assistant"))
+                coming.taken = await begunWith(api, context);
+              else {
+                await within(coming.notes, PROMPT_S * 1000, context);
+                await within(coming.overview, OVERVIEW_WAIT_MS, context);
+                coming.taken ??= [
+                  ...coming.given.notes,
+                  ...coming.given.message,
+                ];
+              }
             }
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            const signal: AbortSignal | undefined = context?.abortSignal;
-            const notes = await Promise.race([
-              coming.notes,
-              new Promise<Any[]>((resolve) => {
-                timer = setTimeout(resolve, PROMPT_S * 1000, []);
-                signal?.addEventListener("abort", () => resolve([]), {
-                  once: true,
-                });
-              }),
-            ]);
-            clearTimeout(timer);
-            const has = (note: Any) =>
-              messages.some((message: Any) => message.content === note.content);
-            const missing = notes.filter((note) => !has(note));
-            if (missing.length === 0) return;
-            const at = messages.findIndex(
+            const taken = coming.taken;
+            if (taken.length === 0) return;
+            // Placed behind a round of tools in the meantime, they still stand in front, where the request before had them.
+            const others = messages.filter(
+              (message: Any) =>
+                !taken.some((one) => one.content === message.content),
+            );
+            const at = others.findIndex(
               (message: Any) => message.role === "user",
             );
-            return {
-              messages: messages.toSpliced(Math.max(at, 0), 0, ...missing),
-            };
+            const placed = others.toSpliced(Math.max(at, 0), 0, ...taken);
+            const same =
+              placed.length === messages.length &&
+              placed.every(
+                (one: Any, index: number) =>
+                  one.content === messages[index].content,
+              );
+            // In front by themselves, or cut by a compaction: the chat's own entries say it from here on.
+            if (coming.folded && (same || others.length === messages.length))
+              first.delete(key);
+            else if (!same) return { messages: placed };
           },
         },
       },

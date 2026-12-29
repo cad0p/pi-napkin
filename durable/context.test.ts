@@ -94,7 +94,7 @@ it("brings the overview once per chat, and the sentence once per folder", async 
     type: "write",
     entry: {
       kind: "pc.napkin:overview",
-      data: { op },
+      data: { op, first: true },
       model: [{ role: "user", content, timestamp: 1 }],
     },
   });
@@ -211,7 +211,7 @@ it("moves the notes in front of the chat's first words, so a copy begins as its 
   expect(wrote).toEqual([]);
 });
 
-it("lets a new chat's first request wait for the folders' notes, and no later one", async () => {
+it("lets a new chat's first request wait for the folders' notes, and keeps them in front in every later one", async () => {
   const { tx } = store();
   const napkin = contextExtension({
     name: "pc.napkin",
@@ -246,11 +246,163 @@ it("lets a new chat's first request wait for the folders' notes, and no later on
   expect(await sent).toEqual(first);
   // The same request again, after a failed one.
   expect(await before({ messages }, api, {})).toEqual(first);
-  // A chat that has them already, and one that has answered.
+  // A chat that has them already.
   expect(await before(first, api, {})).toBeUndefined();
-  const answered = [...messages, { role: "assistant", content: [] }, user];
-  expect(await before({ messages: answered }, api, {})).toBeUndefined();
-  expect(await before({ messages }, api, {})).toBeUndefined();
+  // The next request of the same run: the entry was placed behind the round of tools, and the request begins as before.
+  const round = [
+    { role: "assistant", content: [] },
+    { role: "toolResult", content: [] },
+  ];
+  expect(
+    await before({ messages: [...messages, ...round, note] }, api, {}),
+  ).toEqual({ messages: [...first.messages, ...round] });
+  // Not placed yet, it is there too.
+  expect(await before({ messages: [...messages, ...round] }, api, {})).toEqual({
+    messages: [...first.messages, ...round],
+  });
+});
+
+/** A chat's task and hook against a store that keeps what is written; `idle` is asked before a late text is. */
+async function chat(answers: Record<string, object>, items: any[] = []) {
+  const { tx } = store();
+  const told: string[] = [];
+  const lines: { lines: string[] } = { lines: [] };
+  const both = {
+    ...tx,
+    doc: async (token: any) =>
+      token.definition.scope === "session" ? lines : tx.doc(),
+  };
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    log: () => {},
+    told: (_id, line) => told.push(line),
+  });
+  await napkin.start(both, 7);
+  const did: any[] = [];
+  const run = async (phase: string, checkpoint: object) => {
+    let state: any;
+    await (napkin.tasks[0] as any).definition.phases[phase](
+      { state: { checkpoint: { phase, failed: 0, ...checkpoint } } },
+      {
+        conversationId: 7,
+        taskId: 3,
+        entries: async () => ({ items }),
+        env: async () => machine(answers, []),
+        conversation: async () => ({
+          admit: async (_tx: unknown, { entry }: any) => did.push(entry),
+          waitForIdle: async () => did.push("idle"),
+        }),
+        commit: async (change: (tx: unknown) => unknown) => {
+          state = await change(both);
+        },
+        now: () => 1,
+      },
+      {},
+    );
+    return state;
+  };
+  const before = (messages: any[]) =>
+    (napkin.hooks[0] as any).handlers.beforeRequest(
+      { messages },
+      { conversationId: 7, entries: async () => ({ items }) },
+      {},
+    );
+  return { did, told, run, before };
+}
+
+it("puts an overview that is ready in time in front with the notes, and folds both", async () => {
+  const items: any[] = [];
+  const { did, run, before } = await chat(
+    {
+      notes: { messages: ["The notes."] },
+      message: { messages: ["The map."] },
+    },
+    items,
+  );
+  const hello = { role: "user", content: "Hello" };
+  const sent = before([hello]);
+  const second = (await run("notes", {})).checkpoint;
+  const third = (await run("message", second)).checkpoint;
+  expect(third).toEqual({ phase: "fold", failed: 0, fold: 0, expected: 2 });
+  const note = { role: "user", content: "The notes.", timestamp: 1 };
+  const map = { role: "user", content: "The map.", timestamp: 1 };
+  expect(await sent).toEqual({ messages: [note, map, hello] });
+  expect(did).not.toContain("idle");
+  items.push(
+    { id: 1, conversationId: 7, kind: "pi.user", model: [hello] },
+    { id: 2, conversationId: 7, ...did[0] },
+  );
+  // Only one of the two is in the chat yet.
+  expect((await run("fold", third)).checkpoint).toEqual({
+    ...third,
+    fold: 1,
+  });
+  items.push({ id: 3, conversationId: 7, ...did[1] });
+  expect((await run("fold", third)).status).toBe("terminal");
+  expect(did.at(-1).edits).toEqual([
+    { target: 2, action: "omit" },
+    { target: 3, action: "omit" },
+    { target: 1, action: "replace", messages: [note, map, hello] },
+  ]);
+  // From here on the chat's own entries say it.
+  expect(await before([note, map, hello])).toBeUndefined();
+  expect(await before([hello])).toBeUndefined();
+});
+
+it("keeps an overview that comes too late out of the work that is going on", async () => {
+  const { did, run, before } = await chat({
+    notes: { messages: ["The notes."] },
+    message: { messages: ["The map."] },
+  });
+  const hello = { role: "user", content: "Hello" };
+  const sent = before([hello]);
+  const second = (await run("notes", {})).checkpoint;
+  // Two seconds without an overview.
+  expect((await sent).messages.length).toBe(2);
+  const third = (await run("message", second)).checkpoint;
+  expect(third.expected).toBe(1);
+  expect(did.slice(1)).toEqual([
+    "idle",
+    {
+      kind: "pc.napkin:overview",
+      data: { op: "message" },
+      model: [{ role: "user", content: "The map.", timestamp: 1 }],
+    },
+  ]);
+});
+
+it("gives a copy made in the middle of a first run, or a restarted app, the order its chat had", async () => {
+  const hello = { role: "user", content: "Hello" };
+  const note = { role: "user", content: "The notes." };
+  const answer = { role: "assistant", content: [] };
+  const carrying = {
+    id: 3,
+    conversationId: 6,
+    kind: "pc.napkin:overview",
+    data: { op: "notes", first: true },
+    model: [note],
+  };
+  const moved = { id: 4, conversationId: 6, kind: "pc.napkin:order" };
+  const messages = [hello, answer, note];
+  const { before } = await chat({}, [carrying]);
+  expect(await before(messages)).toEqual({ messages: [note, hello, answer] });
+  const folded = await chat({}, [carrying, moved]);
+  expect(await folded.before(messages)).toBeUndefined();
+});
+
+it("tells a person once that the notes folder is gone, and the model nothing", async () => {
+  const { did, told, run } = await chat({
+    message: { messages: [], person: "It is gone." },
+  });
+  await run("message", {});
+  await run("message", {});
+  expect(told).toEqual(["It is gone."]);
+  expect(did).toEqual([
+    { kind: "pc.napkin:failed", data: { line: "It is gone." } },
+  ]);
 });
 
 it("tries a failed overview again, and gives up after four times", async () => {
