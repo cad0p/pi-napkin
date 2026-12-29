@@ -33,7 +33,14 @@ import {
 } from "../shared/custom-types";
 import { readNotes } from "../shared/folder-notes";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
-import { autoVaultSetting, makeVault, nameHint } from "./auto-vault";
+import {
+  autoVaultSetting,
+  awaySentence,
+  makeVault,
+  namedVault,
+  nameHint,
+  unreadableSentence,
+} from "./auto-vault";
 
 /**
  * The vault this machine makes for itself when it has none (auto-vault.ts).
@@ -77,13 +84,14 @@ function reportNoVault(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   e: unknown,
+  said?: string,
 ): void {
   if (!(e instanceof Error && e.name === "VaultNotFoundError")) return;
   sendCustomMessageOnce({
     poster: pi,
     sm: ctx.sessionManager as Partial<SessionManager>,
     customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
-    content: e.message,
+    content: said ?? e.message,
     onFallbackFailure: (err) => {
       if (ctx.hasUI) {
         ctx.ui.notify(
@@ -102,6 +110,19 @@ function reportNoVault(
     // showStatus, or nothing explains why no vault context was injected.
     ctx.ui.setStatus("napkin", ctx.ui.theme.fg("dim", "napkin: no vault"));
   }
+}
+
+/**
+ * What to say when the maker refused because of napkin's own config: the same words its one stderr line
+ * used (auto-vault.ts), or nothing when the config is no reason — then napkin's message is the true one.
+ */
+function refusalSentence(): string | undefined {
+  const config = namedVault();
+  if (config.kind === "unreadable")
+    return unreadableSentence(config.configPath, config.why);
+  if (config.kind === "named")
+    return `no notes folder is used right now: ${awaySentence(config.at)}`;
+  return undefined;
 }
 
 function loadShowStatus(vaultPath: string): boolean {
@@ -730,7 +751,11 @@ export default function (pi: ExtensionAPI) {
         hasVault = false;
         vaultRoot = null;
         vaultConfigPath = null;
-        reportNoVault(pi, ctx, e);
+        // A REFUSAL THAT IS NOT "NO VAULT" GETS WORDS OF ITS OWN. When napkin's config names a vault that
+        // is away right now, or cannot be read at all, the maker refuses (auto-vault.ts) — and napkin's own
+        // sentence would tell the agent to run `napkin init`, which writes the machine's default when it
+        // makes a vault: the very line that was just refused. So the agent is told what is true instead.
+        reportNoVault(pi, ctx, e, refusalSentence());
         return;
       }
       vault = made;

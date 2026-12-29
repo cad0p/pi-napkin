@@ -115,8 +115,17 @@ test("a vault already in the place wins — and answers from anywhere afterwards
   // The vault that was already there was nobody's default: it is now.
   expect(findVault(os.tmpdir()).contentPath).toBe(real);
 
+  // A second vault beside it does not make the answer ambiguous any more: the machine NAMES one, and
+  // that is the one it is (the rule below, for a machine that names none, is unchanged).
   vaultAt(path.join(place, "Other"));
+  expect(makeVault(setting)?.contentPath).toBe(real);
+
+  // No name written down and two beside: nothing, and no guess between them.
+  fs.rmSync(path.join(home, ".config"), { recursive: true, force: true });
   expect(makeVault(setting)).toBeNull();
+  expect(
+    fs.existsSync(path.join(home, ".config", "napkin", "config.json")),
+  ).toBe(false);
 });
 
 test("a vault in the nested layout is used, and no default is written for it — napkin reads that line only for the ordinary one", () => {
@@ -181,6 +190,53 @@ test("a vault the machine's own config names is left alone when it is away: noth
   expect(said.join("\n")).toContain("aren't there right now");
 });
 
+test("a config that cannot be read is not a machine with no notes: nothing made, nothing written, one line", () => {
+  // napkin's own writer starts from {} when the file does not parse and would write over it, taking
+  // every other key with it. An unreadable or unparseable config is not an empty one.
+  const configDir = path.join(home, ".config", "napkin");
+  fs.mkdirSync(configDir, { recursive: true });
+  const config = path.join(configDir, "config.json");
+  for (const broken of [
+    `{"vault": "${path.join(home, "mnt", "notes")}", "theme": "dark",}\n`,
+    `\uFEFF{"vault": "${path.join(home, "mnt", "notes")}"}\n`,
+    `{"vault": {"root": ".."}}\n`,
+  ]) {
+    fs.writeFileSync(config, broken);
+    const said: string[] = [];
+    const before = console.error;
+    console.error = (...args: unknown[]) => {
+      said.push(args.join(" "));
+    };
+    try {
+      expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+    } finally {
+      console.error = before;
+    }
+    expect(fs.readFileSync(config, "utf-8")).toBe(broken);
+    expect(fs.existsSync(path.join(home, DEFAULT_VAULT_NAME))).toBe(false);
+    expect(said.join("\n")).toContain(config);
+  }
+});
+
+test("a named vault in the nested layout, there but not one napkin's resolver follows, is still used", () => {
+  // The nested vault's marker is .obsidian/.napkin, which napkin's global fallback does not read: it
+  // answers "no vault", and a maker that ran would put ~/kb beside a vault that is right there.
+  const configDir = path.join(home, ".config", "napkin");
+  fs.mkdirSync(configDir, { recursive: true });
+  const nested = nestedVaultAt(path.join(home, "Notes"));
+  fs.writeFileSync(
+    path.join(configDir, "config.json"),
+    JSON.stringify({ vault: nested }),
+  );
+  const made = makeVault(autoVaultSetting(undefined));
+  expect(made?.contentPath).toBe(nested);
+  expect(fs.existsSync(path.join(home, DEFAULT_VAULT_NAME))).toBe(false);
+  // The line napkin owns is left as it is: it can only follow the ordinary layout.
+  expect(fs.readFileSync(path.join(configDir, "config.json"), "utf-8")).toBe(
+    JSON.stringify({ vault: nested }),
+  );
+});
+
 test("a link at the vault's name whose target is away is not deleted: nothing made, one line", () => {
   // `~/kb` is a link to notes on a disk that is not mounted. `exists` answers no for it, so the
   // scaffolder used to fail and its error path removed the link — the person's way to their notes.
@@ -201,6 +257,17 @@ test("a link at the vault's name whose target is away is not deleted: nothing ma
   expect(fs.readlinkSync(link)).toBe(away);
   expect(said.join("\n")).toContain(away);
   expect(said.join("\n")).toContain("aren't there right now");
+  // A vault beside the link does not get picked as the machine's instead: the link that is away is
+  // asked for first, and its notes are not replaced by another folder's.
+  vaultAt(path.join(home, "Garden"));
+  console.error = () => {};
+  try {
+    expect(makeVault(autoVaultSetting(undefined))).toBeNull();
+  } finally {
+    console.error = before;
+  }
+  expect(fs.existsSync(path.join(home, ".config"))).toBe(false);
+
   // And once the disk is there, the vault behind the link is the machine's, used as it is: the link
   // is the name, so nothing is made beside it.
   vaultAt(away);

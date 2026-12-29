@@ -164,6 +164,16 @@ function vaultUnder(place: string): { one: string | null; many: boolean } {
 }
 
 /**
+ * What napkin's own config says about a vault: one is named (`at`), none is (`none`), or the file
+ * cannot be told from (`unreadable` — and then nothing here may write, because napkin's own writer
+ * starts from an empty object on a parse error and would replace what it could not read).
+ */
+export type ConfigVault =
+  | { kind: "none" }
+  | { kind: "named"; at: string }
+  | { kind: "unreadable"; configPath: string; why: string };
+
+/**
  * The vault napkin's own config already names — `vault` in `$XDG_CONFIG_HOME/napkin/config.json` —
  * whether or not that folder is there right now.
  *
@@ -172,26 +182,60 @@ function vaultUnder(place: string): { one: string | null; many: boolean } {
  * case where making a vault here would not fill a gap but destroy a choice: a machine whose notes are
  * away has notes. This reads the line as it is written, in napkin's own resolution (`~` and `~/` in
  * the person's home, anything else beside the config file), and says nothing about whether it exists.
+ *
+ * ONLY A CONFIG THAT IS NOT THERE SAYS "nothing is written down". One that is there and cannot be read
+ * or parsed is not empty — napkin's own writer starts from `{}` on a parse error and would write over
+ * it, losing every other key — so that is `unreadable`, and the caller refuses.
  */
-export function namedVault(homeDir: string = os.homedir()): string | null {
+export function namedVault(homeDir: string = os.homedir()): ConfigVault {
   const configPath = globalConfigPath(homeDir);
   let raw: unknown;
   try {
-    raw = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-  } catch {
-    // No config, or one that cannot be read: nothing is written down. (A config that cannot be read
-    // is not ours to overwrite either — napkin keeps its other keys, and so does this.)
-    return null;
+    raw = JSON.parse(
+      fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, ""),
+    );
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT")
+      return { kind: "none" };
+    return {
+      kind: "unreadable",
+      configPath,
+      why: error instanceof Error ? error.message : String(error),
+    };
   }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw))
-    return null;
+    return { kind: "unreadable", configPath, why: "it is not a JSON object" };
   const named = (raw as Record<string, unknown>).vault;
-  // napkin's own test: a missing, empty or non-string `vault` is no vault named.
-  if (typeof named !== "string" || named.trim() === "") return null;
+  // napkin's own test for "no vault named": missing, null, or the empty string.
+  if (named === undefined || named === null || named === "")
+    return { kind: "none" };
+  if (typeof named !== "string" || named.trim() === "")
+    return {
+      kind: "unreadable",
+      configPath,
+      why: '"vault" holds something that is not a folder name',
+    };
   const home = path.resolve(homeDir);
-  return named === "~" || named.startsWith("~/")
-    ? path.join(home, named.slice(1))
-    : path.resolve(path.dirname(configPath), named);
+  return {
+    kind: "named",
+    at:
+      named === "~" || named.startsWith("~/")
+        ? path.join(home, named.slice(1))
+        : path.resolve(path.dirname(configPath), named),
+  };
+}
+
+/** The one sentence about notes that are named and not there: stderr and an agent get the same words. */
+export function awaySentence(
+  at: string,
+  homeDir: string = os.homedir(),
+): string {
+  return `the notes at ${at} aren't there right now, and nothing was changed: if they are on a disk or a network folder, connect it; if that folder moved, name the new one as "vault" in ${globalConfigPath(homeDir)}`;
+}
+
+/** The one sentence about a config nothing can be told from: stderr and an agent get the same words. */
+export function unreadableSentence(configPath: string, why: string): string {
+  return `${configPath} can't be read (${why}), so no notes vault was made and nothing was changed: fix that file, or name the notes folder in it as "vault"`;
 }
 
 /** Whether the name is taken — by a folder, a file, or a link whose target is away. */
@@ -238,8 +282,9 @@ function useVault(dir: string, homeDir: string): VaultInfo {
   // A line that is already written down is the person's, even when it points at a folder that is away
   // right now: napkin counts a stale path as unset, so writing here would replace their notes with
   // this one. Only a machine with no name at all gets one. (`makeVault` refuses in that case before
-  // it gets here; this is the same rule, at the one place that writes.)
-  if (namedVault(homeDir) !== null) return vault;
+  // it gets here; this is the same rule, at the one place that writes — and a config nothing can be
+  // told from is not written over either.)
+  if (namedVault(homeDir).kind !== "none") return vault;
   try {
     // An existing choice is never overwritten. A read-only config folder is not a reason to lose a
     // vault that is on disk, so its failure stops here.
@@ -268,15 +313,23 @@ export function makeVault(
   const target = path.join(place, setting.name);
   // A VAULT THIS MACHINE NAMES IS NOT ONE TO MAKE BESIDE. Named by this package, by `napkin init`, or
   // by the person by hand, the `vault` line is the one thing that says where somebody's notes are.
-  // Named and THERE is the ordinary case and needs nothing here (napkin's own resolver found it);
-  // named and AWAY is the one this refuses.
-  const named = namedVault(homeDir);
-  if (named !== null && !isVaultRoot(named)) {
-    // The notes are away, not absent: a disk that is not mounted, a folder that moved. Nothing is
-    // made, nothing is written — the line that names them stays exactly as it is — and one line says
-    // what is true right now.
+  const config = namedVault(homeDir);
+  // A config that cannot be told from is not an empty one: making a vault here would end with napkin's
+  // writer replacing the file it could not parse (it starts from {}), taking every other key with it.
+  if (config.kind === "unreadable") {
     console.error(
-      `[napkin-context] no notes vault was made: the notes at ${named} aren't there right now, and nothing was changed. If they are on a disk or a network folder, connect it; if that folder moved, name the new one as "vault" in ${globalConfigPath(homeDir)}`,
+      `[napkin-context] no notes vault was made: ${unreadableSentence(config.configPath, config.why)}`,
+    );
+    return null;
+  }
+  if (config.kind === "named") {
+    // Named and THERE — in either layout — is the machine's vault, and nothing is made beside it. (napkin's
+    // own resolver only follows the ordinary layout, so a nested one arrives here.)
+    if (isVaultRoot(config.at)) return useVault(config.at, homeDir);
+    // Named and AWAY is not absent: a disk that is not mounted, a folder that moved. Nothing is made,
+    // nothing is written — the line that names them stays exactly as it is.
+    console.error(
+      `[napkin-context] no notes vault was made: ${awaySentence(config.at, homeDir)}`,
     );
     return null;
   }
@@ -289,21 +342,18 @@ export function makeVault(
     // symlink hides that from the walk, so both the path and what it points at are asked.
     if (findAncestorVault(place) || findAncestorVault(realOr(place)))
       return null;
-    const existing = vaultUnder(place);
-    if (existing.one) return useVault(existing.one, homeDir);
-    // Two vaults beside each other make every reader's "which one" answer ambiguous; a third made here
-    // would be one more of them.
-    if (existing.many) return null;
     // A name that is already taken is somebody's: taken names are never written into, and a vault
     // that is already one is used as it is. `lstat` and not `exists`: a LINK whose target is away (a
     // disk that is not mounted) is a taken name too, and the scaffolder's failure below used to delete
     // it — the person's link to their notes, gone, on a machine where the notes were only unplugged.
+    // Asked BEFORE the folder is listed, because a link that is away is not in that listing (nothing
+    // under it can be read) and the vault beside it would then be picked as the machine's instead.
     if (nameTaken(target)) {
       if (isVaultRoot(target)) return useVault(target, homeDir);
       const away = linkAway(target);
       if (away !== null) {
         console.error(
-          `[napkin-context] no notes vault was made: the notes at ${away} aren't there right now (${target} is a link to that folder), and nothing was changed. If they are on a disk or a network folder, connect it; if that folder moved, name the new one as "vault" in ${globalConfigPath(homeDir)}`,
+          `[napkin-context] no notes vault was made: ${awaySentence(away, homeDir)} (${target} is a link to that folder)`,
         );
         return null;
       }
@@ -312,16 +362,26 @@ export function makeVault(
       );
       return null;
     }
+    const existing = vaultUnder(place);
+    if (existing.one) return useVault(existing.one, homeDir);
+    // Two vaults beside each other make every reader's "which one" answer ambiguous; a third made here
+    // would be one more of them.
+    if (existing.many) return null;
     const { Napkin } = loadNapkinSdk();
     fs.mkdirSync(place, { recursive: true });
     // The folder this call makes is the only one it may remove again. `mkdir` without `recursive`
     // is the test for it: it succeeds here, or the name became another session's in the meantime —
-    // and that one is never this call's to delete.
+    // and that one is never this call's to delete, nor one to write a second vault into.
     try {
       fs.mkdirSync(target);
       halfMade = true;
     } catch (error) {
       if ((error as { code?: unknown }).code !== "EEXIST") throw error;
+      if (isVaultRoot(target)) return useVault(target, homeDir);
+      console.error(
+        `[napkin-context] no notes vault was made in ${place}: ${target} was taken while this was making one, and it is not a vault`,
+      );
+      return null;
     }
     Napkin.scaffold(target);
     // A whole vault from here on: nothing below may remove it.
