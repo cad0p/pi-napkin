@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   dayNotes,
+  distillExtension,
   firstRequestAt,
   labelOf,
   landed,
@@ -163,4 +164,118 @@ describe("the landing step's line", () => {
     expect(landed("").outcome).toBe("failed");
     expect(landed("", "noise\nno such file\n").say).toContain("no such file");
   });
+});
+
+it("uses the vault --check named for the whole run, and adds none when it named none", async () => {
+  const land = ["/usr/bin/pc-distill-land", "--docs", "/home/x/docs"];
+  const runWith = async (check: string) => {
+    const calls: string[][] = [];
+    const env = {
+      exec: async (argv: string[], options: any) => {
+        calls.push([...argv]);
+        const line = argv.includes("--check")
+          ? check
+          : argv.includes("--claim") || argv.includes("--release")
+            ? "pc-distill-land outcome=ok"
+            : "pc-distill-land outcome=landed sha=ab files=1 where=github";
+        options.onOutput(line + "\n", undefined, { stream: "stdout" });
+        return { ok: true, value: { exitCode: 0 } };
+      },
+      createTempFile: async () => ({ ok: true, value: "/tmp/ops.json" }),
+      writeFile: async () => ({ ok: true }),
+      remove: async () => ({ ok: true }),
+    };
+    const ext: any = distillExtension({
+      name: "pc.distill",
+      land: () => land,
+      template: "Vault: {{vaultPath}}",
+      vaultPath: "/home/x/docs",
+      tools: "",
+      allow: [],
+      person: (entry: any) => entry.kind === "pi.user",
+      chat: (id: unknown) => ({ name: "a chat", id: String(id) }),
+      log: () => {},
+    } as never);
+    const phases = ext.tasks[0].definition.phases;
+    let state: any;
+    const tx = {
+      doc: async () => ({}),
+      createTask: async () => 1,
+      scanTasks: async () => ({ items: [] }),
+      scanEntries: async () => ({ items: [] }),
+    };
+    const runtime = {
+      conversationId: 7,
+      taskId: 3,
+      now: () => 1000,
+      snapshot: async () => undefined,
+      entries: async () => ({ items: [] }),
+      env: async () => env,
+      agent: async () => undefined,
+      conversation: async () => ({ id: 7, admit: async () => {} }),
+      outcomes: async () => [
+        {
+          status: "completed",
+          result: {
+            conversation: "",
+            state: "answered",
+            text: JSON.stringify({
+              version: 1,
+              summary: "a note",
+              ops: [{ op: "create", path: "notes/a.md", text: "hello" }],
+            }),
+          },
+        },
+      ],
+      commit: async (change: (tx: unknown) => unknown) => {
+        const next = await change(tx);
+        if (next !== undefined) state = next;
+        return next;
+      },
+    };
+    for (const name of ["wait", "answer", "land", "end"])
+      await phases[name](
+        { state: { checkpoint: state }, input: { now: true } },
+        runtime,
+        {},
+      );
+    return calls;
+  };
+
+  const named = await runWith(
+    "pc-distill-land outcome=on every=9 max=10 vault=/a vault/x",
+  );
+  expect(named.find((argv) => argv.includes("--claim"))).toEqual([
+    ...land,
+    "/a vault/x",
+    "--claim",
+    "chat-7-7-3",
+  ]);
+  const namedLand = named.find((argv) => argv.includes("--label"));
+  expect(namedLand?.slice(0, land.length + 1)).toEqual([
+    ...land,
+    "/a vault/x",
+  ]);
+  expect(namedLand?.[land.length + 1]).toBe("--label");
+  expect(named.find((argv) => argv.includes("--release"))).toEqual([
+    ...land,
+    "/a vault/x",
+    "--release",
+    "chat-7-7-3",
+  ]);
+
+  const unnamed = await runWith("pc-distill-land outcome=on every=9 max=10");
+  expect(unnamed.find((argv) => argv.includes("--claim"))).toEqual([
+    ...land,
+    "--claim",
+    "chat-7-7-3",
+  ]);
+  const unnamedLand = unnamed.find((argv) => argv.includes("--label"));
+  expect(unnamedLand?.[land.length]).toBe("--label");
+  expect(unnamed.find((argv) => argv.includes("--release"))).toEqual([
+    ...land,
+    "--release",
+    "chat-7-7-3",
+  ]);
+  expect(unnamed.flat()).not.toContain("/a vault/x");
 });

@@ -108,6 +108,8 @@ type Run = {
   startedAt: number;
   leftMs: number;
   round: number;
+  /** The vault --check named for this run, when it did: every call of the run lands there. */
+  vault?: string;
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
 };
@@ -255,6 +257,15 @@ export function landed(out: string, err = ""): Record<string, string> {
 /** The vault that --check found for this chat: the line's last word, to its end, because a path can have spaces. */
 export function vaultOf(out: string): string | undefined {
   return /^pc-distill-land .*? vault=(\/.*)$/m.exec(out)?.[1];
+}
+
+/** The landing step's call for this run: the vault --check named, when it named one, as a positional argument. */
+function withVault(
+  land: readonly string[],
+  vault: string | undefined,
+  args: readonly string[],
+): string[] {
+  return [...land, ...(vault === undefined ? [] : [vault]), ...args];
 }
 
 /** When the last request of these entries (newest first) started; `now` when none of them says. */
@@ -728,10 +739,11 @@ export function distillExtension(app: App) {
           return undefined;
         }, context);
         if (other) return sleep(now + BUSY_MS);
+        const vault = vaultOf(look.out);
         // At most so many at once in this vault, as in the pi CLI (distill.maxParallel).
         const claim = await run(
           env,
-          [...app.land(), "--claim", idOf(runtime)],
+          withVault(app.land(), vault, ["--claim", idOf(runtime)]),
           context,
         );
         if (landed(claim.out, claim.err).outcome === "busy")
@@ -767,10 +779,15 @@ export function distillExtension(app: App) {
             startedAt: now,
             leftMs: Number(check.max ?? 10) * 60_000,
             round: 1,
+            ...(vault === undefined ? {} : { vault }),
           });
         }, context);
         if (!late) return;
-        await run(env, [...app.land(), "--release", idOf(runtime)], context);
+        await run(
+          env,
+          withVault(app.land(), vault, ["--release", idOf(runtime)]),
+          context,
+        );
         return sleep(now + BUSY_MS);
       },
       ask: async (task: Any, runtime: Any, context: Any) => {
@@ -923,15 +940,14 @@ export function distillExtension(app: App) {
             ? { outcome: "failed", say: "the machine is not there" }
             : await landWith(
                 env,
-                [
-                  ...app.land(),
+                withVault(app.land(), task.state.checkpoint.vault, [
                   "--label",
                   labelOf(about.name, String(id)),
                   // Without notes there is no list: the landing step then settles a conflict itself, keeping both texts.
                   ...(none
                     ? []
                     : ["--run", land, "--through", String(id) + "-" + one.at]),
-                ],
+                ]),
                 none ? {} : { "--ops-file": ops, "--resolved-file": resolved },
                 context,
               );
@@ -1071,13 +1087,17 @@ export function distillExtension(app: App) {
         if (line !== undefined) app.told?.(id, line);
       },
       end: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, heard, startedAt, miss, saved, keep, failed } =
+        const { fork, at, heard, startedAt, miss, saved, keep, failed, vault } =
           task.state.checkpoint;
         const id = runtime.conversationId;
         const env = await runtime.env(context);
         // Its place goes to the next run; one that is never given back ends by its age.
         if (env !== undefined)
-          await run(env, [...app.land(), "--release", idOf(runtime)], context);
+          await run(
+            env,
+            withVault(app.land(), vault, ["--release", idOf(runtime)]),
+            context,
+          );
         const spent =
           fork === ""
             ? {}
