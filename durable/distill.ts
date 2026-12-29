@@ -252,6 +252,11 @@ export function landed(out: string, err = ""): Record<string, string> {
   return fields;
 }
 
+/** The vault that --check found for this chat: the line's last word, to its end, because a path can have spaces. */
+export function vaultOf(out: string): string | undefined {
+  return /^pc-distill-land .*? vault=(\/.*)$/m.exec(out)?.[1];
+}
+
 /** When the last request of these entries (newest first) started; `now` when none of them says. */
 export function lastRequestAt(entries: readonly Any[], now: number): number {
   for (const entry of entries)
@@ -737,7 +742,7 @@ export function distillExtension(app: App) {
             describePreviousBoundary(await previous(runtime, kept, context)),
           ],
           ["{{tools}}", app.tools],
-          ["{{vaultPath}}", app.vaultPath],
+          ["{{vaultPath}}", vaultOf(look.out) ?? app.vaultPath],
         ]);
         let late = false;
         await runtime.commit(async (tx: Any) => {
