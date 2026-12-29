@@ -226,6 +226,7 @@ Use `/distill` in pi to manually trigger distillation of the full conversation.
 | `distill: 59m30s` | Auto-distill is on — countdown to next run |
 | `distill: off (session)` | Auto-distill is off for this session |
 | `distill: off` | Distill is disabled at the vault level (`distill.enabled=false`) |
+| `distill: off (folder not trusted, see /trust)` | The vault came with this folder, and you haven't said yes to it ([why](../../README.md#a-vault-that-comes-with-a-repository)) |
 | `● distill 12s` | A distillation is currently running |
 
 ### Persistence
