@@ -618,6 +618,17 @@ export function distillExtension(app: App) {
       runtime.conversationId,
       runtime.taskId,
     );
+  /**
+   * The key a line is written under. A store takes one submission per request id and writes nothing for a
+   * repeat, so two different sentences must not come under one key: the second would be dropped while the
+   * chat remembered it as told.
+   */
+  const keyOf = (text: string): string => {
+    let hash = 0;
+    for (let at = 0; at < text.length; at++)
+      hash = (hash * 31 + text.charCodeAt(at)) | 0;
+    return "late:" + (hash >>> 0).toString(36);
+  };
   /** The line in the chat: what was saved, or why nothing was. */
   const tell = async (
     tx: Any,
@@ -793,7 +804,7 @@ export function distillExtension(app: App) {
             // Once per refusal, not once per try: the same words twice would be a pile.
             if (kept1.failed !== words) {
               line = { failed: words, again: true };
-              await tell(tx, chat, runtime, "late", line);
+              await tell(tx, chat, runtime, keyOf(words), line);
               kept1.failed = words;
             }
             return undefined;
@@ -1181,7 +1192,7 @@ export function distillExtension(app: App) {
             });
           if (late === 0 && kept?.failed !== say) {
             line = { failed: say, again: true };
-            await tell(tx, chat, runtime, "late", line);
+            await tell(tx, chat, runtime, keyOf(say), line);
             (await tx.doc(KeptDoc, id)).failed = say;
           }
           return again({ tries: 0, late: late + 1 }, lateMs(late));
