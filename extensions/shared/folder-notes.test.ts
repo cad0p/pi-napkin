@@ -1,14 +1,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { notePaths, readNotes } from "./folder-notes";
 
 let top: string;
 beforeEach(() => {
   top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "notes-")));
 });
-afterEach(() => fs.rmSync(top, { recursive: true, force: true }));
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(top, { recursive: true, force: true });
+});
 
 const put = (file: string, text = "") => {
   fs.mkdirSync(path.dirname(path.join(top, file)), { recursive: true });
@@ -37,6 +40,17 @@ test("a folder on disk and the same folder in the vault read the same notes", ()
   expect(from("work/repo-fix/lib").at(-1)).toBe("work/repo/lib.md");
   // A folder outside home has only NAPKIN.md.
   expect(notePaths("/", path.join(top, "vault"), top)).toEqual(["NAPKIN.md"]);
+});
+
+test("an agent that runs as another user reads the notes of the person's folders", () => {
+  put("person/work/x");
+  put("vault/work.md", "the project's");
+  const read = () =>
+    readNotes(path.join(top, "person/work"), path.join(top, "vault"));
+  vi.stubEnv("NAPKIN_PERSON_HOME", "");
+  expect(read()).toEqual([]);
+  vi.stubEnv("NAPKIN_PERSON_HOME", path.join(top, "person"));
+  expect(read()).toEqual([{ path: "work.md", text: "the project's" }]);
 });
 
 test("reads those that say something, without frontmatter, cut at the limit", () => {

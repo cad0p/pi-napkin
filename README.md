@@ -89,7 +89,7 @@ The [`napkin` skill](skills/napkin/SKILL.md) gives the agent a full CLI referenc
 
 ## Notes an agent gets by itself
 
-A new chat starts with the vault's `NAPKIN.md` and the note of each folder on the way to the one it works in. A folder's note stands beside it: `work/shop.md` describes `work/shop/`. A chat in `~/work/shop` (or in the vault's own `work/shop/`, or in a git worktree of that repo) gets `NAPKIN.md`, `work.md` and `work/shop.md`, those that exist.
+A new chat starts with the vault's `NAPKIN.md` and the note of each folder on the way to the one it works in. A folder's note stands beside it: `work/shop.md` describes `work/shop/`. A chat in `~/work/shop` (or in the vault's own `work/shop/`, or in a git worktree of that repo) gets `NAPKIN.md`, `work.md` and `work/shop.md`, those that exist. An app that runs its agents as another user sets `NAPKIN_PERSON_HOME` to the person's home folder, or a chat there gets `NAPKIN.md` alone.
 
 Each may have 1,200 characters, or `max_chars` in its frontmatter; the frontmatter isn't counted and isn't sent.
 
