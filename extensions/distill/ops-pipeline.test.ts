@@ -146,7 +146,9 @@ describe("ops pipeline end to end (#176)", () => {
     );
   }
 
-  function runDistill(over: { parentSessionName?: string } = {}): {
+  function runDistill(
+    over: { parentSessionName?: string; models?: string } = {},
+  ): {
     status: number | null;
     outcome: string;
     runId: string;
@@ -166,6 +168,7 @@ describe("ops pipeline end to end (#176)", () => {
       ...(over.parentSessionName
         ? { parentSessionName: over.parentSessionName }
         : {}),
+      ...(over.models ? { models: over.models } : {}),
     });
     const cacheRoot = resolveCacheRoot(vault);
     const stateFile = runStatePath(cacheRoot, result.workspace.branchName);
@@ -813,6 +816,35 @@ exit 3`);
     expect(argv).toContain("--session");
     expect(argv).toContain("-p");
     expect(argv.filter((a) => a === "--name")).toHaveLength(1);
+    expect(argv).not.toContain("--models");
+  }, 120_000);
+
+  test("the chat's own model list reaches the child as --models", () => {
+    const argvDump = path.join(root, "argv.txt");
+    writeStub(`printf '%s\\n' "$@" > ${JSON.stringify(argvDump)}`);
+
+    expect(runDistill({ models: "one/m,two/m:high" }).status).toBe(0);
+
+    const argv = fs.readFileSync(argvDump, "utf-8").split("\n");
+    expect(argv[argv.indexOf("--models") + 1]).toBe("one/m,two/m:high");
+  }, 120_000);
+
+  test("a child whose accounts all failed says which", () => {
+    const failed = JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "one",
+        stopReason: "error",
+        errorMessage: "402 Insufficient credits",
+      },
+    });
+    // $2 is the session the child was given: --session comes first.
+    writeStub(`printf '%s\\n' '${failed}' >> "$2"
+exit 1`);
+    const run = runDistill();
+    expect(run.outcome.split("\n")[0]).toBe("failed:agent-exit-nonzero");
+    expect(run.outcome).toContain("one is out of credit. ");
   }, 120_000);
 });
 

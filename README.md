@@ -309,7 +309,7 @@ The vault you named yourself in `~/.config/napkin/config.json` (`napkin init` na
 | `distill.model.provider` | `"anthropic"` | Model provider for the distill subprocess. |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model ID. Prefer a cheap, fast model — distill is automated, not interactive. |
 
-A chat's own model list (an agent profile's `scoped_models`) doesn't limit distill: it uses `distill.model`, else the chat's last model.
+A chat that is limited to some models (by an agent profile's `scoped_models`, `--models` or `/scoped-models`) keeps its limit. `distill.model` is asked first, else the chat's last model. If that fails, only the chat's own list is tried, not the one in your settings. Going on to a next model needs [`@cad0p/pi-fallback-provider`](https://github.com/cad0p/pi-fallback-provider). If none answers, the message says which account failed, and the next save tries again; `/distill` does it now.
 
 ### How it works
 

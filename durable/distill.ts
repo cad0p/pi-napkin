@@ -145,7 +145,14 @@ type State =
       /** Times the chat could not be saved because it may not be the owner's just now. */
       held?: number;
     })
-  | (Run & { phase: "end"; saved: Any; keep: boolean; failed?: string });
+  | (Run & {
+      phase: "end";
+      saved: Any;
+      keep: boolean;
+      failed?: string;
+      /** Whether the chat was not read to the end: a run asked for by hand does it anew. */
+      anew?: boolean;
+    });
 
 /** The subagent engine's own task, asked for by name: a chat's extensions share one registry. */
 const ChatFork = {
@@ -241,6 +248,20 @@ async function run(
         out,
         err: String(got?.error?.message ?? "it could not start"),
       };
+}
+
+/**
+ * Why the copy of the chat gave no answer, for "Not saved to your notes: ...". `by` says who ended it; an engine that
+ * doesn't know it (an older one, or bb's) says "aborted" for a person, an agent and a restart alike, so nobody is named.
+ */
+export function whyNoAnswer(said: { by?: unknown; text?: unknown }): string {
+  if (said.by === "person") return "you stopped it";
+  const text = String(said.text ?? "")
+    .trim()
+    .replace(/\.$/, "");
+  if (text === "aborted") return "it was stopped";
+  // A code and no sentence ("model_error").
+  return /\s/.test(text) ? text : "the agent that writes them stopped: " + text;
 }
 
 /** The landing step's one line, as its fields; what it said instead, when there is none. */
@@ -955,7 +976,8 @@ export function distillExtension(app: App) {
               phase: "end",
               saved: null,
               keep: false,
-              failed: "the agent that writes them stopped: " + said.text,
+              failed: whyNoAnswer(said),
+              anew: true,
             });
           // No usable answer is no resolution: the land says once more what is open, and the rounds end it.
           if (merge !== undefined)
@@ -1200,8 +1222,18 @@ export function distillExtension(app: App) {
         if (line !== undefined) app.told?.(id, line);
       },
       end: async (task: Any, runtime: Any, context: Any) => {
-        const { fork, at, heard, startedAt, miss, saved, keep, failed, vault } =
-          task.state.checkpoint;
+        const {
+          fork,
+          at,
+          heard,
+          startedAt,
+          miss,
+          saved,
+          keep,
+          failed,
+          anew,
+          vault,
+        } = task.state.checkpoint;
         const id = runtime.conversationId;
         const env = await runtime.env(context);
         // Its place goes to the next run; one that is never given back ends by its age.
@@ -1236,7 +1268,7 @@ export function distillExtension(app: App) {
             ? { ...saved, fork, spent }
             : failed !== undefined &&
                 (task.input?.now === true || failed !== before?.failed)
-              ? { failed, fork }
+              ? { failed, fork, ...(anew === true ? { anew } : {}) }
               : undefined;
         await runtime.commit(async (tx: Any) => {
           // The line first: a submission can't be made after a table was written in the same commit.

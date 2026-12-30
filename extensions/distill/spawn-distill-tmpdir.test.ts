@@ -284,6 +284,26 @@ describe("spawnDistill (tmpdir argv-based path, SEC-1)", () => {
     expect(calls[0].args[8]).toBe("");
   });
 
+  test("hands the chat's own model list to the child, and nothing when it has none", () => {
+    const { spawnFn, calls } = makeMockSpawn();
+    const config = { enabled: true, intervalMinutes: 60, onShutdown: true };
+    for (const models of ["one/m,two/m:high", undefined]) {
+      const tmpDir = spawnDistill(
+        sessionFile,
+        cwd,
+        config,
+        spawnFn,
+        undefined,
+        models,
+      );
+      if (tmpDir) tmpDirs.push(tmpDir);
+    }
+
+    expect(calls[0].args[1]).toContain('pi_args+=(--models "$MODELS")');
+    expect(calls[0].args[9]).toBe("one/m,two/m:high");
+    expect(calls[1].args[9]).toBe("");
+  });
+
   test("respects NAPKIN_DISTILL_PI_BIN override (test hook)", () => {
     const prev = process.env.NAPKIN_DISTILL_PI_BIN;
     process.env.NAPKIN_DISTILL_PI_BIN = "/fake/pi-bin";

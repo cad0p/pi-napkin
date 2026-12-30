@@ -83,6 +83,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.14",
+    "@cad0p/pi-fallback-provider": "0.3.0-20261230.2",
     "@cad0p/pi-steering": "0.2.0-20260812.0",
     "@types/node": "^22.0.0",
     "esbuild": "^0.28.1",

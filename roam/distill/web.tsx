@@ -35,7 +35,14 @@ type Saved = {
   readonly said?: string;
   /** Whether it is tried again by itself. */
   readonly again?: boolean;
+  /** Whether the person's own command does it anew. */
+  readonly anew?: boolean;
 };
+
+/** The person's own way to save: typed where a slice's patch reads it, else what the command menu calls it. */
+const BY_HAND = PATCHED
+  ? "/distill"
+  : '"Distill: save to your notes now" in the command menu (Cmd+K or Ctrl+K)';
 
 const FULL_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -73,7 +80,11 @@ function Line({ entry }: EntryRendererProps<Saved>) {
     return (
       <p className={styles.line}>
         Not saved to your notes: {entry.data.failed}.
-        {entry.data.again === true ? " It is tried again by itself." : ""}
+        {entry.data.again === true
+          ? " It is tried again by itself."
+          : entry.data.anew === true
+            ? ` ${BY_HAND} saves it again.`
+            : ""}
       </p>
     );
   if (typeof entry.data?.said === "string")
