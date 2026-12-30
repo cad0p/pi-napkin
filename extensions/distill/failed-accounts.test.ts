@@ -31,6 +31,7 @@ describe("the accounts a distill child asked in vain", () => {
         ...messages.map((message) =>
           JSON.stringify({ type: "message", message }),
         ),
+        "",
       ].join("\n"),
     );
     return failedAccounts(file);
