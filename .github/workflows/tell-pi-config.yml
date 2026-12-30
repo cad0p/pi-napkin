@@ -1,11 +1,13 @@
 name: tell pi-config
 
-# A new build of this package reaches cad0p/pi-config within minutes: when the release run has ended,
-# pi-config's own-packages workflow is started, and it looks at npm for what is newer. A release that
-# published nothing starts it too, and it then finds nothing to do.
+# A new build of this package reaches cad0p/pi-config within minutes: when a release run on main has
+# ended, pi-config's own-packages workflow is started, and it looks at npm for what is newer. A run that
+# published nothing starts it too, and it then finds nothing to do. How the run ended isn't asked: one
+# that failed in a late step may have published before.
 #
 # The key belongs to a GitHub App that is installed on pi-config alone and can only manage its workflow
-# runs; it can't write code there. Off until the App's client id is set.
+# runs; it can't write code there. Off until the App's client id is set. Only a push or a run started by
+# hand counts, and both need write access here: a pull request's run, from a fork too, starts nothing.
 on:
   workflow_run:
     workflows: [Auto Release]
@@ -16,7 +18,7 @@ permissions: {}
 
 jobs:
   tell:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && vars.PI_CONFIG_STARTER_CLIENT_ID != ''
+    if: contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event) && vars.PI_CONFIG_STARTER_CLIENT_ID != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
