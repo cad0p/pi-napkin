@@ -634,6 +634,48 @@ it("tries a failed overview again, and gives up after four times", async () => {
   expect(doc).toEqual({});
 });
 
+it("tries a chat without a machine once more, and again when it is next used", async () => {
+  const { tx, doc } = store();
+  let commits = 0;
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: async (change: (tx: any) => unknown) => {
+      commits++;
+      return change(tx);
+    },
+    log: () => {},
+  });
+  const run = async (failed: number) => {
+    let state: any;
+    await (napkin.tasks[0] as any).definition.phases.notes(
+      { state: { checkpoint: { phase: "notes", failed } } },
+      {
+        conversationId: 7,
+        entries: async () => ({ items: [] }),
+        env: async () => undefined,
+        conversation: async () => undefined,
+        commit: async (change: (tx: unknown) => unknown) => {
+          state = await change(tx);
+        },
+        now: () => 0,
+      },
+      {},
+    );
+    return state;
+  };
+  await napkin.bring(7, {});
+  expect(await run(0)).toMatchObject({ status: "sleeping", until: 60_000 });
+  await napkin.bring(7, {});
+  expect(commits).toBe(1);
+  expect((await run(1)).status).toBe("terminal");
+  expect(doc).toEqual({});
+  await napkin.bring(7, {});
+  expect(commits).toBe(2);
+  expect(doc.by).toBe("7");
+});
+
 it("names a crash by its error, not by node's last line", () => {
   expect(
     errorLine(
