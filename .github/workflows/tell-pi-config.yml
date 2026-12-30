@@ -1,0 +1,40 @@
+name: tell pi-config
+
+# A new build of this package reaches cad0p/pi-config within minutes: when a release run on main has
+# ended, pi-config's own-packages workflow is started, and it looks at npm for what is newer. A run that
+# published nothing starts it too, and it then finds nothing to do. How the run ended isn't asked: one
+# that failed in a late step may have published before.
+#
+# The key belongs to a GitHub App that is installed on pi-config alone and can only manage its workflow
+# runs; it can't write code there. Off until the App's client id is set. Only a push or a run started by
+# hand counts, and both need write access here: a pull request's run, from a fork too, starts nothing.
+on:
+  workflow_run:
+    workflows: [Auto Release]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  tell:
+    if: contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event) && vars.PI_CONFIG_STARTER_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The App's token, for pi-config only
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PI_CONFIG_STARTER_CLIENT_ID }}
+          private-key: ${{ secrets.PI_CONFIG_STARTER_PRIVATE_KEY }}
+          owner: cad0p
+          repositories: pi-config
+          permission-actions: write
+      # npm's front servers can show the old "next" tag for a short while after a publish.
+      - name: Start own-packages
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          sleep 45
+          gh workflow run own-packages.yml --repo cad0p/pi-config --ref main
