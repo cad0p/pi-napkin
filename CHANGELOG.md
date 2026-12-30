@@ -16,6 +16,11 @@ All notable changes to this project will be documented in this file.
 ### 🐛 Bug Fixes
 
 - *(napkin-context)* A chat whose agents run as another user gets the notes of the person's folders (closes #322)
+- *(napkin-context)* A chat without a machine is tried once more, not for 81 minutes (closes #328)
+
+### ⚙️ Miscellaneous Tasks
+
+- A new build starts pi-config's own-packages run (closes #324)
 
 
 ## [0.8.1] - 2026-12-29
