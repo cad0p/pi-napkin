@@ -26,4 +26,4 @@ If something is missing, the command says what in one sentence.
 
 ## Saving by itself
 
-Off at first. To have chats saved when they go quiet, set `"distill": {"enabled": true}` in `.napkin/config.json` of your notes folder. **Distill: turn saving by itself off or on in this chat** switches it for one chat. Each save is one more run of the chat's own model.
+Off at first. To have chats saved when they go quiet, set `"distill": {"enabled": true}` in `.napkin/config.json` of your notes folder. **Distill: turn saving by itself off or on in this chat** switches it for one chat. Each save is one more run of the chat's own model. A model list that an agent profile gives the chat (`scoped_models`) doesn't limit it: it uses the chat's last model.

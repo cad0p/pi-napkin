@@ -309,6 +309,8 @@ The vault you named yourself in `~/.config/napkin/config.json` (`napkin init` na
 | `distill.model.provider` | `"anthropic"` | Model provider for the distill subprocess. |
 | `distill.model.id` | `"claude-sonnet-4-6"` | Model ID. Prefer a cheap, fast model — distill is automated, not interactive. |
 
+A chat's own model list (an agent profile's `scoped_models`) doesn't limit distill: it uses `distill.model`, else the chat's last model.
+
 ### How it works
 
 When enabled, on session start the extension:
