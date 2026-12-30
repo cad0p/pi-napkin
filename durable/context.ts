@@ -348,6 +348,7 @@ export function contextExtension(app: App) {
   const phase = (op: Op) => async (task: Any, runtime: Any, context: Any) => {
     const id = runtime.conversationId;
     let got: Record<string, Any> = {};
+    let none = false;
     const { holds, answered } = await look(op, runtime, context);
     const coming = first.get(String(id));
     // A copy made before its chat held the text: the same words again, as its requests have them in front already.
@@ -360,6 +361,7 @@ export function contextExtension(app: App) {
         if (context?.abortSignal?.aborted) throw error;
         broken = String((error as Error)?.message ?? error);
       });
+      none = broken === undefined && env === undefined;
       if (broken !== undefined) got = { error: broken };
       else
         got =
@@ -401,13 +403,16 @@ export function contextExtension(app: App) {
     if (model.length > 0 && !early) await chat?.waitForIdle(context);
     // A notes folder that is set and can't be opened: the person's to know, once, and never the model's.
     let tell = "";
+    let gone = false;
     const expected = old
       ? {}
       : { expected: (task.state.checkpoint.expected ?? 0) + (early ? 1 : 0) };
     await runtime.commit(async (tx: Any) => {
       if (got.error !== undefined) {
         const failed: number = task.state.checkpoint.failed;
-        const wait = RETRY_MS[failed];
+        // A chat without a machine may get one any time, or never: one more try, then its next request asks again. A sleep
+        // that comes back for hours would start the chat's process each time, with nobody there.
+        const wait = none && failed > 0 ? undefined : RETRY_MS[failed];
         // Without a model message: the chat's agent never reads it, and the provider's cache stays whole.
         if (say !== "")
           await chat?.admit(tx, {
@@ -430,6 +435,7 @@ export function contextExtension(app: App) {
           };
         // Given up until the app starts again, as a resumed pi session tries again.
         delete (await tx.doc(ByDoc, id)).by;
+        gone = none;
         return DONE;
       }
       // One entry for all of them: a commit can admit only one.
@@ -463,6 +469,7 @@ export function contextExtension(app: App) {
             checkpoint: { phase: "fold", failed: 0, fold: 0, ...expected },
           };
     }, context);
+    if (gone) asked.delete(String(id));
     if (say !== "" || tell !== "") app.told?.(id, say || tell);
   };
   const Bring: Any = {
