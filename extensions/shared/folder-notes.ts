@@ -54,11 +54,19 @@ function mainCheckout(dir: string): string {
   }
 }
 
+/**
+ * The home the chat's folders are in. An app may run its agents as a user of
+ * their own, whose home holds none of the person's folders: it names the
+ * person's home in `NAPKIN_PERSON_HOME`.
+ */
+const personHome = (): string =>
+  process.env.NAPKIN_PERSON_HOME || os.homedir();
+
 /** Where the notes for a chat in `cwd` would be, from the root down. */
 export function notePaths(
   cwd: string,
   vaultRoot: string,
-  home: string = os.homedir(),
+  home: string = personHome(),
 ): string[] {
   const vault = real(vaultRoot);
   const dir = mainCheckout(real(cwd));
