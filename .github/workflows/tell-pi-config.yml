@@ -1,0 +1,38 @@
+name: tell pi-config
+
+# A new build of this package reaches cad0p/pi-config within minutes: when the release run has ended,
+# pi-config's own-packages workflow is started, and it looks at npm for what is newer. A release that
+# published nothing starts it too, and it then finds nothing to do.
+#
+# The key belongs to a GitHub App that is installed on pi-config alone and can only manage its workflow
+# runs; it can't write code there. Off until the App's client id is set.
+on:
+  workflow_run:
+    workflows: [Auto Release]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  tell:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && vars.PI_CONFIG_STARTER_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The App's token, for pi-config only
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PI_CONFIG_STARTER_CLIENT_ID }}
+          private-key: ${{ secrets.PI_CONFIG_STARTER_PRIVATE_KEY }}
+          owner: cad0p
+          repositories: pi-config
+          permission-actions: write
+      # npm's front servers can show the old "next" tag for a short while after a publish.
+      - name: Start own-packages
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          sleep 45
+          gh workflow run own-packages.yml --repo cad0p/pi-config --ref main
