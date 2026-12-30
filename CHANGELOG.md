@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
 - *(roam)* A chat with no notes makes one for the machine, as the pi CLI does (closes #311)
 - *(napkin-context)* The machine's default follows a renamed vault (closes #320)
 
+### 🐛 Bug Fixes
+
+- *(napkin-context)* A chat whose agents run as another user gets the notes of the person's folders (closes #322)
+
 
 ## [0.8.1] - 2026-12-29
 
