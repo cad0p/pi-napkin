@@ -610,6 +610,13 @@ write_outcome() {
   }
 }
 
+# The accounts this run asked in vain, as the start of a hint; empty when none failed.
+failed_accounts() {
+  local said
+  said="$("$REAL_NODE" "$HELPER_SCRIPT" --failed-accounts "$SESSION_FORK" 2>/dev/null)"
+  printf '%s' "${said:+$said. }"
+}
+
 # Durable failure surface. The outcome sidecar is consumed by the parent
 # session's poller when that session is still alive, but shutdown distills
 # often finish after the parent is gone. Append one line here for the next
@@ -824,7 +831,7 @@ salvage() {
       hint="Vault HEAD is not on '$DEFAULT_BRANCH'. Run 'git -C $vault checkout $DEFAULT_BRANCH' before the next distill. Distill content is recoverable from 'git -C $vault reflog'."
       ;;
     agent-exit-nonzero)
-      hint="Agent crashed before completing the distill. See the error log alongside this outcome for stderr. Distill content (if any) is recoverable from 'git -C $vault reflog'."
+      hint="$(failed_accounts)Agent crashed before completing the distill. See the error log alongside this outcome for stderr. Distill content (if any) is recoverable from 'git -C $vault reflog'."
       ;;
     agent-timeout)
       hint="Agent task exceeded the maxDurationMinutes budget and was killed. Bump 'distill.maxDurationMinutes' in vault config.json if this happens repeatedly. Distill content (if any) is recoverable from 'git -C $vault reflog'."
@@ -1653,6 +1660,9 @@ if [ "$PIPELINE" = "ops" ]; then
     if [ -n "$MODEL" ]; then
       pi_args+=(--model "$MODEL")
     fi
+    if [ -n "${DISTILL_MODELS:-}" ]; then
+      pi_args+=(--models "$DISTILL_MODELS")
+    fi
     pi_args+=(-p "$PROMPT")
     pi_stderr="$(mktemp -t napkin-distill-pi_stderr.XXXXXX)"
     # NAPKIN_DISTILL_SCRATCH (exported above) selects the fence's ops mode;
@@ -1770,7 +1780,7 @@ if [ "$PIPELINE" = "ops" ]; then
     ops_fail "agent-timeout" "Nothing was landed; the session's vault writes stay in the checkout for the next land."
   fi
   if [ "$AGENT_RC" -ne 0 ]; then
-    ops_fail "agent-exit-nonzero" "Nothing was landed; the session's vault writes stay in the checkout for the next land."
+    ops_fail "agent-exit-nonzero" "$(failed_accounts)The next save tries again, or /distill now. Nothing was landed; the session's vault writes stay in the checkout for the next land."
   fi
 
   # The final land: deterministic, no model. An absent ops file is an
@@ -1993,6 +2003,9 @@ if [ "${NAPKIN_DISTILL_SKIP_PI:-}" != "1" ]; then
   fi
   if [ -n "$MODEL" ]; then
     pi_args+=(--model "$MODEL")
+  fi
+  if [ -n "${DISTILL_MODELS:-}" ]; then
+    pi_args+=(--models "$DISTILL_MODELS")
   fi
   pi_args+=(-p "$PROMPT")
   # Capture pi's stderr into the error log on non-zero exit. stdout is

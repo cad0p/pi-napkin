@@ -8,4 +8,5 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@cad0p/napkin'
   - '@cad0p/pi-background-work'
+  - '@cad0p/pi-fallback-provider@0.3.0-20261230.2'
   - '@cad0p/pi-steering@0.2.0-20260812.0'

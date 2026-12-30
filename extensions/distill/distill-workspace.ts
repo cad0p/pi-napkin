@@ -298,6 +298,8 @@ export interface DistillRunState {
   parentSessionId?: string;
   /** Optional `<provider>/<id>` model override. */
   model?: string;
+  /** The chat's own list, as `pi --models` takes it (session-models.ts). */
+  models?: string;
   /** Hard wall-clock budget for the agent task, in seconds. */
   maxDurationSecs: number;
   /** Resolved distill cache root the worktree lives under. */
@@ -597,6 +599,10 @@ export function validateRunState(state: DistillRunState): string[] {
     state.distillSessionName === undefined ||
       isUsableSessionName(state.distillSessionName),
     `distillSessionName must be a non-empty single-line string`,
+  );
+  need(
+    state.models === undefined || isUsableSessionName(state.models),
+    `models must be a non-empty single-line string`,
   );
   // `queuedAt` gates the decision-time filter on session writes: an
   // unparseable value silently turns that filter off, so a wrote-after-the-
@@ -2570,7 +2576,11 @@ export function findDistillOutcomeForBranch(
   const outcomeSuffix = `-${branchShort}.outcome`;
   const outcomes = entries.filter((f) => f.endsWith(outcomeSuffix)).sort();
   if (outcomes.length === 0) return null;
-  const outcomePath = path.join(errorDir, outcomes[outcomes.length - 1]);
+  return readDistillOutcome(path.join(errorDir, outcomes[outcomes.length - 1]));
+}
+
+/** Reads one outcome sidecar; null when it can't be read. */
+export function readDistillOutcome(outcomePath: string): DistillOutcome | null {
   // PR #12 A4: outcome sidecar format is multi-line
   //   line 1   = outcome class (machine-readable, drives JS-side dispatch)
   //   lines 2+ = optional human-readable recovery hint (failed:* only)
@@ -2612,6 +2622,8 @@ export interface SpawnDistillOptions {
   parentCwd: string;
   /** Optional model override, `<provider>/<id>`. Undefined → pi's default. */
   model?: string;
+  /** The chat's own list for `pi --models`. Undefined → the settings' one. */
+  models?: string;
   /**
    * Hard wall-clock budget (seconds) for the agent's distill+merge+squash+
    * push+cleanup task. Wired into the wrapper's `timeout(1)` invocation so
@@ -2841,6 +2853,7 @@ export function spawnDistillInWorktree(
     parentCwd,
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(model ? { model } : {}),
+    ...(opts.models ? { models: opts.models } : {}),
     maxDurationSecs,
     cacheRoot,
     queuedAt: new Date().toISOString(),

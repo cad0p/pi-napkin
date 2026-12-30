@@ -12,6 +12,7 @@ import {
   runName,
   vaultOf,
   wholeRounds,
+  whyNoAnswer,
   workingOn,
 } from "./distill";
 
@@ -135,6 +136,24 @@ it("uses the vault's own distill model, else the chat's", () => {
     model: { provider: "openrouter", model: "z-ai/glm" },
   });
   expect(modelOf("-")).toEqual({});
+});
+
+describe("why the copy of the chat gave no answer", () => {
+  it("names the person only when the engine says it was the person", () => {
+    expect(whyNoAnswer({ by: "person", text: "aborted" })).toBe(
+      "you stopped it",
+    );
+    expect(whyNoAnswer({ text: "aborted" })).toBe("it was stopped");
+  });
+
+  it("says the engine's own sentence once, and explains a bare code", () => {
+    expect(whyNoAnswer({ text: "one is out of credit." })).toBe(
+      "one is out of credit",
+    );
+    expect(whyNoAnswer({ text: "model_error" })).toBe(
+      "the agent that writes them stopped: model_error",
+    );
+  });
 });
 
 describe("the landing step's line", () => {

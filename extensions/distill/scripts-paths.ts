@@ -19,3 +19,9 @@ export const DISTILL_WRAPPER_SCRIPT: string = path.join(
   SCRIPTS_DIR,
   "distill-wrapper.sh",
 );
+
+/** The bundled build helper (create-workspace.ts), which plain node can run. */
+export const BUILD_HELPER_SCRIPT: string = path.join(
+  _here,
+  "create-workspace.mjs",
+);

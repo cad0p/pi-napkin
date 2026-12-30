@@ -48,6 +48,7 @@ import {
   findDistillOutcomeForBranch,
   getDistillState,
   getDistillTouchedFilesPostSquash,
+  readDistillOutcome,
   readRunState,
   resolveCacheRoot,
   resolveDistillErrorDir,
@@ -61,6 +62,7 @@ import {
   surfaceHealthFindings,
 } from "./health-notify";
 import { resolveDistillPipeline } from "./ops-run";
+import { BUILD_HELPER_SCRIPT } from "./scripts-paths";
 import {
   type ClaimSourceEntry,
   DISTILL_CLAIM_CUSTOM_TYPE,
@@ -74,6 +76,7 @@ import {
   sessionRecordsSubagentRole,
   takeFirstSession,
 } from "./session-eligibility";
+import { sessionModels } from "./session-models";
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
 import { shouldDistillOnShutdown } from "./should-distill-on-shutdown";
@@ -644,7 +647,7 @@ export function readParentSessionName(
 }
 
 // Inline bash script template for the tmpdir (git-optional) manual
-// /distill path. Tainted values flow through positional `$1..$6` argv;
+// /distill path. Tainted values flow through positional argv;
 // the template itself is a fixed literal, never interpolated from user
 // input. Same trust boundary as the worktree wrapper, without a
 // separate file.
@@ -653,6 +656,7 @@ export function readParentSessionName(
 // Ubuntu's /bin/sh is dash which parse-errors on `pi_args=(...)`.
 const TMPDIR_SPAWN_SCRIPT = `set -u
 PI_BIN="$1"; SESSION="$2"; TMPDIR_ARG="$3"; PROMPT="$4"; MODEL="$5"; NAME="$6"
+MODELS="$7"; NODE="$8"; HELPER="$9"; PARENT="\${10}"
 pi_args=(--session "$SESSION")
 # #223: the fork inherits the parent's session_info entry, so a named
 # parent's run is otherwise listed as a second copy of the interactive
@@ -663,8 +667,15 @@ fi
 if [ -n "$MODEL" ]; then
   pi_args+=(--model "$MODEL")
 fi
+if [ -n "$MODELS" ]; then
+  pi_args+=(--models "$MODELS")
+fi
 pi_args+=(-p "$PROMPT")
-"$PI_BIN" "\${pi_args[@]}" > /dev/null 2>&1 || true
+if ! "$PI_BIN" "\${pi_args[@]}" > /dev/null 2>&1 && kill -0 "$PARENT" 2>/dev/null; then
+  # Beside the dir, whose end is what the parent waits for.
+  FAILED="$("$NODE" "$HELPER" --failed-accounts "$SESSION" 2>/dev/null)"
+  printf 'failed:agent-exit-nonzero\n%s\n' "\${FAILED:+$FAILED. }Notes it wrote before that are kept. /distill tries again." > "$TMPDIR_ARG.outcome"
+fi
 rm -rf -- "$TMPDIR_ARG"
 `;
 
@@ -690,6 +701,7 @@ export function spawnDistill(
   config: DistillConfig,
   spawnFn: typeof spawn = spawn,
   parentSessionName?: string,
+  models = "",
 ): string | null {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-distill-"));
 
@@ -719,6 +731,10 @@ export function spawnDistill(
         TMPDIR_DISTILL_PROMPT,
         modelStr,
         childSessionName,
+        models,
+        process.execPath,
+        BUILD_HELPER_SCRIPT,
+        String(process.pid),
       ],
       {
         cwd,
@@ -1482,6 +1498,7 @@ export default function (pi: ExtensionAPI) {
               parentCwd: ctx.cwd,
               maxDurationSecs: getMaxDistillDurationSecs(config),
               model: modelStr,
+              models: sessionModels(ctx),
               pipeline: resolveDistillPipeline(config.pipeline),
               ...(throughEntryId ? { throughEntryId } : {}),
               maxParallel: getMaxParallel(config),
@@ -1554,7 +1571,7 @@ export default function (pi: ExtensionAPI) {
     ExtensionContext,
     "sessionManager" | "hasUI" | "ui" | "cwd"
   > &
-    Partial<Pick<ExtensionContext, "isProjectTrusted">>;
+    Partial<Pick<ExtensionContext, "isProjectTrusted" | "scopedModels">>;
 
   /**
    * Strategy bundle for the shared runner. Each caller (tmpdir or worktree)
@@ -1893,7 +1910,9 @@ export default function (pi: ExtensionAPI) {
     // Track whether the target was ever observed; before it appears, only
     // a terminal probe (outcome sidecar or forensic error log from a
     // failed build) may complete the run.
-    let targetSeen = false;
+    // The tmpdir is there from the start, and a child that fails at once can
+    // take it away before the first tick.
+    let targetSeen = fs.existsSync(target);
     // Set when the poller proves the run's owner is gone (see the
     // DEAD_OWNER_GRACE_MS branch below); carries the human reason into
     // the failure notification.
@@ -2162,7 +2181,8 @@ export default function (pi: ExtensionAPI) {
         let statusGlyph = theme.fg("success", "✓");
         let statusText = ` distill ${elapsed}s`;
 
-        if (checkOutcome) {
+        // The tmpdir run writes an outcome only when it failed.
+        if (outcome || strategyErrorDir) {
           const dispatch = formatOutcomeNotification({
             outcome,
             elapsedSec: elapsed,
@@ -2182,8 +2202,8 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(message, level);
       }
 
-      if (outcome && failed) {
-        markDistillFailureLedgerSeen(path.dirname(outcome.outcomePath));
+      if (failed && strategyErrorDir) {
+        markDistillFailureLedgerSeen(strategyErrorDir);
       }
     };
 
@@ -2307,6 +2327,7 @@ export default function (pi: ExtensionAPI) {
   }): {
     target: string;
     cleanup: () => void;
+    checkOutcome: () => DistillOutcome | null;
     destroyTargetOnTimeout?: boolean;
   } | null {
     const { vaultContentPath, sessionFile, config } = args;
@@ -2323,8 +2344,10 @@ export default function (pi: ExtensionAPI) {
       config,
       undefined,
       readParentSessionName(pi),
+      sessionModels(args.ctx),
     );
     if (!tmpDir) return null;
+    let outcome: DistillOutcome | null = null;
     appendDistillClaim(
       args.ctx.sessionManager,
       path.basename(tmpDir),
@@ -2336,6 +2359,14 @@ export default function (pi: ExtensionAPI) {
       // session fork, so removing it on timeout stays correct (pre-#173
       // behaviour). The worktree path deliberately omits this flag.
       destroyTargetOnTimeout: true,
+      checkOutcome: () => {
+        const file = `${tmpDir}.outcome`;
+        if (outcome === null && fs.existsSync(file)) {
+          outcome = readDistillOutcome(file);
+          fs.rmSync(file, { force: true });
+        }
+        return outcome;
+      },
       cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
     };
   }
@@ -2392,6 +2423,7 @@ export default function (pi: ExtensionAPI) {
         parentCwd: c.cwd,
         maxDurationSecs: getMaxDistillDurationSecs(config),
         model: modelStr,
+        models: sessionModels(c),
         pipeline: resolveDistillPipeline(config.pipeline),
         ...(throughEntryId ? { throughEntryId } : {}),
         maxParallel: getMaxParallel(config),

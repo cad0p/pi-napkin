@@ -33,6 +33,9 @@ importers:
       '@biomejs/biome':
         specifier: ^2.3.14
         version: 2.5.4
+      '@cad0p/pi-fallback-provider':
+        specifier: 0.3.0-20261230.2
+        version: 0.3.0-20261230.2
       '@cad0p/pi-steering':
         specifier: 0.2.0-20260812.0
         version: 0.2.0-20260812.0(@earendil-works/pi-coding-agent@1.9.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.0)(ws@8.21.1))
@@ -214,6 +217,10 @@ packages:
     engines: {node: '>=22.19.0'}
     peerDependencies:
       '@earendil-works/pi-coding-agent': '*'
+
+  '@cad0p/pi-fallback-provider@0.3.0-20261230.2':
+    resolution: {integrity: sha512-Nyre9XyMI4RNflBwBSBVKV+TcCHgRa9B1eJrvYh3LEBYhfONe7um8C0fm426dPIG3Ep/SFPImiDgj3DacZErNQ==}
+    engines: {node: '>=22.19.0'}
 
   '@cad0p/pi-steering@0.2.0-20260812.0':
     resolution: {integrity: sha512-eYJurIqVhOxKj6U8tywqnFjB2pD4spoMyGx8FFRwcdwedyssMGSccUOSzS/VgZrkX33tw9IJLYmLjKbBj+zKwQ==}
@@ -1620,6 +1627,8 @@ snapshots:
   '@cad0p/pi-background-work@0.0.2-20261224.0(@earendil-works/pi-coding-agent@1.9.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.0)(ws@8.21.1))':
     dependencies:
       '@earendil-works/pi-coding-agent': 1.9.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.0)(ws@8.21.1)
+
+  '@cad0p/pi-fallback-provider@0.3.0-20261230.2': {}
 
   '@cad0p/pi-steering@0.2.0-20260812.0(@earendil-works/pi-coding-agent@1.9.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.0)(ws@8.21.1))':
     dependencies:

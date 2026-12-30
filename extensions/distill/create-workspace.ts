@@ -66,6 +66,7 @@ import {
   transitionRunState,
   validateRunState,
 } from "./distill-workspace";
+import { failedAccounts } from "./failed-accounts";
 import {
   type BoundaryAnchor,
   createDistillScratchDir,
@@ -858,6 +859,7 @@ function emitEnv(stateFile: string): void {
     ["PROMPT", prompt],
     ["ERROR_DIR", req.errorDir],
     ["MODEL", req.model ?? ""],
+    ["DISTILL_MODELS", req.models ?? ""],
     ["DEFAULT_BRANCH", req.defaultBranch],
     ["PARENT_CWD", req.parentCwd],
     ["MAX_DURATION_SECS", String(req.maxDurationSecs)],
@@ -937,11 +939,13 @@ if (isMainModule()) {
     emitEnv(argv[1]);
   } else if (argv[0] === "--transition" && argv[1] && argv[2]) {
     transition(argv[1], argv[2], argv[3]);
+  } else if (argv[0] === "--failed-accounts" && argv[1]) {
+    process.stdout.write(failedAccounts(argv[1]));
   } else if (argv[0] && !argv[0].startsWith("--")) {
     build(argv[0]);
   } else {
     console.error(
-      "usage: create-workspace.mjs <stateFile> | --emit-env <stateFile> | --transition <stateFile> <state> [class]",
+      "usage: create-workspace.mjs <stateFile> | --emit-env <stateFile> | --transition <stateFile> <state> [class] | --failed-accounts <sessionFile>",
     );
     process.exit(2);
   }
