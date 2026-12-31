@@ -277,6 +277,7 @@ import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
 import {
+  isAgentFile,
   MAIN_NOTE,
   TITLE_REASON,
   titleHoldsSecret,
@@ -1014,6 +1015,14 @@ function isNapkinDistillPath(canonical: string, root: string): boolean {
 }
 
 /**
+ * NAPKIN.md, AGENTS.md and CLAUDE.md in the pipelines without `napkin land`: nothing there checks whose words a change
+ * rests on, or shows it to the person.
+ */
+function agentFileReason(name: string): string {
+  return name + " gives agents their orders, and this run doesn't change it";
+}
+
+/**
  * S2: may the child write `raw`? Returns the refusal rule, or undefined
  * when the target is inside W and not in an excluded corner.
  */
@@ -1048,6 +1057,12 @@ function writablePathReason(
   }
   if (isNapkinDistillPath(canonical, root)) {
     return raw + " is inside .napkin/distill, which holds the napkin shim";
+  }
+  if (
+    context.mode === "worktree" &&
+    [raw, canonical].some((one) => isAgentFile(one))
+  ) {
+    return agentFileReason(raw);
   }
   return undefined;
 }
@@ -1669,6 +1684,17 @@ function napkinReason(
       subcommand +
       "` writes the vault, and no writable tree was named for this run"
     );
+  }
+  // By name, with or without ".md", also as `--file=NAPKIN`.
+  const agentFile = argv.find((arg) =>
+    /(?:^|[/=])(?:AGENTS|CLAUDE|NAPKIN)(?:\.md)?\/*$/i.test(arg.trim()),
+  );
+  if (
+    context.mode === "worktree" &&
+    agentFile !== undefined &&
+    !NAPKIN_READ_SUBCOMMANDS.has(subcommand)
+  ) {
+    return agentFileReason(agentFile);
   }
   const verbs = NAPKIN_READ_VERBS[subcommand];
   if (verbs !== undefined) {

@@ -1121,7 +1121,7 @@ export default function (pi: ExtensionAPI) {
         ctx,
         resolveDistillErrorDir(vaultContentPath),
       );
-      if (ctx.hasUI) tellMainNote(pi, vaultContentPath);
+      tellMainNote(pi, ctx.mode, vaultContentPath);
     } catch {
       // Failure surfacing is advisory; never block session_start on it.
     }
@@ -1557,7 +1557,7 @@ export default function (pi: ExtensionAPI) {
    */
   type RunCtx = Pick<
     ExtensionContext,
-    "sessionManager" | "hasUI" | "ui" | "cwd"
+    "sessionManager" | "hasUI" | "ui" | "cwd" | "mode"
   > &
     Partial<Pick<ExtensionContext, "isProjectTrusted">>;
 
@@ -2479,7 +2479,7 @@ export default function (pi: ExtensionAPI) {
         onComplete: (rctx) => {
           const startSha = readRunState(stateFilePath)?.startSha;
           postOverlapNoticeOnCompletion(rctx, vaultContentPath, startSha);
-          if (rctx.hasUI) tellMainNote(pi, vaultContentPath, startSha);
+          tellMainNote(pi, rctx.mode, vaultContentPath, startSha);
         },
         checkFailure: () => findDistillErrorLogForBranch(errorDir, branchShort),
         checkOutcome: () => findDistillOutcomeForBranch(errorDir, branchShort),

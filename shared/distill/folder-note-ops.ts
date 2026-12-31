@@ -360,11 +360,13 @@ export function longNoteProblems(
 /** What such a note may have without a `max_chars` of its own: napkin's NAPKIN_MAX_CHARS. */
 export const KEPT_NOTE_CHARS = 1200;
 
-/** The lines of a note's frontmatter that say how long it may be. */
+/** The lines of a note's frontmatter that say how long it may be, or may say it in YAML's escaped letters. */
 const limitOf = (text: string): string =>
-  (/^---\r?\n[\s\S]*?\n---/.exec(text)?.[0].match(/.*max_chars.*/g) ?? []).join(
-    "\n",
-  );
+  (
+    /^---[ \t]*\r?\n[\s\S]*?\n---/
+      .exec(text)?.[0]
+      .match(/.*(?:max_chars|\\).*/g) ?? []
+  ).join("\n");
 
 /** How long such a note may be is the person's to say: told that one is too long, a weak model raises the limit. */
 export function limitProblems(
@@ -377,11 +379,13 @@ export function limitProblems(
       .flatMap((text) => text.split("\n"))
       .filter((line) => line.includes("max_chars"))
       .join("\n");
+  const written = new Map<string, string>();
   return watched(ops, notes).flatMap(({ op, at }) => {
     const wanted = (op.frontmatter as Change | undefined)?.max_chars;
-    // The number alone can be replaced too: ": 900" by ": 9000".
-    const now = textOf(texts, op);
+    // The number alone can be replaced too, ": 900" by ": 9000", or in two steps.
+    const now = written.get(noteOf(op.path)) ?? textOf(texts, op);
     const then = now.replace(String(op.old), () => String(op.new));
+    written.set(noteOf(op.path), then);
     return limitOf(then) === limitOf(now) &&
       linesOf([op.new, op.text, op.body]) === linesOf(op.old) &&
       (wanted === undefined ||
@@ -410,13 +414,71 @@ export const keptNoteProblems = (
   ];
 };
 
-/** The lines of one or more commits' diffs of one note (`-U0`) that a person reads: "- before", "+ after". */
-export const changedLines = (diff: string): string[] =>
-  diff
-    .split(/^diff --git /m)
-    .flatMap((commit) => commit.split("\n@@ ").slice(1))
-    .flatMap((part) => part.split("\n").slice(1))
-    .filter((line) => /^[-+].*\S/.test(line))
-    .map(
-      (line) => `${line[0]} ${line.slice(1).replace(/[\p{Cc}\p{Cf}]/gu, "")}`,
-    );
+/** How git is asked, by `log` or `show`, for what `mainNoteChanges` reads: no setting or attribute of the notes hides a line. */
+export const CHANGES_ASKED = [
+  "--format=commit %H %P",
+  "-p",
+  "-U0",
+  "--text",
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+] as const;
+
+/** A sign nobody sees, or that breaks or turns a line, by its name. Joiners stay: words and emoji are written with them. */
+const named = (line: string): string =>
+  line
+    .replace(/\r$/, "")
+    .replace(/\t/g, " ")
+    .replace(/(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (sign) => {
+      const code = sign.codePointAt(0) ?? 0;
+      return `[U+${code.toString(16).toUpperCase().padStart(4, "0")}]`;
+    });
+
+/**
+ * What a person is told of each commit that changed NAPKIN.md: "- before", "+ after", and how to take it back alone, which
+ * `git revert` doesn't. A change whose lines git doesn't give is said too.
+ */
+export function mainNoteChanges(out: string): string[] {
+  const told: string[] = [];
+  let commit: { id: string; before: string } | undefined;
+  let lines: string[] | undefined;
+  let made = false;
+  // What a hunk's head says is still to come: a note's own line can look like any head.
+  let [cut, put] = [0, 0];
+  const end = () => {
+    if (commit !== undefined && lines !== undefined)
+      told.push(
+        ...(lines.length > 0
+          ? lines
+          : [`Which lines can't be shown here: git show ${commit.id}`]),
+        `To take it back, in the notes' folder: ${made ? "git rm" : `git checkout ${commit.before} --`} NAPKIN.md`,
+      );
+    lines = undefined;
+    made = false;
+  };
+  for (const line of out.split("\n")) {
+    if (cut > 0 || put > 0) {
+      if (line[0] === "\\") continue;
+      if (line[0] !== "+") cut--;
+      if (line[0] !== "-") put--;
+      const text = named(line.slice(1));
+      if (/^[-+]/.test(line) && text.trim() !== "")
+        lines?.push(`${line[0]} ${text}`);
+      continue;
+    }
+    const head = /^commit ([0-9a-f]{40,64})(?: ([0-9a-f]{40,64}))?/.exec(line);
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (head) {
+      end();
+      commit = {
+        id: String(head[1]).slice(0, 10),
+        before: String(head[2]).slice(0, 10),
+      };
+    } else if (line.startsWith("diff --")) lines ??= [];
+    else if (line.startsWith("new file mode ")) made = true;
+    else if (hunk) [cut, put] = [Number(hunk[1] ?? 1), Number(hunk[2] ?? 1)];
+  }
+  end();
+  return told;
+}

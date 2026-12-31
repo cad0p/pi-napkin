@@ -46,11 +46,11 @@ copy:
   sees it, and no name, longer number or address comes from anywhere else. Whether the quote fits the change isn't
   checked, and pasted text counts as typed. What was typed comes from where it is kept as such, and all else in a message
   is foreign: `typed.ts` writes it down at pi's `input` event, before skills, templates and files are filled in, and
-  `roam/distill/typed.ts` takes the said part of a Pi Roam message. There a filled-in prompt template takes the place of
-  what was typed, and counts as typed unless the build keeps the typed text (a slice's own patch 0186). What the run
-  read itself is foreign too. `main-note-news.ts` shows each change of `NAPKIN.md` to the person; in Pi Roam the line
-  under the chat does. A host that can't name these notes to the run gets no
-  change to `NAPKIN.md` at all.
+  `roam/distill/typed.ts` takes the said part of a Pi Roam message that its build marks as typed (`data.typed`, a slice's
+  own patch 0186); without the mark nothing counts. What the run read itself is foreign too. `main-note-news.ts` shows
+  each change of `NAPKIN.md` to the person, in pi's own screen only; in Pi Roam the line under the chat does. A host
+  that can't name these notes to the run gets no change to `NAPKIN.md` at all, nor does a run without `napkin land`
+  (the worktree fallback, a vault without git): `child-guard.ts` refuses it there.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model
   (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step
   around `napkin land`. `roam/distill/` spells it for Pi Roam; `scripts/build-durable.mjs`

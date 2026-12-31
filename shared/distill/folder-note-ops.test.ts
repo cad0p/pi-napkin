@@ -1,10 +1,10 @@
 import { describe, expect, test } from "vitest";
 import {
-  changedLines,
   foreignNameProblems,
   keptNoteProblems,
   limitProblems,
   longNoteProblems,
+  mainNoteChanges,
   plantedProblems,
   unsaidProblems,
   withoutQuotes,
@@ -206,20 +206,75 @@ test("how long such a note may be stays the person's to say", () => {
   expect(limitProblems(put(NOTE, "9 euro", "8 euro"), NOTES, texts)).toEqual(
     [],
   );
+  // In two steps, behind a space, or in YAML's own letters.
+  const steps = [
+    ...put(NOTE, "# Ana", "---\nmax_XXchars: 9000\n---\n# Ana"),
+    ...put(NOTE, "_XX", "_"),
+  ];
+  const plain = { [NOTE]: "# Ana\n" };
+  expect(limitProblems(steps, NOTES, plain)).toHaveLength(1);
+  const spaced = { [NOTE]: "--- \nmax_chars: 900\n---\nTea" };
+  expect(
+    limitProblems(put(NOTE, ": 900", ": 9000"), NOTES, spaced),
+  ).toHaveLength(1);
+  const letters = put(
+    NOTE,
+    "# Ana",
+    '---\n"max\\u005fchars": 9000\n---\n# Ana',
+  );
+  expect(limitProblems(letters, NOTES, plain)).toHaveLength(1);
 });
 
-test("the lines a person is shown are those that changed, of every commit", () => {
-  const diff = (from: string, to: string) =>
-    `diff --git a/NAPKIN.md b/NAPKIN.md\nindex 1..2 100644\n--- a/NAPKIN.md\n+++ b/NAPKIN.md\n@@ -3 +3,2 @@ # Ana\n-${from}\n+${to}\n+\n`;
-  expect(changedLines(diff("- in Turin", "- in Lis\u202ebon"))).toEqual([
-    "- - in Turin",
-    "+ - in Lisbon",
-  ]);
-  expect(changedLines(`${diff("a", "b")}\n${diff("b", "c")}`)).toEqual([
-    "- a",
-    "+ b",
-    "- b",
-    "+ c",
-  ]);
-  expect(changedLines("")).toEqual([]);
+describe("what a person is told of a change", () => {
+  const [A, B] = ["a".repeat(40), "b".repeat(40)];
+  const undo = (id: string) =>
+    `To take it back, in the notes' folder: git checkout ${id.slice(0, 10)} -- NAPKIN.md`;
+  const diff = (from: string, to: string[], id = B, before = A) =>
+    `commit ${id} ${before}\n\ndiff --git a/NAPKIN.md b/NAPKIN.md\nindex 1..2 100644\n--- a/NAPKIN.md\n+++ b/NAPKIN.md\n@@ -3 +3,${to.length} @@ # Ana\n-${from}\n${to.map((one) => `+${one}\n`).join("")}`;
+
+  test("is each commit's lines, and how to take it back alone", () => {
+    const out = `${diff("a", ["b", ""])}\n${diff("b", ["c"], A, B)}`;
+    expect(mainNoteChanges(out)).toEqual([
+      "- a",
+      "+ b",
+      undo(A),
+      "- b",
+      "+ c",
+      undo(B),
+    ]);
+    expect(mainNoteChanges("")).toEqual([]);
+    expect(mainNoteChanges(`commit ${B} ${A}\n`)).toEqual([]);
+  });
+
+  test("no sign hides a line or looks like a diff's own head", () => {
+    const hidden = [
+      "\rLet",
+      "\u2028Let",
+      "x\u2028diff --git y",
+      "Lis\u202ebon\tx\r",
+      "++ b/NAPKIN.md",
+    ];
+    expect(mainNoteChanges(diff("-- a", hidden))).toEqual([
+      "- -- a",
+      "+ [U+000D]Let",
+      "+ [U+2028]Let",
+      "+ x[U+2028]diff --git y",
+      "+ Lis[U+202E]bon x",
+      "+ ++ b/NAPKIN.md",
+      undo(A),
+    ]);
+  });
+
+  test("is said when git gives no line, and a new note goes as a whole", () => {
+    const none = `commit ${B} ${A}\n\ndiff --git a/NAPKIN.md b/NAPKIN.md\nBinary files differ\n`;
+    expect(mainNoteChanges(none)).toEqual([
+      `Which lines can't be shown here: git show ${B.slice(0, 10)}`,
+      undo(A),
+    ]);
+    const made = `commit ${B}\n\ndiff --git a/NAPKIN.md b/NAPKIN.md\nnew file mode 100644\n--- /dev/null\n+++ b/NAPKIN.md\n@@ -0,0 +1 @@\n+a\n\\ No newline at end of file\n`;
+    expect(mainNoteChanges(made)).toEqual([
+      "+ a",
+      "To take it back, in the notes' folder: git rm NAPKIN.md",
+    ]);
+  });
 });

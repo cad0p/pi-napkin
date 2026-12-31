@@ -18,9 +18,10 @@ import {
 } from "../extensions/steering/note-rules.ts";
 import { chatName } from "../shared/distill/chat-name.ts";
 import {
-  changedLines,
+  CHANGES_ASKED,
   type KeptPaths,
   keptNoteProblems,
+  mainNoteChanges,
   withoutQuotes,
   writesKeptNote,
 } from "../shared/distill/folder-note-ops.ts";
@@ -1180,31 +1181,30 @@ export function distillExtension(app: App) {
               )
             : [];
         // The commit holds this run's changes alone: what else changed in the vault has one of its own.
-        const main =
+        const shown =
           env !== undefined &&
           got.outcome === "landed" &&
-          root !== "" &&
           writesKeptNote(changes, [MAIN_NOTE])
-            ? changedLines(
-                (
-                  await run(
-                    env,
-                    [
-                      "git",
-                      "-C",
-                      root,
-                      "show",
-                      "--format=",
-                      "-U0",
-                      String(got.sha ?? ""),
-                      "--",
-                      `:(glob)**/${MAIN_NOTE}`,
-                    ],
-                    context,
-                  )
-                ).out,
+            ? await run(
+                env,
+                [
+                  "git",
+                  ...(root === "" ? [] : ["-C", root]),
+                  "show",
+                  ...CHANGES_ASKED,
+                  String(got.sha ?? ""),
+                  "--",
+                  `:(glob)**/${MAIN_NOTE}`,
+                ],
+                context,
               )
-            : [];
+            : undefined;
+        const main =
+          shown === undefined
+            ? []
+            : shown.code === 0
+              ? mainNoteChanges(shown.out)
+              : [`Which lines can't be shown here: git show ${got.sha ?? ""}`];
         const chat = await runtime.conversation(id, context);
         const kept: Kept | undefined = await runtime.snapshot(
           KeptDoc,
