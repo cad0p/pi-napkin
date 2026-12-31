@@ -37,11 +37,20 @@ copy:
   `{{#chat}}…{{/chat}}` hold only what a host cannot share (the CLI's child runs
   napkin and lands its own ops; a chat's copy reads through `kb_*` and answers with
   them). `shared/distill/prompt.test.ts` pins the CLI's text byte for byte.
-- `shared/distill/` holds the boundary sentence, the paragraph about the folder's own note and the ops format.
-- `shared/distill/folder-note-ops.ts` refuses a line for a folder's note that repeats six words in a row from a tool's
-  output, another agent or a guest, when the owner of the notes never wrote them. A paraphrase gets through, and so
-  does a script without spaces, such as Chinese; other notes aren't looked at. It refuses every change of a note
-  that is already over its limit.
+- `shared/distill/` holds the boundary sentence, the paragraphs about `NAPKIN.md` and the folder's own note, and the ops format.
+- `shared/distill/folder-note-ops.ts` refuses a line for `NAPKIN.md` or a folder's note that repeats six words in a row from
+  a tool's output, another agent or a guest, when the owner of the notes never wrote them. A paraphrase gets through, and
+  so does a script without spaces, such as Chinese; other notes aren't looked at. It refuses every change of a note
+  that is already over its limit, and every change of the limit. For `NAPKIN.md` it asks for more: the op quotes the
+  person's words it rests on in a field `said`, which is looked up in what they typed and taken out before `napkin land`
+  sees it, and no name, longer number or address comes from anywhere else. Whether the quote fits the change isn't
+  checked, and pasted text counts as typed. What was typed comes from where it is kept as such, and all else in a message
+  is foreign: `typed.ts` writes it down at pi's `input` event, before skills, templates and files are filled in, and
+  `roam/distill/typed.ts` takes the said part of a Pi Roam message that its build marks as typed (`data.typed`, a slice's
+  own patch 0186); without the mark nothing counts. What the run read itself is foreign too. `main-note-news.ts` shows
+  each change of `NAPKIN.md` to the person, in pi's own screen only; in Pi Roam the line under the chat does. A host
+  that can't name these notes to the run gets no change to `NAPKIN.md` at all, nor does a run without `napkin land`
+  (the worktree fallback, a vault without git): `child-guard.ts` refuses it there.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model
   (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step
   around `napkin land`. `roam/distill/` spells it for Pi Roam; `scripts/build-durable.mjs`

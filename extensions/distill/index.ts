@@ -60,6 +60,7 @@ import {
   surfaceDistillFailureLedger,
   surfaceHealthFindings,
 } from "./health-notify";
+import { showMainNote, tellMainNote } from "./main-note-news";
 import { resolveDistillPipeline } from "./ops-run";
 import {
   type ClaimSourceEntry,
@@ -77,6 +78,7 @@ import {
 import { getSessionTouchedFiles } from "./session-touched-files";
 import { maybeInjectNapkinSetupNotice } from "./setup-notice";
 import { shouldDistillOnShutdown } from "./should-distill-on-shutdown";
+import { keepTyped } from "./typed";
 import {
   askVaultTrust,
   trustPlace,
@@ -748,6 +750,8 @@ export default function (pi: ExtensionAPI) {
   // from `session_start` (NAPKIN_DISTILL_NO_RECURSE), so a hook wired
   // there would never run. The handler is a no-op unless the flag is set.
   registerDistillChildGuard(pi);
+  keepTyped(pi);
+  showMainNote(pi);
 
   let intervalHandle: ReturnType<typeof setInterval> | null = null;
   let countdownHandle: ReturnType<typeof setInterval> | null = null;
@@ -1117,6 +1121,7 @@ export default function (pi: ExtensionAPI) {
         ctx,
         resolveDistillErrorDir(vaultContentPath),
       );
+      tellMainNote(pi, ctx.mode, vaultContentPath);
     } catch {
       // Failure surfacing is advisory; never block session_start on it.
     }
@@ -1552,7 +1557,7 @@ export default function (pi: ExtensionAPI) {
    */
   type RunCtx = Pick<
     ExtensionContext,
-    "sessionManager" | "hasUI" | "ui" | "cwd"
+    "sessionManager" | "hasUI" | "ui" | "cwd" | "mode"
   > &
     Partial<Pick<ExtensionContext, "isProjectTrusted">>;
 
@@ -2472,11 +2477,9 @@ export default function (pi: ExtensionAPI) {
           }
         },
         onComplete: (rctx) => {
-          postOverlapNoticeOnCompletion(
-            rctx,
-            vaultContentPath,
-            readRunState(stateFilePath)?.startSha,
-          );
+          const startSha = readRunState(stateFilePath)?.startSha;
+          postOverlapNoticeOnCompletion(rctx, vaultContentPath, startSha);
+          tellMainNote(pi, rctx.mode, vaultContentPath, startSha);
         },
         checkFailure: () => findDistillErrorLogForBranch(errorDir, branchShort),
         checkOutcome: () => findDistillOutcomeForBranch(errorDir, branchShort),

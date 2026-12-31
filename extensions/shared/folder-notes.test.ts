@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { notePaths, ownNote, readNotes } from "./folder-notes";
+import { keptNotes, notePaths, readNotes } from "./folder-notes";
 
 let top: string;
 beforeEach(() => {
@@ -53,26 +53,38 @@ test("an agent that runs as another user reads the notes of the person's folders
   expect(read()).toEqual([{ path: "work.md", text: "the project's" }]);
 });
 
-test("a distill keeps the note of the chat's own folder, and of no other", () => {
+test("a distill keeps NAPKIN.md and the note of the chat's own folder, and no other", () => {
   put("work/shop/x");
   put(".config/app/x");
   put("vault/work.md", "on the way");
   vi.stubEnv("NAPKIN_PERSON_HOME", top);
   const vault = path.join(top, "vault");
-  const own = (dir: string) => ownNote(path.join(top, dir), vault);
-  expect(own("work/shop")).toEqual({
+  const kept = (dir: string) => keptNotes(path.join(top, dir), vault);
+  const main = { path: "NAPKIN.md", exists: false };
+  expect(kept("work/shop")).toEqual({
     vault,
-    path: "work/shop.md",
-    exists: false,
+    notes: [main, { path: "work/shop.md", exists: false }],
     long: [],
+    texts: {},
   });
+  const text = "---\nmax_chars: 900\n---\nAna\n";
+  put("vault/NAPKIN.md", text);
+  // Whole files, and only of those it keeps: work.md is on the way.
+  expect(kept("work/shop").texts).toEqual({ "NAPKIN.md": text });
   put("vault/work.md", "x".repeat(1201));
-  expect(own("work/shop")?.long).toEqual(["work.md"]);
+  put("vault/NAPKIN.md", "x".repeat(1201));
+  expect(kept("work/shop")).toMatchObject({
+    long: ["NAPKIN.md", "work.md"],
+    texts: {},
+  });
   put("vault/work/shop.md", "the shop");
-  expect(own("work/shop")?.exists).toBe(true);
+  expect(kept("work/shop").notes.map((note) => note.exists)).toEqual([
+    true,
+    true,
+  ]);
   for (const none of ["", "vault", ".config/app", "work/agents"])
-    expect(own(none), none).toBeUndefined();
-  expect(ownNote("/", vault)).toBeUndefined();
+    expect(kept(none).notes, none).toHaveLength(1);
+  expect(keptNotes("/", vault).notes).toHaveLength(1);
 });
 
 test("reads those that say something, without frontmatter, cut at the limit", () => {

@@ -269,13 +269,19 @@ import type {
 } from "unbash";
 import { parse } from "unbash";
 import {
-  longNoteProblems,
-  plantedProblems,
-  writesFolderNote,
+  keptNoteProblems,
+  withoutQuotes,
+  writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
-import { ownNote } from "../shared/folder-notes.ts";
+import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
+import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
-import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
+import {
+  isAgentFile,
+  MAIN_NOTE,
+  TITLE_REASON,
+  titleHoldsSecret,
+} from "../steering/note-rules.ts";
 
 /**
  * Reason attached to every refusal. Kept as one sentence because pi shows
@@ -1009,6 +1015,14 @@ function isNapkinDistillPath(canonical: string, root: string): boolean {
 }
 
 /**
+ * NAPKIN.md, AGENTS.md and CLAUDE.md in the pipelines without `napkin land`: nothing there checks whose words a change
+ * rests on, or shows it to the person.
+ */
+function agentFileReason(name: string): string {
+  return name + " gives agents their orders, and this run doesn't change it";
+}
+
+/**
  * S2: may the child write `raw`? Returns the refusal rule, or undefined
  * when the target is inside W and not in an excluded corner.
  */
@@ -1043,6 +1057,12 @@ function writablePathReason(
   }
   if (isNapkinDistillPath(canonical, root)) {
     return raw + " is inside .napkin/distill, which holds the napkin shim";
+  }
+  if (
+    context.mode === "worktree" &&
+    [raw, canonical].some((one) => isAgentFile(one))
+  ) {
+    return agentFileReason(raw);
   }
   return undefined;
 }
@@ -1664,6 +1684,17 @@ function napkinReason(
       subcommand +
       "` writes the vault, and no writable tree was named for this run"
     );
+  }
+  // By name, with or without ".md", also as `--file=NAPKIN`.
+  const agentFile = argv.find((arg) =>
+    /(?:^|[/=])(?:AGENTS|CLAUDE|NAPKIN)(?:\.md)?\/*$/i.test(arg.trim()),
+  );
+  if (
+    context.mode === "worktree" &&
+    agentFile !== undefined &&
+    !NAPKIN_READ_SUBCOMMANDS.has(subcommand)
+  ) {
+    return agentFileReason(agentFile);
   }
   const verbs = NAPKIN_READ_VERBS[subcommand];
   if (verbs !== undefined) {
@@ -2387,12 +2418,14 @@ export function appendDistillChildRefusal(
 }
 
 /**
- * What the ops file this call leaves behind may not do to the note of the
- * folder the chat worked in (shared/distill/folder-note-ops.ts). Of the
- * child's own calls only read and grep count as foreign: napkin quotes the ops
- * in its answers. [] when it is no ops file.
+ * What the ops file this call leaves behind may not do to NAPKIN.md and the
+ * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). [] when
+ * it is no ops file. Only what typed.ts kept is the person's: a message can hold a
+ * file, a skill or a template too, so each one counts as foreign, and a chat from
+ * before that has no word of theirs. What the child read itself is foreign as well,
+ * but not the answers of napkin land, which quote the ops.
  */
-function folderNoteProblems(
+function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
@@ -2405,7 +2438,7 @@ function folderNoteProblems(
     content?: unknown;
     edits?: { oldText: string; newText: string }[];
   };
-  let ops: unknown;
+  let doc: { ops?: unknown };
   try {
     const content =
       event.toolName === "write"
@@ -2414,20 +2447,33 @@ function folderNoteProblems(
             resolveToCwdLikePi(String(input.path), ctx.cwd),
             input.edits ?? [],
           );
-    ops = JSON.parse(String(content)).ops;
+    doc = JSON.parse(String(content));
   } catch {
     // No JSON, or an edit that fails by itself: napkin land refuses such a file.
     return [];
   }
-  const note = ownNote(ctx.cwd, fence.vaultRoot);
-  if (note === undefined || !writesFolderNote(ops, note.path)) return [];
+  const { notes, long, texts } = keptNotes(ctx.cwd, fence.vaultRoot);
+  const kept = { notes: notes.map(({ path }) => path), long, texts };
+  const ops = doc?.ops;
+  // The file on disk has no quotes any more, so a change to it can't be checked.
+  if (event.toolName === "edit" && writesKeptNote(ops, [MAIN_NOTE]))
+    return [
+      `with a change to ${MAIN_NOTE} in it, write the whole ops file again with the write tool, "said" included`,
+    ];
+  if (!writesKeptNote(ops, kept.notes)) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(
     (one) => one.type === "message" && one.message.role === "user",
   );
   const said: string[] = [];
   const foreign: string[] = [];
+  const lands = new Set<string>();
   entries.forEach((entry, at) => {
+    if (entry.type === "custom") {
+      if (entry.customType === NAPKIN_TYPED_CUSTOM_TYPE)
+        said.push(String((entry.data as { text?: unknown } | undefined)?.text));
+      return;
+    }
     if (entry.type === "custom_message") {
       // A rewind's message is the agent's own summary, which holds the person's words too.
       if (!entry.customType.startsWith("navigate-tree-"))
@@ -2436,29 +2482,30 @@ function folderNoteProblems(
     }
     if (entry.type !== "message") return;
     const one = entry.message;
-    if (one.role === "user" && at < prompt) {
-      const text = textIn(one.content);
-      // Another agent's message, and a file given with pi @file, come in a frame of their own.
-      if (/^\s*<cross-session-message\b/.test(text)) foreign.push(text);
-      else {
-        said.push(text.replace(FILE_FRAME, "\n"));
-        foreign.push(...(text.match(FILE_FRAME) ?? []));
-      }
+    if (one.role === "assistant" && at > prompt) {
+      for (const part of one.content)
+        if (
+          part.type === "toolCall" &&
+          /\bland --ops\b/.test(JSON.stringify(part.arguments))
+        )
+          lands.add(part.id);
     } else if (one.role === "bashExecution") foreign.push(one.output);
     else if (
-      one.role === "toolResult" &&
-      (at < prompt || one.toolName === "read" || one.toolName === "grep")
+      (one.role === "user" && at < prompt) ||
+      (one.role === "toolResult" && !lands.has(one.toolCallId))
     )
       foreign.push(textIn(one.content));
   });
-  return [
-    ...longNoteProblems(ops, note.long),
-    ...plantedProblems(ops, note.path, said, foreign),
-  ];
+  const problems = keptNoteProblems(ops, kept, said, foreign);
+  // napkin land doesn't know the quotes: they have done their work here.
+  if (problems.length === 0 && event.toolName === "write" && Array.isArray(ops))
+    input.content = JSON.stringify(
+      { ...doc, ops: withoutQuotes(ops) },
+      null,
+      1,
+    );
+  return problems;
 }
-
-/** Up to the last end tag, since a file may hold one; without any, all the rest. */
-const FILE_FRAME = /<file name=[\s\S]*<\/file>|<file name=[\s\S]*/g;
 
 const textIn = (
   content: string | readonly { type: string; text?: string }[],
@@ -2486,7 +2533,7 @@ export function registerDistillChildGuard(
       snapshot.fence,
     );
     if (decision.rule === undefined) {
-      const problems = folderNoteProblems(event, ctx, snapshot.fence);
+      const problems = keptProblems(event, ctx, snapshot.fence);
       if (problems.length === 0) return undefined;
       const rule = problems.join("; ");
       appendDistillChildRefusal(snapshot.errorDir, {

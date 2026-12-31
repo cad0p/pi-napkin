@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseAnswer, parseResolved } from "./ops";
 import {
-  describeFolderNote,
+  describeKeptNotes,
   describePreviousBoundary,
   fill,
   paragraph,
@@ -20,7 +20,7 @@ describe("one distill prompt for every host", () => {
     const text = promptFor(template, "cli");
     // Change this on purpose only: it is what the CLI's distill is told.
     expect(createHash("sha256").update(text).digest("hex")).toBe(
-      "7c97be5f12ce0d01ebcdedc808f5d7bf7f15ae49f4a4d0392c89c2e4839434f6",
+      "75f0aedd23fb8c8822d29c96525582db1439460e4d8276a141d409aeba69f44b",
     );
   });
 
@@ -34,7 +34,7 @@ describe("one distill prompt for every host", () => {
       "{{vaultPath}}",
       "{{previousBoundary}}",
       "{{tools}}",
-      "{{folderNote}}",
+      "{{keptNotes}}",
     ])
       expect(text).toContain(slot);
   });
@@ -55,19 +55,21 @@ describe("one distill prompt for every host", () => {
   });
 });
 
-it("names the folder's note, and leaves no gap without one", () => {
-  const told = (note?: { path: string; exists: boolean; long?: string[] }) =>
-    fill(template, [paragraph("{{folderNote}}", describeFolderNote(note))]);
-  expect(told({ path: "work/shop.md", exists: false })).toContain(
-    "Otherwise make none.",
-  );
-  expect(told({ path: "work/shop.md", exists: true })).toContain(
-    "Read it first.",
-  );
-  const long = told({ path: "a.md", exists: true, long: ["a.md"] });
+it("names the notes chats start with, and leaves no gap without them", () => {
+  const told = (kept?: Parameters<typeof describeKeptNotes>[0]) =>
+    fill(template, [paragraph("{{keptNotes}}", describeKeptNotes(kept))]);
+  const main = { path: "NAPKIN.md", exists: true };
+  const shop = { path: "work/shop.md", exists: false };
+  const both = told({ notes: [main, shop], long: [] });
+  expect(both).toContain("Every new chat of this person starts with");
+  expect(both).toContain("Otherwise make none.");
+  const long = told({ notes: [main, shop], long: ["NAPKIN.md"] });
   expect(long).toContain("so leave it as it is: no op on it.");
-  expect(long).not.toContain("what matters least");
-  expect(told()).not.toMatch(/folderNote|\n\n\n/);
+  expect(long).toContain("1,200 characters");
+  const only = told({ notes: [main], long: ["NAPKIN.md"] });
+  expect(only).not.toContain("1,200 characters");
+  for (const text of [both, long, only, told()])
+    expect(text).not.toMatch(/keptNotes|\n\n\n/);
 });
 
 it("puts a value in as it is, also one that holds replaceAll's own signs", () => {

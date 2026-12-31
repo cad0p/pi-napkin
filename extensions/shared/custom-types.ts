@@ -30,6 +30,12 @@ export const DISTILL_OVERLAP_CUSTOM_TYPE = "napkin-distill-overlap";
 /** CustomMessage: the missing-napkin setup notice. */
 export const NAPKIN_SETUP_NOTICE_CUSTOM_TYPE = "napkin-distill-setup";
 
+/** Hidden CustomEntry: what the person typed, before pi put a skill or a prompt template into it. */
+export const NAPKIN_TYPED_CUSTOM_TYPE = "napkin-typed";
+
+/** CustomEntry the person sees and no model: which lines of NAPKIN.md a distill changed. */
+export const NAPKIN_MAIN_CHANGED_CUSTOM_TYPE = "napkin-main-changed";
+
 /**
  * The set the distill skip rule treats as "not new content". Every type above
  * is written by this package and none of them carries conversation.
@@ -41,4 +47,6 @@ export const NAPKIN_OWN_CUSTOM_TYPES: ReadonlySet<string> = new Set([
   DISTILL_SESSION_STATE_CUSTOM_TYPE,
   DISTILL_OVERLAP_CUSTOM_TYPE,
   NAPKIN_SETUP_NOTICE_CUSTOM_TYPE,
+  NAPKIN_TYPED_CUSTOM_TYPE,
+  NAPKIN_MAIN_CHANGED_CUSTOM_TYPE,
 ]);

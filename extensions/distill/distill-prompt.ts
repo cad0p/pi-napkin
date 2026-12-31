@@ -27,13 +27,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  describeFolderNote,
+  describeKeptNotes,
   describePreviousBoundary,
   fill,
   type PreviousDistill,
   paragraph,
   promptFor,
 } from "../../shared/distill/prompt.ts";
+import type { KeptNotes } from "../shared/folder-notes.ts";
 
 export {
   BOUNDARY_ANCHOR_MAX_CHARS,
@@ -246,13 +247,13 @@ export interface DistillOpsPromptInputs {
    * context, so the id alone names a point the model cannot locate.
    */
   previous?: PreviousDistill;
-  /** The note of the folder the session worked in (ownNote), when it has one to keep. */
-  folderNote?: { path: string; exists: boolean };
+  /** The notes a chat starts with that the run keeps (extensions/shared/folder-notes.ts). */
+  kept?: KeptNotes;
 }
 
 const REQUIRED_OPS_PLACEHOLDERS = [
   "{{vaultPath}}",
-  "{{folderNote}}",
+  "{{keptNotes}}",
   "{{throughEntryId}}",
   "{{previousBoundary}}",
   "{{scratchPath}}",
@@ -303,7 +304,7 @@ export function buildDistillOpsPromptFromFile(
   // placeholder, so substituting it before the rest cannot re-expand.
   const substitutions: Array<readonly [string, string]> = [
     ["{{previousBoundary}}", describePreviousBoundary(inputs.previous)],
-    paragraph("{{folderNote}}", describeFolderNote(inputs.folderNote)),
+    paragraph("{{keptNotes}}", describeKeptNotes(inputs.kept)),
     ["{{scratchPath}}", inputs.scratchPath],
     ["{{vaultPath}}", inputs.vaultPath],
     ["{{runId}}", inputs.runId],

@@ -2057,6 +2057,30 @@ describe("mode selection is data: scratch wins, nothing fails closed", () => {
     expect(blockReason("napkin read open-source/a.md", fence)).toBeUndefined();
   });
 
+  test("without napkin land nothing changes what gives agents their orders", () => {
+    const { worktree, fence } = realRoots();
+    for (const command of [
+      "napkin append NAPKIN.md --content x",
+      "napkin append --file=NAPKIN --content x",
+      "napkin create --name NAPKIN --content x",
+      "napkin move a.md work/AGENTS.md",
+      `echo x >> ${worktree}/NAPKIN.md`,
+      `cp ${worktree}/a.md ${worktree}/napkin.md`,
+      `git -C ${worktree} checkout -- NAPKIN.md`,
+    ])
+      expect(blockReason(command, fence), command).toContain(
+        "gives agents their orders",
+      );
+    for (const command of [
+      "napkin read NAPKIN.md",
+      "napkin append a.md --content x",
+      `cat ${worktree}/NAPKIN.md`,
+      `echo x > ${worktree}/a.md`,
+      `git -C ${worktree} add -A -- .`,
+    ])
+      expect(blockReason(command, fence), command).toBeUndefined();
+  });
+
   test("a defined scratch value means ops mode, empty included", () => {
     const fence = resolveDistillChildFence({
       [DISTILL_CHILD_SCRATCH_ENV]: "",

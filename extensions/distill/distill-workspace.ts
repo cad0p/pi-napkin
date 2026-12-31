@@ -801,7 +801,7 @@ export function readSessionId(sessionFile: string): string | undefined {
  * Without this, tests that manipulate PATH (e.g. to shim `git`) would
  * silently exec the real git. Matches the same fix in `auto-setup.ts`.
  */
-function runGit(
+export function runGit(
   cwd: string,
   args: string[],
 ): { status: number | null; stdout: string; stderr: string } {

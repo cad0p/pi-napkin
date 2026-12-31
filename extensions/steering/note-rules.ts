@@ -78,6 +78,12 @@ export function secretsIn(text: string): string[] {
 export const isAgentFile = (path: string): boolean =>
   /(?:^|\/)(?:AGENTS|CLAUDE|NAPKIN)\.md$/i.test(path);
 
+/**
+ * The one of them a distill keeps, under shared/distill/folder-note-ops.ts: the vault's own. Only spelled like this: by
+ * this name napkin knows its limit.
+ */
+export const MAIN_NOTE = "NAPKIN.md";
+
 /** Where text holds a password or a key that before did not, by line, and what to write there; never the value. */
 export function secretProblem(text: string, before = ""): string | undefined {
   const fresh = secretsIn(text).filter((value) => !before.includes(value));
@@ -126,7 +132,9 @@ export function opsProblems(doc: unknown): string[] {
       .map((text) => secretProblem(text, String(old ?? "")))
       .find((one) => one !== undefined);
     return [
-      ...(isAgentFile(String(written.path ?? "")) ? [AGENT_FILE_REASON] : []),
+      ...(written.path !== MAIN_NOTE && isAgentFile(String(written.path ?? ""))
+        ? [AGENT_FILE_REASON]
+        : []),
       ...(secret === undefined ? [] : [secret]),
       ...(isLaterDay(written) ? [LATER_DAY_REASON] : []),
       ...(op?.op === "create" && nameHoldsSecret(String(written.path ?? ""))

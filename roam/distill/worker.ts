@@ -28,6 +28,7 @@ import { beganBy } from "./began.ts";
 import { DistillControl, NotesKind } from "./contract.ts";
 import { distill } from "./distill.js";
 import { distillPlugin } from "./plugin.ts";
+import { typed } from "./typed.ts";
 
 const env = (name: string): string => process.env[name] ?? "";
 
@@ -172,6 +173,7 @@ export default defineFacet((host, worker) => {
       ],
       quietMs: Number(env("PC_NOTES_QUIET_MS")) || undefined,
       person: (entry: any) => entry?.data?.author?.kind === "person",
+      typed,
       others: notTheirs,
       chat: () => {
         const here = harness.value?.objects?.here as
