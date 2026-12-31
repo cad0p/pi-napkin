@@ -20,8 +20,13 @@
 // Without it a copy's first request began with the person's words where the chat's began with the notes, and the provider
 // read the whole prompt again (roam-memory-c, the reader of #6638).
 //
+// AFTER A REWIND the chat gets what has changed in the vault since what it still shows, right behind the rewind's summary
+// (rewound). Nothing in front of the summary is touched, so the provider's cache still fits it.
+//
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-context.mjs), and the half has no node_modules to import from.
+import { isOurs, refresh } from "../extensions/shared/context-refresh.ts";
+
 type Any = any;
 
 /** What an app brings: everything the two harnesses do not spell the same. */
@@ -41,6 +46,11 @@ export type App = {
     change: (tx: Any) => Promise<unknown>,
     context: Any,
   ): Promise<unknown> | undefined;
+  /** A chat from outside its tasks, and the environment its tools run in; an app whose chats never go back leaves it out. */
+  chat?(
+    id: unknown,
+    context: Any,
+  ): Promise<{ readonly env: Any; readonly conversation: Any } | undefined>;
   log(message: string): void;
   /** Said instead of ELSEWHERE_LINE; such a chat's requests then go without the sentence, and that is no failure. */
   readonly elsewhere?: string;
@@ -69,7 +79,7 @@ const FOLD_TRIES = 5;
 const PROMPT_S = 10;
 /** The hooks around a request belong to this task of pi-durable. */
 const GENERATION = "pi.generation";
-/** The first request waits so much longer for the overview: what the CLI's rewind waits for it (REWIND_OVERVIEW_MS). */
+/** The first request, and a rewind, wait so much longer for the overview: what the CLI's rewind waits for it (REWIND_OVERVIEW_MS). */
 const OVERVIEW_WAIT_MS = 2000;
 /** So many chats' first messages are kept until the chat holds them in front of its first words. */
 const FIRST_KEPT = 500;
@@ -622,12 +632,105 @@ export function contextExtension(app: App) {
     } while (cursor !== undefined);
     return taken;
   };
+  /** The chats whose overview is still being built after a rewind, with this package's texts each shows now. */
+  const building = new Map<string, readonly string[]>();
+  /**
+   * What a rewound chat has to be told: the vault's changes since `shown`, the texts it still has. Undefined when there are
+   * none. An overview that takes longer comes when the chat is idle, as in the CLI after the turn; an app that stops
+   * before that loses it, and the next rewind brings it.
+   */
+  const rewound = async (
+    id: unknown,
+    shown: readonly string[],
+    context: Any,
+  ): Promise<string | undefined> => {
+    const key = String(id);
+    const chat = await app.chat?.(id, context);
+    if (chat === undefined) return undefined;
+    const call = async (op: Op, seconds: number) => {
+      const got = await ask(
+        chat.env,
+        app.command(),
+        { op },
+        seconds,
+        context,
+        app.elsewhere,
+      );
+      const older = op === "notes" && got.notes === undefined;
+      const why =
+        got.error ??
+        (older && got.messages?.length
+          ? "the context tool is older than this plugin, so changed notes aren't told"
+          : undefined);
+      if (why !== undefined)
+        app.log(op + " of chat " + key + " after a rewind: " + why);
+      return got;
+    };
+    // In the first run the texts stand in front of the person's words, and in no entry yet.
+    const given = first.get(key)?.given;
+    const had = [
+      ...[...(given?.notes ?? []), ...(given?.message ?? [])].map(
+        (one) => one.content as string,
+      ),
+      ...shown,
+    ].filter(isOurs);
+    const read = () => call("notes", PROMPT_S);
+    const reading = read();
+    const news = (
+      texts: readonly string[],
+      { notes }: Awaited<typeof reading>,
+      overview?: string,
+    ) => {
+      // No vault, or no answer.
+      if (notes === undefined) return undefined;
+      const now = texts.map((text) => ({ id: key, text }));
+      return refresh(now, notes, overview, false).add;
+    };
+    let overview: string | undefined;
+    if (!building.has(key)) {
+      building.set(key, had);
+      let late = false;
+      const build = call("message", OVERVIEW_S)
+        .then(async ({ messages }) => {
+          overview = messages?.[0];
+          if (!late || overview === undefined) return;
+          await chat.conversation.waitForIdle(context);
+          // The notes too can have changed since.
+          const notes = await read();
+          const content = news(building.get(key) ?? had, notes, overview);
+          if (content === undefined) return;
+          await chat.conversation.submit(
+            {
+              type: "write",
+              entry: {
+                kind: app.name + ":overview",
+                data: { op: "changes" },
+                model: [{ role: "user", content, timestamp: Date.now() }],
+              },
+            },
+            context,
+          );
+        })
+        .catch((error: unknown) =>
+          app.log("overview of chat " + key + ": " + String(error)),
+        )
+        .finally(() => building.delete(key));
+      await within(build, OVERVIEW_WAIT_MS, context);
+      late = true;
+    }
+    const notes = await reading;
+    const add = news(had, notes, overview);
+    if (building.has(key))
+      building.set(key, add === undefined ? had : [...had, add]);
+    return add;
+  };
   const sentences = new Map<string, string>();
 
   return {
     name: app.name,
     bring,
     start,
+    rewound,
     tasks: [Bring],
     hooks: [
       {

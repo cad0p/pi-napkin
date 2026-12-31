@@ -785,6 +785,66 @@ it("leaves the sentence as the chat has it while there is no answer", async () =
   ).toBe("A vault.");
 });
 
+it("tells a rewound chat what has changed in the vault since what it still shows", async () => {
+  const note = (text: string) => ({ path: "NAPKIN.md", text });
+  const map = (row: string) =>
+    `<napkin-overview>\nred/\n  keywords: ${row}\n</napkin-overview>`;
+  const answers: Record<string, object> = {
+    notes: { messages: [], notes: [note("one")] },
+    message: { messages: [map("apple")] },
+  };
+  const wrote: any[] = [];
+  let slow: Promise<unknown> | undefined;
+  const { exec } = machine(answers, []);
+  const env = {
+    exec: async (command: string[], options: any) => {
+      if (command.at(-1)?.includes("message")) await slow;
+      return exec(command, options);
+    },
+  };
+  const napkin = contextExtension({
+    name: "pc.napkin",
+    command: () => ["tool"],
+    tools: declared,
+    commit: () => undefined,
+    chat: async () => ({
+      env,
+      conversation: {
+        waitForIdle: async () => {},
+        submit: async (intent: unknown) => wrote.push(intent),
+      },
+    }),
+    log: () => {},
+  });
+  const shown = [
+    "hello",
+    '<napkin-note path="NAPKIN.md">\none\n</napkin-note>',
+    map("apple"),
+  ];
+  expect(await napkin.rewound(7, shown, {})).toBeUndefined();
+  answers.notes = { messages: [], notes: [note("two")] };
+  const said = await napkin.rewound(7, shown, {});
+  expect(said).toContain("\ntwo\n");
+  expect(said).not.toContain("apple");
+  // Told already: nothing more. The overview comes after the rewind, and is written when the chat is idle.
+  let built = () => {};
+  slow = new Promise<void>((resolve) => {
+    built = resolve;
+  });
+  answers.message = { messages: [map("pear")] };
+  const all = [...shown, said ?? ""];
+  expect(await napkin.rewound(7, all, {})).toBeUndefined();
+  expect(wrote).toEqual([]);
+  // A note that changes until then is told as it is by then.
+  answers.notes = { messages: [], notes: [note("three")] };
+  built();
+  await expect.poll(() => wrote.length).toBe(1);
+  expect(wrote[0].entry.data).toEqual({ op: "changes" });
+  expect(wrote[0].entry.model[0].content).toContain("pear");
+  expect(wrote[0].entry.model[0].content).toContain("\nthree\n");
+  expect(wrote[0].entry.model[0].content).not.toContain("two");
+});
+
 it("gives the time limits in seconds, as env.exec takes them", async () => {
   const limits: number[] = [];
   const napkin = contextExtension({

@@ -1,5 +1,14 @@
 // The vault in Pi Roam: what durable/context.ts asks of an app, spelled for this one.
-import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+import {
+  type Context,
+  contribute,
+  defineFacet,
+} from "@earendil-works/pi-roam/v1";
+import {
+  type ConversationKey,
+  conversationId,
+  conversationKey,
+} from "@earendil-works/pi-roam/v1/harness";
 import {
   HarnessPlugins,
   SessionHarness,
@@ -11,6 +20,16 @@ const env = (name: string): string => process.env[name] ?? "";
 /** Where a slice looks for the vault when the chat's folder is in none, as for the distill. */
 const docs =
   env("PC_VAULT_DIR") || `${env("PC_PERSON_HOME") || env("HOME")}/docs`;
+
+/** Where pi-tree-navigator asks, by name, what the model is told after a rewind. */
+const REWOUND = Symbol.for("pi-tree-navigator.rewound");
+type Rewound = (
+  conversation: ConversationKey,
+  shown: readonly string[],
+  context: Context,
+) => Promise<string | undefined>;
+/** The name of the overview's message in the pi CLI. */
+const NAME = "napkin-context";
 
 export default defineFacet((host) => {
   contribute(host, contextPlugin.id("vault"), (self) => {
@@ -26,8 +45,33 @@ export default defineFacet((host) => {
       ],
       commit: (change, context) =>
         harness.value?.durable.commit(change as never, context),
+      chat: async (id, context) => {
+        const open = harness.value;
+        if (open === undefined) return undefined;
+        const at = await open.location(conversationKey(id as never), context);
+        const env = at && (await open.env(at, context));
+        const conversation = await open.durable.conversation(
+          id as never,
+          context,
+        );
+        return env && conversation ? { env, conversation } : undefined;
+      },
       log: (message: string) => console.log("pc.napkin: " + message),
     });
+    const door = globalThis as { [REWOUND]?: Map<string, Rewound> };
+    door[REWOUND] ??= new Map();
+    const asked = door[REWOUND];
+    const rewound: Rewound = (conversation, shown, context) =>
+      extension.rewound(conversationId(conversation), shown, context);
+    self.open(
+      async () => {
+        asked.set(NAME, rewound);
+      },
+      () => {
+        // After an update the new one may stand there already.
+        if (asked.get(NAME) === rewound) asked.delete(NAME);
+      },
+    );
     self.contribute(HarnessPlugins, [
       {
         ...extension,

@@ -7,7 +7,7 @@
  *
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
- *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes
+ *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes; "notes" has them one by one, when there is a vault
  *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} and once it is built: the overview, or {"error": "..."}; "warnings" beside it when its database failed;
  *                                                                            without a vault none, and "person": "..." when one is set that can't be opened
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
@@ -82,8 +82,9 @@ export async function answer(
     } catch {
       return { messages: [] };
     }
-    const text = renderNotes(readNotes(cwd, vault));
-    return { messages: text === "" ? [] : [text] };
+    const notes = readNotes(cwd, vault);
+    const text = renderNotes(notes);
+    return { messages: text === "" ? [] : [text], notes };
   }
   const tools: Tool[] = [];
   const handlers = new Map<string, Handler>();

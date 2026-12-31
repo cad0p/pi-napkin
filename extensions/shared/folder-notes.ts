@@ -2,20 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MAX_CHARS, noteSize } from "@cad0p/napkin/validate";
-
-/**
- * The short notes an agent gets by itself: the vault's NAPKIN.md, and the
- * note of each folder on the way to the one it works in. A folder's note
- * stands beside it: `a/b.md` describes `a/b/`.
- *
- * A vault mirrors the folders on disk, so a chat in `~/a/b` reads `a.md` and
- * `a/b.md`, as AGENTS.md files are read from the top down.
- */
-export interface FolderNote {
-  /** Vault-relative, with "/". */
-  path: string;
-  text: string;
-}
+import type { FolderNote } from "./folder-note";
 
 function real(dir: string): string {
   try {
@@ -91,9 +78,4 @@ export function readNotes(cwd: string, vaultRoot: string): FolderNote[] {
     const cut = `${[...text].slice(0, limit).join("")}\n(cut here: a note like this may have ${limit} characters)`;
     return [{ path: file, text: length > limit ? cut : text }];
   });
-}
-
-/** One note as a chat shows it. The tag is what a later version is compared by. */
-export function renderNote(note: FolderNote): string {
-  return `<napkin-note path="${note.path}">\n${note.text}\n</napkin-note>`;
 }

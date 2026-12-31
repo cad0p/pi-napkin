@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { OUTDATED, refresh, renderNotes } from "./context-refresh";
-import { renderNote } from "./folder-notes";
+import { renderNote } from "./folder-note";
 
 const overview = (...rows: [folder: string, words: string, notes: number][]) =>
   `<napkin-overview>\n${rows.map(([folder, words, notes]) => `${folder}/\n  keywords: ${words}\n  notes: ${notes}`).join("\n")}\n</napkin-overview>`;

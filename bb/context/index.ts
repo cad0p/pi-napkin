@@ -24,6 +24,7 @@ export default function factory(host: Host) {
   const {
     bring: _bring,
     start,
+    rewound: _rewound,
     ...extension
   } = napkinContext({
     name: "pc.napkin",
