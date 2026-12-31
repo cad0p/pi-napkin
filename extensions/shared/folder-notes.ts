@@ -64,6 +64,31 @@ export function notePaths(
   ];
 }
 
+/** The note of the folder a chat works in, for the distill that keeps it. */
+export interface OwnNote {
+  /** The vault it is in: its real path. */
+  vault: string;
+  /** Vault-relative, with "/". */
+  path: string;
+  exists: boolean;
+}
+
+/**
+ * The note of the chat's own folder, not of those on the way to it. None in
+ * the home folder itself or outside it, in a hidden folder, or where a name
+ * would not fit into the sentence that tells a distill about it.
+ */
+export function ownNote(cwd: string, vaultRoot: string): OwnNote | undefined {
+  const file = notePaths(cwd, vaultRoot).slice(1).at(-1);
+  if (file === undefined || /(?:^|\/)\.|[`{}\p{Cc}]/u.test(file))
+    return undefined;
+  return {
+    vault: real(vaultRoot),
+    path: file,
+    exists: fs.existsSync(path.join(vaultRoot, file)),
+  };
+}
+
 /** Those that exist and say something, each cut at its limit. */
 export function readNotes(cwd: string, vaultRoot: string): FolderNote[] {
   return notePaths(cwd, vaultRoot).flatMap((file) => {

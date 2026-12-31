@@ -268,6 +268,12 @@ import type {
   Statement,
 } from "unbash";
 import { parse } from "unbash";
+import {
+  plantedProblems,
+  writesFolderNote,
+} from "../../shared/distill/planted.ts";
+import { ownNote } from "../shared/folder-notes.ts";
+import { reconstructEdit } from "../steering/frontmatter.ts";
 import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
 
 /**
@@ -2380,6 +2386,66 @@ export function appendDistillChildRefusal(
 }
 
 /**
+ * What the ops file this call leaves behind would carry into the note of the
+ * folder the chat worked in although only a file, a web page or a command
+ * said it (shared/distill/planted.ts). Of the child's own calls only read and
+ * grep count: napkin quotes the ops in its answers. [] when it is no ops file.
+ */
+function plantedIn(
+  event: Pick<ToolCallEvent, "toolName" | "input">,
+  ctx: ExtensionContext | undefined,
+  fence: DistillChildFence,
+): string[] {
+  if (ctx?.sessionManager === undefined || fence.vaultRoot === undefined)
+    return [];
+  if (event.toolName !== "write" && event.toolName !== "edit") return [];
+  const input = event.input as {
+    path?: unknown;
+    content?: unknown;
+    edits?: { oldText: string; newText: string }[];
+  };
+  let ops: unknown;
+  try {
+    const content =
+      event.toolName === "write"
+        ? input.content
+        : reconstructEdit(
+            resolveToCwdLikePi(String(input.path), ctx.cwd),
+            input.edits ?? [],
+          );
+    ops = JSON.parse(String(content)).ops;
+  } catch {
+    // No JSON, or an edit that fails by itself: napkin land refuses such a file.
+    return [];
+  }
+  const note = ownNote(ctx.cwd, fence.vaultRoot)?.path;
+  if (note === undefined || !writesFolderNote(ops, note)) return [];
+  const messages = ctx.sessionManager
+    .getBranch()
+    .flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
+  const prompt = messages.findLastIndex((one) => one.role === "user");
+  const said: string[] = [];
+  const shown: string[] = [];
+  messages.forEach((one, at) => {
+    if (one.role === "user" && at < prompt) said.push(textIn(one.content));
+    else if (one.role === "bashExecution") shown.push(one.output);
+    else if (
+      one.role === "toolResult" &&
+      (at < prompt || one.toolName === "read" || one.toolName === "grep")
+    )
+      shown.push(textIn(one.content));
+  });
+  return plantedProblems(ops, note, said, shown);
+}
+
+const textIn = (
+  content: string | readonly { type: string; text?: string }[],
+): string =>
+  typeof content === "string"
+    ? content
+    : content.map((part) => part.text ?? "").join("\n");
+
+/**
  * Register the fence on a tool_call hook. The flag, the roots and the
  * witness dir are snapshotted ONCE here (S5): clearing `process.env`
  * later cannot unfence the child, and the parent — whose snapshot says it
@@ -2397,7 +2463,17 @@ export function registerDistillChildGuard(
       ctx ?? undefined,
       snapshot.fence,
     );
-    if (decision.rule === undefined) return undefined;
+    if (decision.rule === undefined) {
+      const planted = plantedIn(event, ctx, snapshot.fence);
+      if (planted.length === 0) return undefined;
+      const rule = planted.join("; ");
+      appendDistillChildRefusal(snapshot.errorDir, {
+        toolName: event.toolName,
+        rule,
+        subject: "the ops file",
+      });
+      return { block: true, reason: `distill child: ${rule}.` };
+    }
     appendDistillChildRefusal(snapshot.errorDir, {
       toolName: event.toolName,
       rule: decision.rule,

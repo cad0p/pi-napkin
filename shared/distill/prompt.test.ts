@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseAnswer, parseResolved } from "./ops";
-import { describePreviousBoundary, fill, promptFor } from "./prompt";
+import {
+  describeFolderNote,
+  describePreviousBoundary,
+  fill,
+  paragraph,
+  promptFor,
+} from "./prompt";
 
 const template = readFileSync(
   new URL("../../extensions/distill/distill-prompt-ops.md", import.meta.url),
@@ -14,7 +20,7 @@ describe("one distill prompt for every host", () => {
     const text = promptFor(template, "cli");
     // Change this on purpose only: it is what the CLI's distill is told.
     expect(createHash("sha256").update(text).digest("hex")).toBe(
-      "90d26bc9b524d11897df6d1ae7cf7e9ec4a0f064c7d5518fff5bbbc1e1f4db83",
+      "0870b32bcca5568d186bbffc52274f027d36b4c97358954e5c2deeddf4029117",
     );
   });
 
@@ -24,7 +30,12 @@ describe("one distill prompt for every host", () => {
     expect(text).not.toMatch(
       /--ops|--continue|ops\.json|napkin overview|\{\{(?:scratchPath|runId|runLabel|throughEntryId)\}\}/,
     );
-    for (const slot of ["{{vaultPath}}", "{{previousBoundary}}", "{{tools}}"])
+    for (const slot of [
+      "{{vaultPath}}",
+      "{{previousBoundary}}",
+      "{{tools}}",
+      "{{folderNote}}",
+    ])
       expect(text).toContain(slot);
   });
 
@@ -42,6 +53,18 @@ describe("one distill prompt for every host", () => {
     ])
       expect(shared.some((line) => line.startsWith(start))).toBe(true);
   });
+});
+
+it("names the folder's note, and leaves no gap without one", () => {
+  const told = (note?: { path: string; exists: boolean }) =>
+    fill(template, [paragraph("{{folderNote}}", describeFolderNote(note))]);
+  expect(told({ path: "work/shop.md", exists: false })).toContain(
+    "Otherwise make none.",
+  );
+  expect(told({ path: "work/shop.md", exists: true })).toContain(
+    "Read it first.",
+  );
+  expect(told()).not.toMatch(/folderNote|\n\n\n/);
 });
 
 it("puts a value in as it is, also one that holds replaceAll's own signs", () => {

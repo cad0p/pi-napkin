@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { notePaths, readNotes } from "./folder-notes";
+import { notePaths, ownNote, readNotes } from "./folder-notes";
 
 let top: string;
 beforeEach(() => {
@@ -51,6 +51,25 @@ test("an agent that runs as another user reads the notes of the person's folders
   expect(read()).toEqual([]);
   vi.stubEnv("NAPKIN_PERSON_HOME", path.join(top, "person"));
   expect(read()).toEqual([{ path: "work.md", text: "the project's" }]);
+});
+
+test("a distill keeps the note of the chat's own folder, and of no other", () => {
+  put("work/shop/x");
+  put(".config/app/x");
+  put("vault/work.md", "on the way");
+  vi.stubEnv("NAPKIN_PERSON_HOME", top);
+  const vault = path.join(top, "vault");
+  const own = (dir: string) => ownNote(path.join(top, dir), vault);
+  expect(own("work/shop")).toEqual({
+    vault,
+    path: "work/shop.md",
+    exists: false,
+  });
+  put("vault/work/shop.md", "the shop");
+  expect(own("work/shop")?.exists).toBe(true);
+  for (const none of ["", "vault", ".config/app"])
+    expect(own(none), none).toBeUndefined();
+  expect(ownNote("/", vault)).toBeUndefined();
 });
 
 test("reads those that say something, without frontmatter, cut at the limit", () => {

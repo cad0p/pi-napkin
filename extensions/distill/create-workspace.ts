@@ -42,6 +42,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { chatName } from "../../shared/distill/chat-name.ts";
+import { ownNote } from "../shared/folder-notes";
 import { ensureVaultReadyForDistill } from "./auto-setup";
 import { buildDistillOpsPrompt, buildDistillPrompt } from "./distill-prompt";
 import {
@@ -744,6 +745,7 @@ function build(stateFile: string): void {
               runLabel: req.parentSessionId
                 ? req.parentSessionId.slice(0, 8)
                 : "unknown",
+              folderNote: ownNote(req.parentCwd, req.vault),
               previous:
                 previousDistill === undefined
                   ? undefined
