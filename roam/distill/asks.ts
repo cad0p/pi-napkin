@@ -8,23 +8,26 @@ type Any = any;
 
 /** `now`: what the note says, "" for none. `to`: what it would say; the same as `now` when only that is told. */
 export type Change = {
+  /** Whose disk `vault` is on, as the chat's machine names itself. */
+  readonly machine: string;
   readonly vault: string;
   readonly run: string;
   readonly now: string;
   readonly to: string;
 };
 export type MainNoteDoor = {
-  /** pc-approvals': keeps the change and has it asked. "there": in a card another chat put up. "no": they said no to it before. */
+  /** pc-approvals': keeps the change, has it asked, and says so in the chat. "no": there is nothing to ask, as they said no to it before. */
   propose?: (
     change: Change,
     conversation: unknown,
     context: Any,
-  ) => Promise<"here" | "there" | "no">;
+  ) => Promise<"here" | "no">;
   /** Distill's: the owner said yes to question `id`, and `text` takes the place of `now`. Once for each id. */
   approved?: (
     conversation: unknown,
     yes: {
       readonly id: string;
+      readonly machine: string;
       readonly vault: string;
       readonly now: string;
       readonly text: string;

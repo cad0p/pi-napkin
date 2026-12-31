@@ -79,7 +79,7 @@ function app(note: string, waits: Waits = "here") {
             conversationId: 7,
             taskId: 3,
             now: () => 0,
-            env: async () => ({}),
+            env: async () => ({ id: "m" }),
             conversation: async () => ({}),
             commit: async (change: (tx: unknown) => unknown) => change(tx),
           },
@@ -93,7 +93,7 @@ function app(note: string, waits: Waits = "here") {
   };
   const next = () => tasks.find((one) => one.status === "pending");
   const yes = (text: string, now = note, id = "q1") =>
-    main.approved(tx, 7, { id, vault: "/v", now, text });
+    main.approved(tx, 7, { id, machine: "m", vault: "/v", now, text });
   return { here, main, tx, run, yes, tasks };
 }
 
@@ -129,13 +129,6 @@ describe("a change of NAPKIN.md is asked for", () => {
     const same = app(NOTE.replace("at 9", "at 8"));
     await propose(same);
     expect(same.here.asked).toEqual([]);
-  });
-
-  it("with one line when the card is in another chat", async () => {
-    const it = app(NOTE, "there");
-    await propose(it);
-    expect(it.here.lines).toHaveLength(1);
-    expect(it.here.lines[0].said).toContain("waits for your yes");
   });
 
   it("again later while nobody can be asked, and still nothing is written", async () => {

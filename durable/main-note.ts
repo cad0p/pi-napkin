@@ -28,17 +28,20 @@ export type Look = { readonly vault: string; readonly look: true };
 /** `id`: the question's. `text`: what the owner approved, a change of the note that says `now`. */
 export type Approved = {
   readonly id: string;
+  /** The one `vault` is on. */
+  readonly machine: string;
   readonly vault: string;
   readonly now: string;
   readonly text: string;
 };
-/** Where a change waits: in a card of this chat, in one that another chat put up, or nowhere, as they said no to it before. */
-export type Waits = "here" | "there" | "no";
+/** "here": it waits, and the app has said so in this chat. "no": nothing of it waits, as they said no to it before. */
+export type Waits = "here" | "no";
 
 export type Asks = {
   /** Asked again with the same run it comes to the same answer. Throws when nobody can be asked now. */
   propose(
     change: {
+      readonly machine: string;
       readonly vault: string;
       readonly run: string;
       readonly now: string;
@@ -83,6 +86,7 @@ const DONE = {
 } as const;
 /** After a try that failed: 1, 2, 4 and then every 30 minutes, until it is done: a change the owner said nothing about isn't dropped. */
 const againMs = (tries: number): number => Math.min(30, 2 ** tries) * 60_000;
+const idOf = (env: Any): string => String(env.id ?? "");
 const said = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -142,31 +146,22 @@ export function mainNoteTasks(host: Host) {
           const id = runtime.conversationId;
           if ("look" in task.input) {
             const run = "look-" + String(runtime.taskId);
-            await host.asks.propose({ vault, run, now, to: now }, id, context);
+            await host.asks.propose(
+              { machine: idOf(env), vault, run, now, to: now },
+              id,
+              context,
+            );
             return runtime.commit(() => DONE, context);
           }
           const { run, was, to } = task.input as Proposal;
           const wanted = bothOf(was, now, to);
-          const waits =
-            wanted === now
-              ? "no"
-              : await host.asks.propose(
-                  { vault, run, now, to: wanted },
-                  id,
-                  context,
-                );
-          const chat = await runtime.conversation(id, context);
-          return runtime.commit(async (tx: Any) => {
-            // Its own card says it already.
-            if (waits === "there")
-              await host.tell(tx, chat, runtime, "waits", {
-                said:
-                  "One more change of " +
-                  MAIN_NOTE +
-                  " waits for your yes. It is on the card in the chat that asked first, and in the Inbox.",
-              });
-            return DONE;
-          }, context);
+          if (wanted !== now)
+            await host.asks.propose(
+              { machine: idOf(env), vault, run, now, to: wanted },
+              id,
+              context,
+            );
+          return runtime.commit(() => DONE, context);
         }),
       },
       abort,
@@ -186,8 +181,17 @@ export function mainNoteTasks(host: Host) {
       initial: () => ({ phase: "write", tries: 0 }),
       phases: {
         write: trying("not saved yet", async (task, runtime, context) => {
-          const { id: question, vault, now, text } = task.input as Approved;
+          const {
+            id: question,
+            machine: where,
+            vault,
+            now,
+            text,
+          } = task.input as Approved;
           const env = await machine(runtime, context);
+          // The chat was moved to another machine since: the note is on that one, and may be only there.
+          if (idOf(env) !== where)
+            throw new Error("the chat is on another machine now");
           const id = runtime.conversationId;
           const chat = await runtime.conversation(id, context);
           const run =
