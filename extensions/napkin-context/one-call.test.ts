@@ -64,6 +64,13 @@ test("gives the notes a session starts with, and the overview by itself", async 
   expect(await answer({ op: "notes" }, vault)).toEqual({
     messages: [expect.stringContaining("fixture")],
     notes: [{ path: "NAPKIN.md", text: expect.stringContaining("fixture") }],
+    // No folder's note at the vault's root, but a distill keeps NAPKIN.md.
+    kept: {
+      vault: fs.realpathSync(vault),
+      notes: [{ path: "NAPKIN.md", exists: true }],
+      long: [],
+      main: "# Vault\n\nfixture",
+    },
   });
   expect(await answer({ op: "message" }, vault)).toEqual({
     messages: [expect.stringMatching(/^<napkin-overview>[\s\S]*notes\//)],
