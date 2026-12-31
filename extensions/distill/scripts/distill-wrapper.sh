@@ -1587,8 +1587,8 @@ if [ "$PIPELINE" = "ops" ]; then
       cat <<'SHIM'
 own() {
   case "$1" in
-    --ops) [ "$2" = "$ops" ] ;;
-    --scratch) [ "$2" = "$scratch" ] ;;
+    --ops) [ "$2" = "$ops" ] || [ "$2" -ef "$ops" ] ;;
+    --scratch) [ "$2" -ef "$scratch" ] ;;
     --vault) [ "$2" -ef "$vault" ] ;;
   esac && return
   printf 'napkin: %s %s is not this distill run'"'"'s own\n' "$1" "$2" >&2

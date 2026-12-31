@@ -1378,8 +1378,16 @@ describe("ops mode — the r3 child's writable surface", () => {
       `napkin land ${ops} --ops=${VAULT}/ops.json --run r1`,
       `./napkin land ${ops} --run r1`,
       `${VAULT}/napkin overview`,
+      "napkin vault <<E\n${a[$(echo x >> NAPKIN.md)]}\nE",
+      "napkin vault <<-'E'\nx\nE",
+      "napkin vault <<< x",
     ])
       expect(opsBlockReason(command), command).toBeDefined();
+    for (const body of ["${a[$(gh pr comment 1)]}", "`gh pr comment 1`"]) {
+      expect(blockReason(`cat <<E\n${body}\nE`), body).toBeDefined();
+      expect(blockReason(`cat <<< "${body}"`), body).toBeDefined();
+      expect(blockReason(`cat <<'E'\n${body}\nE`), body).toBeUndefined();
+    }
     for (const command of [
       `napkin land ${ops} --run r1 --summary "what [now]? 2*2"`,
       "napkin search 'wh?t' && napkin search wh\\?t",

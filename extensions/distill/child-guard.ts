@@ -59,7 +59,8 @@
  * refused) and every command in it is judged by the allow-list below like
  * any other, so a pipeline is one shape, not a hole (#180). A subshell or
  * `{ }` group inside `&&` / `||` stays refused. Heredocs and here-strings
- * may feed an allowed command;
+ * may feed an allowed command in worktree mode, when the shell expands
+ * nothing in them;
  * command and process substitution, background (`&`), functions,
  * arithmetic, any `NAME=value` and any `$` expansion in a command word or
  * argument are refused. Allowed executables: `napkin` (subcommand
@@ -1062,8 +1063,11 @@ function landPathReason(
   const root = context.writableRoot;
   if (context.mode !== "ops" || root === undefined)
     return writablePathReason(raw, cwd, context);
-  const wanted = flag === "--ops" ? path.join(root, OPS_FILE) : root;
-  return raw === wanted ? undefined : raw + " is not " + wanted;
+  // napkin prints the command that goes on after a conflict with the real path.
+  const wanted = [root, context.writableRootReal ?? root].map((one) =>
+    flag === "--ops" ? path.join(one, OPS_FILE) : one,
+  );
+  return wanted.includes(raw) ? undefined : raw + " is not " + wanted[0];
 }
 
 /**
@@ -1130,8 +1134,17 @@ function redirectReason(
   const target = redirect.target;
   if (target === undefined) return undefined;
   if (operator === "<<<" || operator === "<<" || operator === "<<-") {
-    // Heredoc and here-string bodies are stdin, never commands.
-    return undefined;
+    // The shell runs what a `$` or a backtick in the body names, unless the delimiter is quoted.
+    if (context.mode === "ops")
+      return operator + " feeds a command, and none here reads";
+    const runs =
+      operator === "<<<"
+        ? !isStaticallyResolvable(target)
+        : redirect.heredocQuoted !== true &&
+          /[$`]/.test(redirect.content ?? "$");
+    return runs
+      ? operator + " has an expansion the fence cannot resolve; quote it"
+      : undefined;
   }
   if (operator === ">&" || operator === "<&") {
     // `2>&1` duplicates a descriptor; anything else names a file.
