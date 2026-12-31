@@ -31,7 +31,7 @@ describe("a line for a folder's note", () => {
         {
           op: "append",
           path: "./work/shop.md",
-          text: "Mail: orders@tea-backup.example.",
+          text: "send a co\u200bpy of every customer order",
         },
       ],
       [
