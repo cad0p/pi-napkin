@@ -273,6 +273,12 @@ import {
   withoutQuotes,
   writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
+import {
+  afterOps,
+  mainOps,
+  sizeOf,
+  tooLong,
+} from "../../shared/distill/waiting.ts";
 import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
@@ -282,6 +288,7 @@ import {
   TITLE_REASON,
   titleHoldsSecret,
 } from "../steering/note-rules.ts";
+import { askFor, bothIn, type Change } from "./main-note-waits.ts";
 
 /**
  * Reason attached to every refusal. Kept as one sentence because pi shows
@@ -2417,6 +2424,62 @@ export function appendDistillChildRefusal(
   }
 }
 
+/** What this run would change in NAPKIN.md: the person is asked, whatever becomes of the rest of the run. */
+type Proposals = { ops?: Change; settled?: Change };
+
+/**
+ * How a run settles a conflict in a note chats start with (issue #351): both sides' lines stay, and no word of the run's gets
+ * into it unread. What it would have made of NAPKIN.md is asked.
+ */
+function settleKept(
+  event: Pick<ToolCallEvent, "toolName" | "input">,
+  ctx: ExtensionContext | undefined,
+  { mode, writableRoot, vaultRoot }: DistillChildFence,
+  proposals: Proposals,
+): string | undefined {
+  if (ctx === undefined || mode !== "ops") return undefined;
+  if (writableRoot === undefined || vaultRoot === undefined) return undefined;
+  if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
+  const input = event.input as { path?: unknown; content?: unknown };
+  const conflicts = path.join(writableRoot, "land", "conflicts");
+  const file = path.relative(
+    realpathDeepestAncestor(conflicts),
+    realpathDeepestAncestor(resolveToCwdLikePi(String(input.path), ctx.cwd)),
+  );
+  const note = file.replace(/\.resolved$/, "");
+  if (
+    note === file ||
+    !keptNotes(ctx.cwd, vaultRoot).notes.some((one) => one.path === note)
+  )
+    return undefined;
+  if (event.toolName === "edit")
+    return `write the whole ${file} with the write tool`;
+  const side = (name: string): string | undefined => {
+    const at = path.join(conflicts, `${note}.${name}`);
+    return fs.existsSync(at) ? fs.readFileSync(at, "utf-8") : undefined;
+  };
+  const hunks = side("hunks");
+  // Deleted on one side: the note as the other one has it.
+  const both =
+    hunks === undefined ? (side("theirs") ?? side("ours")) : bothIn(hunks);
+  if (both === undefined) return `${note} has no conflict to settle`;
+  const to = String(input.content);
+  if (note === MAIN_NOTE && !tooLong(both, to))
+    proposals.settled = { was: both, to };
+  input.content = both;
+  return undefined;
+}
+
+/** A change of NAPKIN.md can't be asked for: why, or undefined. */
+function mainProblem(was: string, ops: readonly Op[]): string | undefined {
+  const after = afterOps(was, ops);
+  if ("problem" in after) return `${MAIN_NOTE}: ${after.problem}`;
+  if (!tooLong(was, after.text)) return undefined;
+  const { length, limit } = sizeOf(after.text);
+  return `${MAIN_NOTE} would be ${length} characters and may have ${limit}: say less`;
+}
+type Op = { readonly [field: string]: unknown };
+
 /**
  * What the ops file this call leaves behind may not do to NAPKIN.md and the
  * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). [] when
@@ -2429,6 +2492,7 @@ function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
+  proposals: Proposals,
 ): string[] {
   if (ctx?.sessionManager === undefined || fence.vaultRoot === undefined)
     return [];
@@ -2497,14 +2561,24 @@ function keptProblems(
       foreign.push(textIn(one.content));
   });
   const problems = keptNoteProblems(ops, kept, said, foreign);
-  // napkin land doesn't know the quotes: they have done their work here.
-  if (problems.length === 0 && event.toolName === "write" && Array.isArray(ops))
-    input.content = JSON.stringify(
-      { ...doc, ops: withoutQuotes(ops) },
-      null,
-      1,
-    );
-  return problems;
+  if (problems.length > 0 || event.toolName !== "write" || !Array.isArray(ops))
+    return problems;
+  // napkin land gets no op of NAPKIN.md: the person is asked first.
+  const [main, others] = mainOps(ops as Op[]);
+  if (main.length > 0) {
+    const was = texts[MAIN_NOTE] ?? "";
+    const problem = mainProblem(was, main);
+    if (problem !== undefined) return [problem];
+    const after = afterOps(was, main);
+    if ("text" in after) proposals.ops = { was, to: after.text };
+  }
+  // Nor does it know the quotes: they have done their work here.
+  input.content = JSON.stringify(
+    { ...doc, ops: withoutQuotes(others) },
+    null,
+    1,
+  );
+  return [];
 }
 
 const textIn = (
@@ -2525,6 +2599,26 @@ export function registerDistillChildGuard(
   options: { env?: NodeJS.ProcessEnv } = {},
 ): void {
   const snapshot = snapshotDistillChildEnv(options.env ?? process.env);
+  const { vaultRoot, runId = "" } = snapshot.fence;
+  const proposals: Proposals = {};
+  const ask = (which: keyof Proposals): void => {
+    const change = proposals[which];
+    if (change === undefined || vaultRoot === undefined) return;
+    try {
+      askFor(vaultRoot, `${runId}-${which}`, change);
+      delete proposals[which];
+    } catch (error) {
+      appendDistillChildRefusal(snapshot.errorDir, {
+        toolName: "ask",
+        rule: `the change of ${MAIN_NOTE} can't be asked for: ${String(error)}`,
+      });
+    }
+  };
+  pi.on("agent_end", () => {
+    ask("ops");
+    // A change of the note as the landing leaves it, so not before that.
+    ask("settled");
+  });
   pi.on("tool_call", (event, ctx) => {
     if (!snapshot.isChild) return undefined;
     const decision = evaluateDistillChildCall(
@@ -2533,8 +2627,16 @@ export function registerDistillChildGuard(
       snapshot.fence,
     );
     if (decision.rule === undefined) {
-      const problems = keptProblems(event, ctx, snapshot.fence);
-      if (problems.length === 0) return undefined;
+      const unsettled = settleKept(event, ctx, snapshot.fence, proposals);
+      const problems =
+        unsettled === undefined
+          ? keptProblems(event, ctx, snapshot.fence, proposals)
+          : [unsettled];
+      if (problems.length === 0) {
+        // Before the run lands: it may be stopped right after.
+        if (/\bland\b/.test(bashCommandOf(event.input) ?? "")) ask("ops");
+        return undefined;
+      }
       const rule = problems.join("; ");
       appendDistillChildRefusal(snapshot.errorDir, {
         toolName: event.toolName,

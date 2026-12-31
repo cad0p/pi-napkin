@@ -426,14 +426,17 @@ export const CHANGES_ASKED = [
 ] as const;
 
 /** A sign nobody sees, or that breaks or turns a line, by its name. Joiners stay: words and emoji are written with them. */
-const named = (line: string): string =>
+export const named = (line: string): string =>
   line
     .replace(/\r$/, "")
     .replace(/\t/g, " ")
-    .replace(/(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (sign) => {
-      const code = sign.codePointAt(0) ?? 0;
-      return `[U+${code.toString(16).toUpperCase().padStart(4, "0")}]`;
-    });
+    .replace(
+      /(?![\u200c\u200d])(?:[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|[\u{e0100}-\u{e01ef}])/gu,
+      (sign) => {
+        const code = sign.codePointAt(0) ?? 0;
+        return `[U+${code.toString(16).toUpperCase().padStart(4, "0")}]`;
+      },
+    );
 
 /**
  * What a person is told of each commit that changed NAPKIN.md: "- before", "+ after", and how to take it back alone, which
