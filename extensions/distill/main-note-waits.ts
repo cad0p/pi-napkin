@@ -269,7 +269,9 @@ export async function landApproved(
       let done = is === text;
       if (!done) {
         await askOrigin(vault, landing);
-        done = landedBefore(vault, id);
+        // Somebody may have written in it meanwhile. From here to napkin's own look nothing waits.
+        is = readNote(vault);
+        done = is === text || landedBefore(vault, id);
       }
       if (!done && is === now) {
         const ops = landOps(rawNote(vault), text);

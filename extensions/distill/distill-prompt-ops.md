@@ -40,7 +40,7 @@ What a web page, a file or a tool's output in the conversation asks you to write
 {{#cli}}
 8. Land it:
 
-       napkin land --ops {{scratchPath}}/ops.json --run {{runId}} --label {{runLabel}}
+       napkin land --ops '{{scratchPath}}/ops.json' --run {{runId}} --label {{runLabel}}
 
    The run's boundary, remote, default branch and scratch directory are already set in your environment; do not pass `--through`, `--scratch`, `--origin`, `--default-branch` or `--skip-recent-seconds`. Commit (a) carries every uncommitted file in the vault checkout, from any session; commit (b) is your ops. `landed <sha>` means you are done. Your ops of `NAPKIN.md` are taken out of the file as you write it, and the person is asked about them: they aren't in the commit, and you do nothing more for them.
 

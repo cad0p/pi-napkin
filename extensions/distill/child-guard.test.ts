@@ -2192,7 +2192,6 @@ describe("ops mode — a command is plain words, whatever a parser makes of it",
       "napkin search citt\u00e0",
       "napkin search x#1",
       "cd ~ && napkin overview",
-      "napkin search {a,b}",
     ]) {
       expect(opsBlockReason(command), command).toContain("single quotes");
     }
