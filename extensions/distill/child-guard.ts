@@ -2418,8 +2418,8 @@ function keptProblems(
     // No JSON, or an edit that fails by itself: napkin land refuses such a file.
     return [];
   }
-  const { notes, long } = keptNotes(ctx.cwd, fence.vaultRoot);
-  const kept = { notes: notes.map(({ path }) => path), long };
+  const { notes, long, main } = keptNotes(ctx.cwd, fence.vaultRoot);
+  const kept = { notes: notes.map(({ path }) => path), long, main };
   if (!writesKeptNote(ops, kept.notes)) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(

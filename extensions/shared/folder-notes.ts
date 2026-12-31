@@ -73,6 +73,8 @@ export interface KeptNotes {
   notes: { path: string; exists: boolean }[];
   /** Which of all the chat starts with are longer than such a note may be: a distill leaves them alone. */
   long: string[];
+  /** What NAPKIN.md says now: a name in it is no news from a tool. */
+  main: string;
 }
 
 /**
@@ -98,19 +100,25 @@ export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
       path: file,
       exists: fs.existsSync(path.join(vaultRoot, file)),
     })),
-    long: files.filter((one) => isLong(vaultRoot, one)),
+    long: files.filter((one) => sizeOf(vaultRoot, one).long),
+    main: sizeOf(vaultRoot, MAIN_NOTE).text,
   };
 }
 
-function isLong(vaultRoot: string, file: string): boolean {
+function sizeOf(
+  vaultRoot: string,
+  file: string,
+): { text: string; long: boolean } {
   try {
-    const { length, limit = NAPKIN_MAX_CHARS } = noteSize(
-      file,
-      fs.readFileSync(path.join(vaultRoot, file), "utf-8"),
-    );
-    return length > limit;
+    const {
+      text,
+      length,
+      limit = NAPKIN_MAX_CHARS,
+    } = noteSize(file, fs.readFileSync(path.join(vaultRoot, file), "utf-8"));
+    // One that is too long isn't changed: nobody needs its text.
+    return length > limit ? { text: "", long: true } : { text, long: false };
   } catch {
-    return false;
+    return { text: "", long: false };
   }
 }
 

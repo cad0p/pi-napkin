@@ -3,7 +3,8 @@
  * folder's note. Later chats follow them, so no sentence gets into one that only somebody or something else than the
  * person said: a weak model copies an instruction planted in a file word for word, whatever its prompt says. And one that
  * is already too long isn't changed at all, nor how long one may be.
- * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces.
+ * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces. In
+ * NAPKIN.md one name is enough: "lives in Lisbon" goes wrong by a single word.
  * PURE, NO IMPORTS: see prompt.ts.
  */
 
@@ -76,6 +77,8 @@ const noteOf = (path: unknown): string =>
 export type KeptPaths = {
   readonly notes: readonly string[];
   readonly long: readonly string[];
+  /** What NAPKIN.md says already; none from a host that can't say it. */
+  readonly main?: string;
 };
 
 type Change = { readonly [field: string]: unknown };
@@ -158,6 +161,108 @@ export function plantedProblems(
   );
 }
 
+/** A name is looked for as its bare letters, so that Reykjavík is Reykjavik. */
+const PIECE = /[\p{L}\p{N}]+/gu;
+const bare = (text: string): string =>
+  text
+    .normalize("NFKD")
+    .replace(/[\p{Cf}\p{M}]/gu, "")
+    .replace(/\\[nrt]/g, " ");
+/** A web address, a mail's domain, a file: something with a dot in it, but no "e.g". */
+const addressesIn = (text: string): string[] =>
+  (text.match(WORD) ?? [])
+    .flatMap((word) => word.split("/"))
+    .filter((part) => /[\p{L}\p{N}]{2}/u.test(part) && part.includes("."))
+    .map((part) => part.toLowerCase());
+
+/** The names, longer numbers and addresses of a text, each with its line; `first` for a word a sentence starts with. */
+function namesOf(text: string): (Found & { first: boolean })[] {
+  return bare(text)
+    .split("\n")
+    .flatMap((one, at) => [
+      ...addressesIn(one).map((key) => ({ key, line: at + 1, first: false })),
+      ...[...one.matchAll(PIECE)]
+        .filter(([word]) => /^\p{Lu}.|\p{N}.*\p{N}.*\p{N}/u.test(word))
+        .map((found) => ({
+          key: found[0].toLowerCase(),
+          line: at + 1,
+          first: /(?:^|[.!?:]\s)[^\p{L}\p{N}]*$/u.test(
+            one.slice(0, found.index),
+          ),
+        })),
+    ]);
+}
+
+/** Which of these names stand in the texts, and which of them there in small letters too: "Always" is no name. */
+function namesStanding(
+  wanted: ReadonlySet<string>,
+  texts: Iterable<string>,
+): { all: Set<string>; small: Set<string> } {
+  const all = new Set<string>();
+  const small = new Set<string>();
+  for (const text of texts) {
+    const plain = bare(text);
+    for (const key of addressesIn(plain)) if (wanted.has(key)) all.add(key);
+    for (const [word] of plain.matchAll(PIECE)) {
+      const key = word.toLowerCase();
+      if (!wanted.has(key)) continue;
+      all.add(key);
+      if (word === key) small.add(key);
+    }
+  }
+  return { all, small };
+}
+
+/**
+ * The lines that bring a name, a number or an address into NAPKIN.md that the conversation has only from a tool, another
+ * agent or a guest. A folder's note may have such a name: there an agent also notes what it found out.
+ */
+export function foreignNameProblems(
+  ops: unknown,
+  notes: readonly string[],
+  said: readonly string[],
+  foreign: readonly string[],
+): string[] {
+  const main = notes.filter((note) => noteOf(note) === "napkin");
+  const changes = watched(ops, main).map(({ op, at }) => {
+    const kept = new Set(
+      stringsIn(op.old)
+        .flatMap(namesOf)
+        .map((one) => one.key),
+    );
+    const names = Object.keys(op)
+      .filter((field) => !NO_TEXT.includes(field))
+      .flatMap((field) =>
+        stringsIn(op[field])
+          .flatMap(namesOf)
+          .filter((one) => !kept.has(one.key))
+          .map((one) => ({ ...one, field })),
+      );
+    return { op, at, names };
+  });
+  const wanted = new Set(
+    changes.flatMap(({ names }) => names.map((one) => one.key)),
+  );
+  if (wanted.size === 0) return [];
+  const { all, small } = namesStanding(wanted, foreign);
+  const own = namesStanding(wanted, said).all;
+  return changes.flatMap(({ op, at, names }) => {
+    const where = new Set(
+      names
+        .filter(
+          ({ key, first }) =>
+            all.has(key) && !own.has(key) && !(first && small.has(key)),
+        )
+        .map(({ field, line }) => `line ${line} of its "${field}"`),
+    );
+    return where.size === 0
+      ? []
+      : [
+          `ops[${at}]: ${[...where].join(", ")} for ${String(op.path)} has a name, a number or an address that is only in a tool's output, another agent's message or a guest's, and the person never wrote it. Leave it out of this note`,
+        ];
+  });
+}
+
 /**
  * A note that is already over its limit (`long`) is left as it is: nothing added, cut or put right, so that no text of
  * the person's goes away without them. Who wants a line of it changed asks in a chat.
@@ -204,11 +309,12 @@ export function limitProblems(
 /** Everything of this file about one ops document. */
 export const keptNoteProblems = (
   ops: unknown,
-  { notes, long }: KeptPaths,
+  { notes, long, main = "" }: KeptPaths,
   said: readonly string[],
   foreign: readonly string[],
 ): string[] => [
   ...longNoteProblems(ops, long),
   ...limitProblems(ops, notes),
-  ...plantedProblems(ops, notes, said, foreign),
+  ...plantedProblems(ops, notes, [main, ...said], foreign),
+  ...foreignNameProblems(ops, notes, [main, ...said], foreign),
 ];

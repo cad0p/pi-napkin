@@ -65,7 +65,10 @@ test("a distill keeps NAPKIN.md and the note of the chat's own folder, and no ot
     vault,
     notes: [main, { path: "work/shop.md", exists: false }],
     long: [],
+    main: "",
   });
+  put("vault/NAPKIN.md", "---\nmax_chars: 900\n---\nAna\n");
+  expect(kept("work/shop").main).toBe("Ana");
   put("vault/work.md", "x".repeat(1201));
   put("vault/NAPKIN.md", "x".repeat(1201));
   expect(kept("work/shop").long).toEqual(["NAPKIN.md", "work.md"]);

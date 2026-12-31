@@ -72,7 +72,7 @@ export function describeKeptNotes(
 
 const mainNote = (exists: boolean): string =>
   [
-    "It is short and holds only what each of those chats needs: who the person is, how they want things done, how the vault is laid out, what they work on now. What matters only to the work in one folder never goes there.",
+    "It is short and holds only what each of those chats needs: who the person is, how they want things done, how the vault is laid out, what they work on now. What matters only to the work in one folder never goes there, nor a name, a number or an address that the person didn't write themselves.",
     exists
       ? "Read it first. Change it only when a line of it isn't true any more after what the person said (a `replace` op on that line), or when they said something that each of their chats has to know from now on; in doubt, leave it as it is."
       : "It doesn't exist yet. When the person said something that each of their chats has to know from now on, make it: a `create` op, without a template. Otherwise make none.",

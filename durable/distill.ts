@@ -298,7 +298,8 @@ async function keptOf(
   vault: string,
   context: Any,
 ): Promise<
-  { notes: { path: string; exists: boolean }[]; long: string[] } | undefined
+  | { notes: { path: string; exists: boolean }[]; long: string[]; main: string }
+  | undefined
 > {
   if (command === undefined) return undefined;
   const { out } = await run(env, [...command, '{"op":"notes"}'], context);
@@ -311,6 +312,7 @@ async function keptOf(
             exists: one.exists === true,
           })),
           long: kept.long.map(String),
+          main: String(kept.main ?? ""),
         }
       : undefined;
   } catch {
@@ -944,6 +946,7 @@ export function distillExtension(app: App) {
                   kept: {
                     notes: notes.notes.map(({ path }) => path),
                     long: notes.long,
+                    main: notes.main,
                   },
                 }),
           });
