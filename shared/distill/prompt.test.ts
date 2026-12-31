@@ -65,7 +65,7 @@ it("names the folder's note, and leaves no gap without one", () => {
     "Read it first.",
   );
   const long = told({ path: "a.md", exists: true, long: ["a.md"] });
-  expect(long).toContain("Add nothing to it and take nothing out.");
+  expect(long).toContain("so leave it as it is: no op on it.");
   expect(long).not.toContain("what matters least");
   expect(told()).not.toMatch(/folderNote|\n\n\n/);
 });

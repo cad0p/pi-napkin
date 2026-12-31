@@ -2457,7 +2457,8 @@ function folderNoteProblems(
   ];
 }
 
-const FILE_FRAME = /<file name="[^"\n]*">[\s\S]*?<\/file>/g;
+/** Up to the last end tag, since a file may hold one; without any, all the rest. */
+const FILE_FRAME = /<file name=[\s\S]*<\/file>|<file name=[\s\S]*/g;
 
 const textIn = (
   content: string | readonly { type: string; text?: string }[],

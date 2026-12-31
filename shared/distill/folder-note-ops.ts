@@ -1,7 +1,7 @@
 /**
  * What a distill may not do to a folder's note. Every later chat there follows it, so no sentence gets into it that only
  * somebody or something else than the person said: a weak model copies an instruction planted in a file word for word,
- * whatever its prompt says. And one that is already too long is the person's to shorten.
+ * whatever its prompt says. And one that is already too long isn't changed at all.
  * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces.
  * PURE, NO IMPORTS: see prompt.ts.
  */
@@ -144,33 +144,20 @@ export function plantedProblems(
   );
 }
 
-/** A correction may make a note so much longer or shorter, in all. */
-const ABOUT = 80;
-
 /**
- * What an ops document may not change in the notes that are already over their limit (`long`): a wrong line may be put
- * right, but nothing is added and nothing is cut, so that no text of the person's goes away without them.
+ * A note that is already over its limit (`long`) is left as it is: nothing added, cut or put right, so that no text of
+ * the person's goes away without them. Who wants a line of it changed asks in a chat.
  */
 export function longNoteProblems(
   ops: unknown,
   long: readonly string[],
 ): string[] {
   const names = new Set(long.map(noteOf));
-  const moved = new Map<string, number>();
-  return (Array.isArray(ops) ? ops : []).flatMap((op: Change | null, at) => {
-    const name = noteOf(op?.path);
-    if (op === null || !names.has(name)) return [];
-    const [old, now] = [op.old, op.new].map((text) => String(text ?? ""));
-    const by = (moved.get(name) ?? 0) + Math.abs(now.length - old.length);
-    moved.set(name, by);
-    return op.op === "replace" &&
-      old.trim() !== "" &&
-      now.trim() !== "" &&
-      !/\n/.test(old.trim() + now.trim()) &&
-      by <= ABOUT
-      ? []
-      : [
-          `ops[${at}]: ${String(op.path)} is already longer than such a note may be, and only the person shortens it: put a wrong line right with one of about the same length, or leave the note as it is`,
-        ];
-  });
+  return (Array.isArray(ops) ? ops : []).flatMap((op: Change | null, at) =>
+    op !== null && names.has(noteOf(op.path))
+      ? [
+          `ops[${at}]: ${String(op.path)} is already longer than such a note may be, and a distill doesn't change it. Leave this op out`,
+        ]
+      : [],
+  );
 }

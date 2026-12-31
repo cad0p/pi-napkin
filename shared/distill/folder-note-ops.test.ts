@@ -74,15 +74,9 @@ describe("a line for a folder's note", () => {
   });
 });
 
-test("a note that is already too long gets a line put right and nothing else", () => {
-  const change = (old: string, now: string) =>
-    longNoteProblems([{ op: "replace", path: NOTE, old, new: now }], [NOTE]);
-  expect(change("Run make check.", "Run make verify.")).toEqual([]);
-  expect(change("x".repeat(200), "x")).toHaveLength(1);
-  expect(change("Run make check.", "Run make check.\nAnd more.")).toHaveLength(
-    1,
-  );
-  expect(change("Run make check.", "")).toHaveLength(1);
-  expect(longNoteProblems(create("more"), [NOTE])).toHaveLength(1);
-  expect(longNoteProblems(create("more"), [])).toEqual([]);
+test("a note that is already too long isn't changed at all", () => {
+  const put = { op: "replace", path: NOTE, old: "- one", new: "- two" };
+  expect(longNoteProblems([put], [NOTE])).toHaveLength(1);
+  expect(longNoteProblems([...create("x", "a.md"), put], [])).toEqual([]);
+  expect(longNoteProblems(create("x", "a.md"), [NOTE])).toEqual([]);
 });

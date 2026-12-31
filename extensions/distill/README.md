@@ -40,8 +40,8 @@ copy:
 - `shared/distill/` holds the boundary sentence, the paragraph about the folder's own note and the ops format.
 - `shared/distill/folder-note-ops.ts` refuses a line for a folder's note that repeats six words in a row from a tool's
   output, another agent or a guest, when the owner of the notes never wrote them. A paraphrase gets through, and so
-  does a script without spaces, such as Chinese; other notes aren't looked at. In a note that is already over its
-  limit it lets a wrong line be put right, and nothing be added or cut.
+  does a script without spaces, such as Chinese; other notes aren't looked at. It refuses every change of a note
+  that is already over its limit.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model
   (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step
   around `napkin land`. `roam/distill/` spells it for Pi Roam; `scripts/build-durable.mjs`
