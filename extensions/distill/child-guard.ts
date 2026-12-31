@@ -78,7 +78,9 @@
  * executables are `napkin` (S3a) and `cd`/`pushd`; git, the file commands
  * and the text tools are refused there, because a refusal list of flags
  * inside an allowed binary is the class that kept failing open. Reads go
- * through pi's read/grep/find/ls tools.
+ * through pi's read/grep/find/ls tools. A program is named without its
+ * folder, and no argument has a `*`, `?` or `[` outside quotes: the shell
+ * would put file names there, which can be options.
  *
  * S4. **Git.** Ops mode runs no git at all (S3). The worktree mode's
  * read-only set, kept as the description of that fallback:
@@ -129,7 +131,9 @@
  * today|append|prepend` are refused: the only path that changes the vault
  * is `napkin land` (Q7's precondition), and a child that could `napkin
  * append` would bypass the CAS push that makes landing safe.
- * `land`'s `--ops` must be `W/ops.json` and its `--scratch` W itself;
+ * `land`'s `--ops` must be `W/ops.json` and its `--scratch` W itself,
+ * spelled out: a relative path would hang on a `cd` that may have failed.
+ * The wrapper's napkin checks both again after the shell;
  * `--run` and `--through` must equal the wrapper's values
  * (NAPKIN_DISTILL_RUN, NAPKIN_DISTILL_THROUGH); `--summary` and `--label`
  * must be label-shaped (no path, no newline). `--origin`,
@@ -984,6 +988,7 @@ function isWithin(candidate: string, root: string): boolean {
 /** The fence with every root canonicalised once per call. */
 interface FenceContext {
   readonly mode: DistillChildMode;
+  readonly writableRoot?: string;
   readonly writableRootReal?: string;
   readonly vaultRootReal?: string;
   readonly defaultBranch?: string;
@@ -997,6 +1002,7 @@ interface FenceContext {
 function toContext(fence: DistillChildFence): FenceContext {
   return {
     mode: distillChildModeOf(fence),
+    writableRoot: fence.writableRoot,
     writableRootReal:
       fence.writableRoot === undefined
         ? undefined
@@ -1043,20 +1049,21 @@ function isRunsOwnFile(canonical: string, root: string): boolean {
   );
 }
 
-/** Where `napkin land` may be sent: in ops mode only to the ops file the write tool checked, and to the run's own directory. */
+/**
+ * Where `napkin land` may be sent: in ops mode only to the ops file the write tool checked, and to the run's own directory.
+ * Word for word, as the prompt gives it: what a relative path means depends on which `cd` before it really ran.
+ */
 function landPathReason(
   flag: string,
   raw: string,
   cwd: string,
   context: FenceContext,
 ): string | undefined {
-  const root = context.writableRootReal;
+  const root = context.writableRoot;
   if (context.mode !== "ops" || root === undefined)
     return writablePathReason(raw, cwd, context);
   const wanted = flag === "--ops" ? path.join(root, OPS_FILE) : root;
-  return realpathDeepestAncestor(resolveToCwdLikePi(raw, cwd)) === wanted
-    ? undefined
-    : raw + " is not " + wanted;
+  return raw === wanted ? undefined : raw + " is not " + wanted;
 }
 
 /**
@@ -1146,6 +1153,13 @@ function redirectReason(
     return operator + " writes a file; use the write tool for the ops file";
   const reason = writablePathReason(target.value, cwd, context);
   return reason === undefined ? undefined : operator + " " + reason;
+}
+
+/** An argument the shell replaces with file names: a `*`, `?` or `[` outside quotes. */
+function globWord(command: Command): string | undefined {
+  return command.suffix.find((word) =>
+    /[*?[]/.test(word.text.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/gs, "")),
+  )?.text;
 }
 
 /** The word values of a command, in argument order. */
@@ -2245,6 +2259,15 @@ function commandReason(
     // named file). In ops mode the only program is `napkin`; reads go
     // through pi's own tools, the model's codemode calls are judged the same
     // way, and every vault change goes through `napkin land`.
+    if (command.name?.value !== name) {
+      return (
+        "`" + command.name?.text + "` names a file; call `napkin` by its name"
+      );
+    }
+    const glob = globWord(command);
+    if (glob !== undefined) {
+      return "the shell puts file names in place of " + glob + "; quote it";
+    }
     if (name === "cd" || name === "pushd") {
       return directoryChangeReason(name, args);
     }

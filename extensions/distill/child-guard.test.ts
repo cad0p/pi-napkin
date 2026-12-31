@@ -1365,6 +1365,28 @@ describe("ops mode — the r3 child's writable surface", () => {
       expect(opsBlockReason(command), command).toBeUndefined();
   });
 
+  test("only the run's ops file is landed, whatever the shell makes of the words", () => {
+    const ops = `--ops ${SCRATCH}/ops.json`;
+    for (const command of [
+      `napkin land ${ops} --run r1 --summary [+-]-ops=${VAULT}/Inbox/mail.md`,
+      `napkin land ${ops} --run r1 --summary "a"*`,
+      "napkin search wh?t",
+      `cd ${SCRATCH} && napkin land --ops ops.json --run r1`,
+      `cd Inbox ; napkin read none && cd ${SCRATCH} ; napkin land --ops ops.json --run r1`,
+      `napkin land --ops ${SCRATCH}/missing/../ops.json --run r1`,
+      `napkin land --ops '@${SCRATCH}/ops.json' --run r1`,
+      `napkin land ${ops} --ops=${VAULT}/ops.json --run r1`,
+      `./napkin land ${ops} --run r1`,
+      `${VAULT}/napkin overview`,
+    ])
+      expect(opsBlockReason(command), command).toBeDefined();
+    for (const command of [
+      `napkin land ${ops} --run r1 --summary "what [now]? 2*2"`,
+      "napkin search 'wh?t' && napkin search wh\\?t",
+    ])
+      expect(opsBlockReason(command), command).toBeUndefined();
+  });
+
   test("write and edit into the vault are refused, and the reason names napkin land", () => {
     for (const path of [
       VAULT + "/note.md",
