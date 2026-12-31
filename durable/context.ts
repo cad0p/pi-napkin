@@ -656,8 +656,14 @@ export function contextExtension(app: App) {
         context,
         app.elsewhere,
       );
-      if (got.error !== undefined)
-        app.log(op + " of chat " + key + " after a rewind: " + got.error);
+      const older = op === "notes" && got.notes === undefined;
+      const why =
+        got.error ??
+        (older && got.messages?.length
+          ? "the context tool is older than this plugin, so changed notes aren't told"
+          : undefined);
+      if (why !== undefined)
+        app.log(op + " of chat " + key + " after a rewind: " + why);
       return got;
     };
     // In the first run the texts stand in front of the person's words, and in no entry yet.
@@ -668,9 +674,13 @@ export function contextExtension(app: App) {
       ),
       ...shown,
     ].filter(isOurs);
-    const reading = call("notes", PROMPT_S);
-    const news = async (texts: readonly string[], overview?: string) => {
-      const { notes } = await reading;
+    const read = () => call("notes", PROMPT_S);
+    const reading = read();
+    const news = (
+      texts: readonly string[],
+      { notes }: Awaited<typeof reading>,
+      overview?: string,
+    ) => {
       // No vault, or no answer.
       if (notes === undefined) return undefined;
       const now = texts.map((text) => ({ id: key, text }));
@@ -685,7 +695,9 @@ export function contextExtension(app: App) {
           overview = messages?.[0];
           if (!late || overview === undefined) return;
           await chat.conversation.waitForIdle(context);
-          const content = await news(building.get(key) ?? had, overview);
+          // The notes too can have changed since.
+          const notes = await read();
+          const content = news(building.get(key) ?? had, notes, overview);
           if (content === undefined) return;
           await chat.conversation.submit(
             {
@@ -706,7 +718,8 @@ export function contextExtension(app: App) {
       await within(build, OVERVIEW_WAIT_MS, context);
       late = true;
     }
-    const add = await news(had, overview);
+    const notes = await reading;
+    const add = news(had, notes, overview);
     if (building.has(key))
       building.set(key, add === undefined ? had : [...had, add]);
     return add;

@@ -835,10 +835,13 @@ it("tells a rewound chat what has changed in the vault since what it still shows
   const all = [...shown, said ?? ""];
   expect(await napkin.rewound(7, all, {})).toBeUndefined();
   expect(wrote).toEqual([]);
+  // A note that changes until then is told as it is by then.
+  answers.notes = { messages: [], notes: [note("three")] };
   built();
   await expect.poll(() => wrote.length).toBe(1);
   expect(wrote[0].entry.data).toEqual({ op: "changes" });
   expect(wrote[0].entry.model[0].content).toContain("pear");
+  expect(wrote[0].entry.model[0].content).toContain("\nthree\n");
   expect(wrote[0].entry.model[0].content).not.toContain("two");
 });
 
