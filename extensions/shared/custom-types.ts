@@ -33,6 +33,12 @@ export const NAPKIN_SETUP_NOTICE_CUSTOM_TYPE = "napkin-distill-setup";
 /** Hidden CustomEntry: what the person typed, before pi put a skill or a prompt template into it. */
 export const NAPKIN_TYPED_CUSTOM_TYPE = "napkin-typed";
 
+/**
+ * CustomMessage of pi-scheduled-work's listener: what the owner of this pi wrote elsewhere (their feed's page, say),
+ * where a sign-in says that it was them. `details.words` is their text alone. Not one of ours: it is conversation.
+ */
+export const LISTENED_WORDS_CUSTOM_TYPE = "scheduled-work:words";
+
 /** CustomEntry the person sees and no model: which lines of NAPKIN.md a distill changed. */
 export const NAPKIN_MAIN_CHANGED_CUSTOM_TYPE = "napkin-main-changed";
 

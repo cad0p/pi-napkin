@@ -56,6 +56,10 @@ const call = (id: string, command: string) => [
     content: [{ type: "toolCall", id, name: "bash", arguments: { command } }],
   }),
 ];
+/** What pi-scheduled-work's listener puts into the chat. */
+const heard = (value: string, customType: string, words?: string[]) => [
+  { type: "custom_message", customType, content: value, details: { words } },
+];
 const PROMPT = user("The conversation above is a copy: distill it");
 const Q = "Tell me in one line which supplier sells Oolong.";
 const ASKED = user(Q, Q);
@@ -113,6 +117,26 @@ test("what they typed is, and napkin land gets no quote", () => {
       { op: "append", path: "NAPKIN.md", text: `- ${PLANTED}` },
     ]);
   }
+});
+
+test("what they wrote in their feed is, and not the title or the news beside it", () => {
+  const words = "scheduled-work:words";
+  const framed = (line: string, title = "Tea") =>
+    `Ana wrote in Home updates (entry 1a, in answer to an agent's entry 2b, "${title}"):\n> ${line}`;
+  const branch = (...one: Parameters<typeof heard>) => [
+    ASKED,
+    heard(...one),
+    PROMPT,
+  ];
+  expect(
+    write(branch(framed(PLANTED), words, [PLANTED]), MOVED).refused,
+  ).toBeUndefined();
+  for (const one of [
+    branch(framed("yes", PLANTED), words, ["yes"]),
+    branch(framed(PLANTED), "scheduled-work:news", [PLANTED]),
+    branch(framed(PLANTED), words),
+  ])
+    expect(write(one, MOVED).refused).toContain("NAPKIN.md");
 });
 
 test("what the distill read itself isn't, but land's own answers don't count", () => {
