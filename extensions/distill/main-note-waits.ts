@@ -102,14 +102,15 @@ export type Landing = {
   readonly env: Readonly<Record<string, string>>;
 };
 
-const napkin = (
+async function napkin(
   { cli, env }: Landing,
   scratch: string,
   args: readonly string[],
-): Promise<Land> =>
-  new Promise((resolve) => {
+  id: string,
+): Promise<Land> {
+  const got = await new Promise<Land>((resolve) => {
     const [program = "napkin", ...first] = cli;
-    execFile(
+    const { pid } = execFile(
       program,
       [...first, "land", ...args],
       {
@@ -123,7 +124,12 @@ const napkin = (
           out: `${stdout}\n${stderr}`.trim(),
         }),
     );
+    // It goes on pushing when this pi is killed.
+    if (pid !== undefined) store().pass(id, pid);
   });
+  store().pass(id, process.pid);
+  return got;
+}
 
 /**
  * Lands `ops`; false when they don't fit the note as GitHub has it. Where GitHub has other lines in the same place as this
@@ -131,6 +137,7 @@ const napkin = (
  */
 async function land(
   landing: Landing,
+  id: string,
   run: string,
   ops: readonly unknown[],
 ): Promise<boolean> {
@@ -140,7 +147,7 @@ async function land(
     const summary = `a change of ${MAIN_NOTE} its owner approved`;
     fs.writeFileSync(file, JSON.stringify({ version: 1, summary, ops }));
     const args = ["--ops", file, "--run", run, "--label", "napkin-changes"];
-    let got = await napkin(landing, scratch, args);
+    let got = await napkin(landing, scratch, args, id);
     const conflicts = path.join(scratch, "land", "conflicts");
     if (got.code === 13 && fs.existsSync(conflicts)) {
       for (const name of fs.readdirSync(conflicts, { recursive: true })) {
@@ -153,7 +160,7 @@ async function land(
           );
         fs.writeFileSync(file.replace(/hunks$/, "resolved"), both);
       }
-      got = await napkin(landing, scratch, [...args, "--continue"]);
+      got = await napkin(landing, scratch, [...args, "--continue"], id);
     }
     if (got.code !== 0 && got.code !== 13) throw new Error(got.out.slice(-600));
     return got.code === 0;
@@ -218,8 +225,14 @@ export async function landApproved(
     if (approved.length === 0) return;
     const landing = how();
     for (const { id, now, text } of approved) {
-      // Another pi has it.
-      if (!store().claim(id)) continue;
+      if (!store().claim(id)) {
+        if (held(vault).approved.some((one) => one.id === id))
+          ctx.ui.notify(
+            `Another pi is saving your change of ${MAIN_NOTE}.`,
+            "info",
+          );
+        continue;
+      }
       mine = id;
       const at = Date.now().toString(36);
       let is = readNote(vault);
@@ -227,9 +240,9 @@ export async function landApproved(
       let done = is === text || landedBefore(vault, id);
       if (!done && is === now) {
         const ops = landOps(rawNote(vault), text);
-        done = await land(landing, `yes-${id}-${at}`, ops);
+        done = await land(landing, id, `yes-${id}-${at}`, ops);
         // GitHub's note says something else there: that one comes in first.
-        if (!done) await land(landing, `before-${id}-${at}`, []);
+        if (!done) await land(landing, id, `before-${id}-${at}`, []);
         is = readNote(vault);
         if (!done && is === now) throw new Error(BEHIND(vault));
       }

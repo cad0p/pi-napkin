@@ -302,10 +302,18 @@ export function landOps(raw: string, text: string): Op[] {
     from = Math.max(0, from - 1);
     to = Math.min(lines.length, to + 1);
   }
-  const whole = (put: string): string => {
-    const lined = `${from > 0 ? "\n" : ""}${put}${to < lines.length ? "\n" : ""}`;
-    return raw.includes("\r\n") ? lined.replace(/\n/g, "\r\n") : lined;
-  };
-  const put = then.slice(from, end()).join("\n");
-  return [{ op: "replace", path, old: whole(cut()), new: whole(put) }];
+  // Line, end, line, end, ...: a note can have more than one kind of line end, and napkin compares bytes.
+  const parts = raw.split(/(\r\n?|\n)/);
+  const before = from > 0 ? (parts[2 * from - 1] ?? "") : "";
+  const after = to < lines.length ? (parts[2 * to - 1] ?? "") : "";
+  const old = parts.slice(2 * from, 2 * to - 1).join("");
+  const put = then.slice(from, end()).join(parts[1] ?? "\n");
+  return [
+    {
+      op: "replace",
+      path,
+      old: before + old + after,
+      new: before + put + after,
+    },
+  ];
 }

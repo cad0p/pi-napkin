@@ -580,6 +580,18 @@ export function noteStore({
       });
     },
 
+    /** The landing goes on in process `pid`, which outlives this one: nobody else starts while it runs. */
+    pass(id: string, pid: number): void {
+      alone(() => {
+        const held = read();
+        save(held, {
+          approved: held.approved.map((one) =>
+            one.id === id ? { ...one, by: { pid, at: Date.now() } } : one,
+          ),
+        });
+      });
+    },
+
     /** Not landed after all: anybody may try again. */
     free(id: string): void {
       alone(() => {

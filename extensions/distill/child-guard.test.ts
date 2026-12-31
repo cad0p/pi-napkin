@@ -1310,7 +1310,7 @@ describe("ops mode — the r3 child's writable surface", () => {
     for (const input of [
       { path: SCRATCH + "/ops.json" },
       { path: SCRATCH + "/land/conflicts/a.md.resolved" },
-      { file_path: SCRATCH + "/notes/a.md" },
+      { file_path: SCRATCH + "/land/conflicts/notes/a.md.resolved" },
     ]) {
       expect(
         opsCall("write", input).rule,
@@ -1329,6 +1329,40 @@ describe("ops mode — the r3 child's writable surface", () => {
         OPS_FENCE,
       ).rule,
     ).toBeUndefined();
+  });
+
+  test("the rest of the scratch directory is napkin's own", () => {
+    for (const path of [
+      "/notes/a.md",
+      "/other.json",
+      "/land/state.json",
+      "/land/a.md.resolved",
+      "/land/conflicts/NAPKIN.md.theirs",
+      "/land/conflicts/NAPKIN.md.ours",
+    ])
+      expect(opsCall("write", { path: SCRATCH + path }).rule, path).toContain(
+        "is neither",
+      );
+  });
+
+  test("no command's output becomes a file, so nothing unread is landed", () => {
+    const land = "napkin land --run r1 --ops ";
+    for (const command of [
+      ...[">", ">>", ">|", "1>", "&>"].map(
+        (into) => `napkin read Inbox/mail.md ${into} ${SCRATCH}/ops.json`,
+      ),
+      `napkin read Inbox/mail.md > ${SCRATCH}/land/conflicts/NAPKIN.md.resolved`,
+      `cd ${SCRATCH} && napkin read Inbox/mail.md > ops.json`,
+      `${land}${SCRATCH}/land/conflicts/Inbox/mail.md.theirs`,
+      `${land}${SCRATCH}/other.json`,
+      `${land}${SCRATCH}/ops.json --scratch ${SCRATCH}/other`,
+    ])
+      expect(opsBlockReason(command), command).toBeDefined();
+    for (const command of [
+      "napkin read a.md > /dev/null",
+      `${land}${SCRATCH}/ops.json --scratch ${SCRATCH} 2>&1`,
+    ])
+      expect(opsBlockReason(command), command).toBeUndefined();
   });
 
   test("write and edit into the vault are refused, and the reason names napkin land", () => {
@@ -1370,8 +1404,13 @@ describe("ops mode — the r3 child's writable surface", () => {
         { cwd: roots.parentCwd },
         fence,
       ).rule;
-    expect(call(path.join(scratch, "a.md"))).toBeUndefined();
+    expect(call(path.join(scratch, "ops.json"))).toBeUndefined();
     expect(call(path.join(scratch, "link", "a.md"))).toBeDefined();
+    fs.symlinkSync(
+      path.join(roots.elsewhere, "a.md"),
+      path.join(scratch, "ops.json"),
+    );
+    expect(call(path.join(scratch, "ops.json"))).toBeDefined();
   });
 
   test("an empty scratch or a scratch nested with the vault fails closed", () => {

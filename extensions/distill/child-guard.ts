@@ -33,7 +33,10 @@
  *
  * S2. **Write fence.** The writable root W is the per-run scratch
  * directory in ops mode (Q7 c), the distill worktree in worktree mode and
- * the vault in tmpdir mode — never two. In ops and worktree modes the
+ * the vault in tmpdir mode — never two. In ops mode W has two kinds of
+ * writable file, `ops.json` and `land/conflicts/<path>.resolved`, and only
+ * the write tool writes them: it is where their words are checked, so no
+ * redirection goes into a file there. In ops and worktree modes the
  * vault is not writable at all: ops mode routes every note change through
  * `napkin land` (and says so in the refusal), and worktree mode is what
  * `distill-prompt.md` asks, apart from S4b's no-origin pair.
@@ -126,7 +129,7 @@
  * today|append|prepend` are refused: the only path that changes the vault
  * is `napkin land` (Q7's precondition), and a child that could `napkin
  * append` would bypass the CAS push that makes landing safe.
- * `land`'s `--ops` must resolve inside W, and so must `--scratch`;
+ * `land`'s `--ops` must be `W/ops.json` and its `--scratch` W itself;
  * `--run` and `--through` must equal the wrapper's values
  * (NAPKIN_DISTILL_RUN, NAPKIN_DISTILL_THROUGH); `--summary` and `--label`
  * must be label-shaped (no path, no newline). `--origin`,
@@ -186,8 +189,9 @@
  * and `napkin land` will commit it; that commit is the one egress the
  * distill needs. The LLM provider also sees whatever the child reads, as
  * it already sees the transcript.
- * R2. Write any content inside W — in ops mode the ops file and the
- * conflict resolutions, in worktree mode the tree. Content integrity is
+ * R2. Write any content into the ops file and the conflict resolutions
+ * (for the notes chats start with only what is checked there), and in
+ * worktree mode into the tree. Content integrity is
  * #122's gate, not this fence.
  * R3. Run what an allowed binary runs on its own. In ops mode that is
  * `napkin land` (which writes the vault by design): napkin's own path
@@ -1028,6 +1032,33 @@ function agentFileReason(name: string): string {
   return name + " gives agents their orders, and this run doesn't change it";
 }
 
+const OPS_FILE = "ops.json";
+
+/** The two kinds of file a run in ops mode writes. The rest of the scratch directory is napkin's: it trusts what it left there. */
+function isRunsOwnFile(canonical: string, root: string): boolean {
+  if (canonical === path.join(root, OPS_FILE)) return true;
+  return (
+    isWithin(canonical, path.join(root, "land", "conflicts")) &&
+    canonical.toLowerCase().endsWith(".resolved")
+  );
+}
+
+/** Where `napkin land` may be sent: in ops mode only to the ops file the write tool checked, and to the run's own directory. */
+function landPathReason(
+  flag: string,
+  raw: string,
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
+  const root = context.writableRootReal;
+  if (context.mode !== "ops" || root === undefined)
+    return writablePathReason(raw, cwd, context);
+  const wanted = flag === "--ops" ? path.join(root, OPS_FILE) : root;
+  return realpathDeepestAncestor(resolveToCwdLikePi(raw, cwd)) === wanted
+    ? undefined
+    : raw + " is not " + wanted;
+}
+
 /**
  * S2: may the child write `raw`? Returns the refusal rule, or undefined
  * when the target is inside W and not in an excluded corner.
@@ -1063,6 +1094,15 @@ function writablePathReason(
   }
   if (isNapkinDistillPath(canonical, root)) {
     return raw + " is inside .napkin/distill, which holds the napkin shim";
+  }
+  if (context.mode === "ops" && !isRunsOwnFile(canonical, root)) {
+    return (
+      raw +
+      " is neither " +
+      path.join(root, OPS_FILE) +
+      " nor a <path>.resolved in " +
+      path.join(root, "land", "conflicts")
+    );
   }
   if (
     context.mode === "worktree" &&
@@ -1101,6 +1141,9 @@ function redirectReason(
   }
   if (operator === "<") return undefined;
   if (SAFE_REDIRECT_TARGETS.has(target.value)) return undefined;
+  // What lands there is some command's output, so nobody could check it.
+  if (context.mode === "ops")
+    return operator + " writes a file; use the write tool for the ops file";
   const reason = writablePathReason(target.value, cwd, context);
   return reason === undefined ? undefined : operator + " " + reason;
 }
@@ -1348,7 +1391,7 @@ function napkinLandReason(
     if (NAPKIN_LAND_PATH_OPTIONS.has(arg)) {
       const value = rest[index + 1];
       if (value === undefined) return "`napkin land " + arg + "` with no path";
-      const reason = writablePathReason(value, cwd, context);
+      const reason = landPathReason(arg, value, cwd, context);
       if (reason) return "`napkin land " + arg + "`: " + reason;
       index += 1;
       continue;
@@ -1362,7 +1405,7 @@ function napkinLandReason(
       if (inline === undefined || inline.length === 0) {
         return "`napkin land " + flag + "=` with no path";
       }
-      const reason = writablePathReason(inline, cwd, context);
+      const reason = landPathReason(flag, inline, cwd, context);
       if (reason) return "`napkin land " + flag + "=`: " + reason;
       continue;
     }
