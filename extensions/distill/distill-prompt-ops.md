@@ -17,7 +17,7 @@ Session entry ids never appear in the conversation text above, so locate each bo
    a. if a note already covers it, add to it (an `append` op, or a `replace` op for a line that is now wrong) instead of creating a duplicate;
    b. otherwise create it (a `create` op), following its template, in the folder that mirrors the one this conversation worked in: a vault's structure usually resembles that of the folders work happens in, and each of those has its counterpart. A fact about the person goes under `personal/`;
    c. add `[[wikilinks]]` to related notes.
-5. Add a brief summary of key activities and decisions to today's daily note in the relevant namespace (a `daily` op).
+5. Add a brief summary of key activities and decisions to today's daily note in the relevant namespace, always with a `daily` op. It sets the date itself, so don't work out what day it is.
 6. Frontmatter convention: when you create a note that replaces an older one, add `supersedes: ["path/to/old/note.md"]` to its frontmatter. Omit it for notes that stand alone.
 
 Be selective. Only capture facts about the person and knowledge useful to someone working on this project later. Skip meta-discussion, tool output, and chatter.

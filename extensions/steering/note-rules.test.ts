@@ -160,6 +160,23 @@ describe("opsProblems", () => {
     );
   });
 
+  test("the daily note of a day that hasn't come", () => {
+    const day = (ahead: number) =>
+      new Date(Date.now() + ahead * 86_400_000).toISOString().slice(0, 10);
+    for (const op of ["append", "create"]) {
+      const made = (path: string) => of({ op, path, text: "x" });
+      expect(made(`home/daily/${day(2)}.md`)).toHaveLength(1);
+      expect(made(`daily/${day(2)}.md`)).toHaveLength(1);
+      expect(made(`home/daily/${day(0)}.md`)).toEqual([]);
+      expect(made(`home/daily/${day(-3)}.md`)).toEqual([]);
+      expect(made(`home/trips/${day(2)}.md`)).toEqual([]);
+    }
+    const daily = { op: "daily", namespace: "home", text: "x" };
+    expect(of(daily)).toEqual([]);
+    expect(of({ ...daily, date: day(0) })).toEqual([]);
+    expect(of({ ...daily, date: day(2) })).toHaveLength(1);
+  });
+
   test("anything else is no ops", () => {
     for (const doc of [null, 1, {}, { ops: 1 }])
       expect(opsProblems(doc)).toEqual([]);
