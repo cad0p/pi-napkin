@@ -10,7 +10,7 @@ Open the command menu (Cmd+K or Ctrl+K) in a chat and run **Distill: save to you
 
 - It writes only into the notes folder the chat works in, or the one you named in `~/.config/napkin/config.json`.
 - It adds to notes, changes them and makes new ones, then commits the folder with git. Changes of your own that weren't committed yet go into a commit too.
-- It keeps `NAPKIN.md`, the short note every new chat starts with: what you say about yourself or about how you want things done, in every chat, goes there. Only words you typed yourself change it, not a file you attached or what others wrote in the chat, and a name or an address from a file or a web page stays out. Text you paste counts as typed, also a mail from somebody else. So the chat says "NAPKIN.md changed" each time, with the lines before and after.
+- It keeps `NAPKIN.md`, the short note every new chat starts with: what you say about yourself or about how you want things done, in every chat, goes there. Only words you typed yourself change it, not a file you attached or what others wrote in the chat, and a name or an address from a file or a web page stays out. Text you paste counts as typed, also a mail from somebody else, and so does the text of a prompt template you use. So the chat says "NAPKIN.md changed" each time, with the lines before and after.
 - A chat that worked in a folder of yours, like `~/work/shop`, also keeps that folder's short note, `work/shop.md`. Every new chat in that folder starts with it.
 - Sentences copied from a file, a web page, another agent or a guest stay out of these two, unless you wrote them too. One that is already longer than 1,200 characters, or than the `max_chars` in its frontmatter, isn't changed.
 - It never pushes and never makes a repository.
