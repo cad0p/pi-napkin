@@ -24,10 +24,11 @@ import {
   SessionSettings,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
+import { mainNoteDoor } from "./asks.ts";
 import { beganBy } from "./began.ts";
 import { DistillControl, NotesKind } from "./contract.ts";
 import { distill } from "./distill.js";
-import { distillPlugin } from "./plugin.ts";
+import { distillPlugin, PATCHED } from "./plugin.ts";
 import { typed } from "./typed.ts";
 
 const env = (name: string): string => process.env[name] ?? "";
@@ -185,9 +186,39 @@ export default defineFacet((host, worker) => {
       session: () => ({ harness: harness.value, settings: settings.value }),
       owner: (person: string, context: unknown) =>
         isOwner(person, inTask(context)),
+      ...(PATCHED
+        ? {
+            asks: {
+              propose: (change, conversation, context) => {
+                const { propose } = mainNoteDoor();
+                if (propose === undefined)
+                  throw new Error("nobody can be asked for it yet");
+                return propose(change, conversation, context);
+              },
+            },
+          }
+        : {}),
       log: (message: string) => console.log("pc.distill: " + message),
     });
     byHand = extension.byHand;
+    // Asked for from outside a run: the store may still be opening then, and the caller comes again.
+    const store = () => {
+      const open = harness.value?.durable;
+      if (open === undefined) throw new Error("the chat is still starting");
+      return open;
+    };
+    Object.assign(mainNoteDoor(), {
+      approved: (conversation, yes, context) =>
+        store().commit(
+          (tx: any) => extension.approved?.(tx, conversation, yes) ?? false,
+          context,
+        ),
+      look: (conversation, vault, context) =>
+        store().commit(
+          (tx: any) => extension.look?.(tx, conversation, vault),
+          context,
+        ),
+    } satisfies ReturnType<typeof mainNoteDoor>);
     self.contribute(HarnessPlugins, [
       ownerOnlyHooks(extension as never, holding) as never,
       // Never behind that question: the limits of a copy hold in every chat.

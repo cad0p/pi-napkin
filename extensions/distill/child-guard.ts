@@ -33,7 +33,10 @@
  *
  * S2. **Write fence.** The writable root W is the per-run scratch
  * directory in ops mode (Q7 c), the distill worktree in worktree mode and
- * the vault in tmpdir mode — never two. In ops and worktree modes the
+ * the vault in tmpdir mode — never two. In ops mode W has two kinds of
+ * writable file, `ops.json` and `land/conflicts/<path>.resolved`, and only
+ * the write tool writes them: it is where their words are checked, so no
+ * redirection goes into a file there. In ops and worktree modes the
  * vault is not writable at all: ops mode routes every note change through
  * `napkin land` (and says so in the refusal), and worktree mode is what
  * `distill-prompt.md` asks, apart from S4b's no-origin pair.
@@ -56,7 +59,8 @@
  * refused) and every command in it is judged by the allow-list below like
  * any other, so a pipeline is one shape, not a hole (#180). A subshell or
  * `{ }` group inside `&&` / `||` stays refused. Heredocs and here-strings
- * may feed an allowed command;
+ * may feed an allowed command in worktree mode, when the shell expands
+ * nothing in them;
  * command and process substitution, background (`&`), functions,
  * arithmetic, any `NAME=value` and any `$` expansion in a command word or
  * argument are refused. Allowed executables: `napkin` (subcommand
@@ -75,7 +79,9 @@
  * executables are `napkin` (S3a) and `cd`/`pushd`; git, the file commands
  * and the text tools are refused there, because a refusal list of flags
  * inside an allowed binary is the class that kept failing open. Reads go
- * through pi's read/grep/find/ls tools.
+ * through pi's read/grep/find/ls tools. A program is named without its
+ * folder, and no argument has a `*`, `?` or `[` outside quotes: the shell
+ * would put file names there, which can be options.
  *
  * S4. **Git.** Ops mode runs no git at all (S3). The worktree mode's
  * read-only set, kept as the description of that fallback:
@@ -126,7 +132,9 @@
  * today|append|prepend` are refused: the only path that changes the vault
  * is `napkin land` (Q7's precondition), and a child that could `napkin
  * append` would bypass the CAS push that makes landing safe.
- * `land`'s `--ops` must resolve inside W, and so must `--scratch`;
+ * `land`'s `--ops` must be `W/ops.json` and its `--scratch` W itself,
+ * spelled out: a relative path would hang on a `cd` that may have failed.
+ * The wrapper's napkin checks both again after the shell;
  * `--run` and `--through` must equal the wrapper's values
  * (NAPKIN_DISTILL_RUN, NAPKIN_DISTILL_THROUGH); `--summary` and `--label`
  * must be label-shaped (no path, no newline). `--origin`,
@@ -186,8 +194,9 @@
  * and `napkin land` will commit it; that commit is the one egress the
  * distill needs. The LLM provider also sees whatever the child reads, as
  * it already sees the transcript.
- * R2. Write any content inside W — in ops mode the ops file and the
- * conflict resolutions, in worktree mode the tree. Content integrity is
+ * R2. Write any content into the ops file and the conflict resolutions
+ * (for the notes chats start with only what is checked there), and in
+ * worktree mode into the tree. Content integrity is
  * #122's gate, not this fence.
  * R3. Run what an allowed binary runs on its own. In ops mode that is
  * `napkin land` (which writes the vault by design): napkin's own path
@@ -273,15 +282,21 @@ import {
   withoutQuotes,
   writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
+import {
+  afterOps,
+  mainOps,
+  sizeOf,
+  tooLong,
+} from "../../shared/distill/waiting.ts";
 import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
-import { reconstructEdit } from "../steering/frontmatter.ts";
 import {
   isAgentFile,
   MAIN_NOTE,
   TITLE_REASON,
   titleHoldsSecret,
 } from "../steering/note-rules.ts";
+import { askFor, bothIn, type Change } from "./main-note-waits.ts";
 
 /**
  * Reason attached to every refusal. Kept as one sentence because pi shows
@@ -974,6 +989,7 @@ function isWithin(candidate: string, root: string): boolean {
 /** The fence with every root canonicalised once per call. */
 interface FenceContext {
   readonly mode: DistillChildMode;
+  readonly writableRoot?: string;
   readonly writableRootReal?: string;
   readonly vaultRootReal?: string;
   readonly defaultBranch?: string;
@@ -987,6 +1003,7 @@ interface FenceContext {
 function toContext(fence: DistillChildFence): FenceContext {
   return {
     mode: distillChildModeOf(fence),
+    writableRoot: fence.writableRoot,
     writableRootReal:
       fence.writableRoot === undefined
         ? undefined
@@ -1020,6 +1037,37 @@ function isNapkinDistillPath(canonical: string, root: string): boolean {
  */
 function agentFileReason(name: string): string {
   return name + " gives agents their orders, and this run doesn't change it";
+}
+
+const OPS_FILE = "ops.json";
+
+/** The two kinds of file a run in ops mode writes. The rest of the scratch directory is napkin's: it trusts what it left there. */
+function isRunsOwnFile(canonical: string, root: string): boolean {
+  if (canonical === path.join(root, OPS_FILE)) return true;
+  return (
+    isWithin(canonical, path.join(root, "land", "conflicts")) &&
+    canonical.toLowerCase().endsWith(".resolved")
+  );
+}
+
+/**
+ * Where `napkin land` may be sent: in ops mode only to the ops file the write tool checked, and to the run's own directory.
+ * Word for word, as the prompt gives it: what a relative path means depends on which `cd` before it really ran.
+ */
+function landPathReason(
+  flag: string,
+  raw: string,
+  cwd: string,
+  context: FenceContext,
+): string | undefined {
+  const root = context.writableRoot;
+  if (context.mode !== "ops" || root === undefined)
+    return writablePathReason(raw, cwd, context);
+  // napkin prints the command that goes on after a conflict with the real path.
+  const wanted = [root, context.writableRootReal ?? root].map((one) =>
+    flag === "--ops" ? path.join(one, OPS_FILE) : one,
+  );
+  return wanted.includes(raw) ? undefined : raw + " is not " + wanted[0];
 }
 
 /**
@@ -1058,6 +1106,15 @@ function writablePathReason(
   if (isNapkinDistillPath(canonical, root)) {
     return raw + " is inside .napkin/distill, which holds the napkin shim";
   }
+  if (context.mode === "ops" && !isRunsOwnFile(canonical, root)) {
+    return (
+      raw +
+      " is neither " +
+      path.join(root, OPS_FILE) +
+      " nor a <path>.resolved in " +
+      path.join(root, "land", "conflicts")
+    );
+  }
   if (
     context.mode === "worktree" &&
     [raw, canonical].some((one) => isAgentFile(one))
@@ -1077,8 +1134,17 @@ function redirectReason(
   const target = redirect.target;
   if (target === undefined) return undefined;
   if (operator === "<<<" || operator === "<<" || operator === "<<-") {
-    // Heredoc and here-string bodies are stdin, never commands.
-    return undefined;
+    // The shell runs what a `$` or a backtick in the body names, unless the delimiter is quoted.
+    if (context.mode === "ops")
+      return operator + " feeds a command, and none here reads";
+    const runs =
+      operator === "<<<"
+        ? !isStaticallyResolvable(target)
+        : redirect.heredocQuoted !== true &&
+          /[$`]/.test(redirect.content ?? "$");
+    return runs
+      ? operator + " has an expansion the fence cannot resolve; quote it"
+      : undefined;
   }
   if (operator === ">&" || operator === "<&") {
     // `2>&1` duplicates a descriptor; anything else names a file.
@@ -1095,8 +1161,18 @@ function redirectReason(
   }
   if (operator === "<") return undefined;
   if (SAFE_REDIRECT_TARGETS.has(target.value)) return undefined;
+  // What lands there is some command's output, so nobody could check it.
+  if (context.mode === "ops")
+    return operator + " writes a file; use the write tool for the ops file";
   const reason = writablePathReason(target.value, cwd, context);
   return reason === undefined ? undefined : operator + " " + reason;
+}
+
+/** An argument the shell replaces with file names: a `*`, `?` or `[` outside quotes. */
+function globWord(command: Command): string | undefined {
+  return command.suffix.find((word) =>
+    /[*?[]/.test(word.text.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/gs, "")),
+  )?.text;
 }
 
 /** The word values of a command, in argument order. */
@@ -1342,7 +1418,7 @@ function napkinLandReason(
     if (NAPKIN_LAND_PATH_OPTIONS.has(arg)) {
       const value = rest[index + 1];
       if (value === undefined) return "`napkin land " + arg + "` with no path";
-      const reason = writablePathReason(value, cwd, context);
+      const reason = landPathReason(arg, value, cwd, context);
       if (reason) return "`napkin land " + arg + "`: " + reason;
       index += 1;
       continue;
@@ -1356,7 +1432,7 @@ function napkinLandReason(
       if (inline === undefined || inline.length === 0) {
         return "`napkin land " + flag + "=` with no path";
       }
-      const reason = writablePathReason(inline, cwd, context);
+      const reason = landPathReason(flag, inline, cwd, context);
       if (reason) return "`napkin land " + flag + "=`: " + reason;
       continue;
     }
@@ -2196,6 +2272,15 @@ function commandReason(
     // named file). In ops mode the only program is `napkin`; reads go
     // through pi's own tools, the model's codemode calls are judged the same
     // way, and every vault change goes through `napkin land`.
+    if (command.name?.value !== name) {
+      return (
+        "`" + command.name?.text + "` names a file; call `napkin` by its name"
+      );
+    }
+    const glob = globWord(command);
+    if (glob !== undefined) {
+      return "the shell puts file names in place of " + glob + "; quote it";
+    }
     if (name === "cd" || name === "pushd") {
       return directoryChangeReason(name, args);
     }
@@ -2226,11 +2311,45 @@ function commandReason(
 }
 
 /**
+ * All an ops-mode command line may be made of. The parser and bash disagreed
+ * about where a quote ends (`$` + backslash-newline + `'`), and a command stood
+ * behind it; so nothing gets by here that a parser could read otherwise:
+ * plain ASCII words, '...', "..." without an expansion, a backslash before a
+ * visible sign, blanks, newlines, ; | && and output thrown away.
+ * No backslash after a letter outside ASCII inside "...": in an old Asian
+ * encoding bash takes the two for one letter, and the quote ends there.
+ */
+const OPS_PLAIN =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: NUL is one of the signs it keeps out
+  /^(?:[A-Za-z0-9_./:=@%+,-]|'[^'\0\r]*'|"(?:[^"\\$`\0\r]|(?<![^\0-\x7f])\\[ -~])*"|\\[!-~]|[ \t\n;|]|&&|[ \t]\\\n|(?<=[ \t])[012]?>&[12](?=[ \t\n;|]|$)|(?<=[ \t])(?:[012]|&)?>[ \t]?\/dev\/null(?=[ \t\n;|]|$)|(?<=[ \t])<[ \t]?\/dev\/null(?=[ \t\n;|]|$))*$/;
+
+const OPS_PLAIN_REASON =
+  "a command here is plain words: put a text with any other sign (# ~ { } or a letter like é) in single quotes, write a path in full, and use no $ or backtick";
+
+/**
+ * Judge a bash command line: today's rules, and in ops mode the plain
+ * grammar above too, whatever the parser made of the line.
+ */
+export function bashCommandBlockReason(
+  command: string,
+  options: { fence: DistillChildFence; cwd?: string },
+): string | undefined {
+  // bash drops the two signs and joins what is around them; unbash doesn't here.
+  if (/\$\\\r?\n/.test(command))
+    return "a $ at the end of a line that goes on; write it on one line";
+  const reason = parsedBlockReason(command, options);
+  if (reason !== undefined) return reason;
+  return distillChildModeOf(options.fence) === "ops" && !OPS_PLAIN.test(command)
+    ? OPS_PLAIN_REASON
+    : undefined;
+}
+
+/**
  * Judge a bash command line. Parsed with unbash, walked with
  * @cad0p/unbash-walker, allowed only when every command sits in S3's
  * grammar and S4's zone rules. Returns the refusal rule or undefined.
  */
-export function bashCommandBlockReason(
+function parsedBlockReason(
   command: string,
   options: { fence: DistillChildFence; cwd?: string },
 ): string | undefined {
@@ -2417,6 +2536,53 @@ export function appendDistillChildRefusal(
   }
 }
 
+/** What this run would change in NAPKIN.md: the person is asked, whatever becomes of the rest of the run. */
+type Proposal = { change?: Change };
+
+/**
+ * How a run settles a conflict in a note chats start with (issue #351): both sides' lines stay, and no word of the run's gets
+ * into it unread.
+ */
+function settleKept(
+  event: Pick<ToolCallEvent, "toolName" | "input">,
+  ctx: ExtensionContext | undefined,
+  { mode, writableRoot, vaultRoot }: DistillChildFence,
+): string | undefined {
+  if (ctx === undefined || mode !== "ops") return undefined;
+  if (writableRoot === undefined || vaultRoot === undefined) return undefined;
+  if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
+  const input = event.input as { path?: unknown; content?: unknown };
+  const conflicts = path.join(writableRoot, "land", "conflicts");
+  const file = path.relative(
+    realpathDeepestAncestor(conflicts),
+    realpathDeepestAncestor(resolveToCwdLikePi(String(input.path), ctx.cwd)),
+  );
+  const note = file.replace(/\.resolved$/i, "");
+  if (
+    note === file ||
+    !keptNotes(ctx.cwd, vaultRoot).notes.some((one) =>
+      // napkin names it from the top of the repository, which the vault can be a folder of.
+      `/${note}`.toLowerCase().endsWith(`/${one.path}`.toLowerCase()),
+    )
+  )
+    return undefined;
+  const both = bothIn(path.join(conflicts, note));
+  if (both === undefined)
+    return `${note} has no two sides that can be put together; leave it as it is`;
+  input.content = both;
+  return undefined;
+}
+
+/** A change of NAPKIN.md can't be asked for: why, or undefined. */
+function mainProblem(was: string, ops: readonly Op[]): string | undefined {
+  const after = afterOps(was, ops);
+  if ("problem" in after) return `${MAIN_NOTE}: ${after.problem}`;
+  if (!tooLong(was, after.text)) return undefined;
+  const { length, limit } = sizeOf(after.text);
+  return `${MAIN_NOTE} would be ${length} characters and may have ${limit}: say less`;
+}
+type Op = { readonly [field: string]: unknown };
+
 /**
  * What the ops file this call leaves behind may not do to NAPKIN.md and the
  * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). [] when
@@ -2429,37 +2595,25 @@ function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
+  proposal: Proposal,
 ): string[] {
   if (ctx?.sessionManager === undefined || fence.vaultRoot === undefined)
     return [];
-  if (event.toolName !== "write" && event.toolName !== "edit") return [];
-  const input = event.input as {
-    path?: unknown;
-    content?: unknown;
-    edits?: { oldText: string; newText: string }[];
-  };
+  // What an edit leaves behind can't be told: pi matches loosely, and checks all edits of a message before it does the first.
+  if (event.toolName === "edit" && fence.mode === "ops")
+    return ["write the whole file again with the write tool"];
+  if (event.toolName !== "write") return [];
+  const input = event.input as { content?: unknown };
   let doc: { ops?: unknown };
   try {
-    const content =
-      event.toolName === "write"
-        ? input.content
-        : reconstructEdit(
-            resolveToCwdLikePi(String(input.path), ctx.cwd),
-            input.edits ?? [],
-          );
-    doc = JSON.parse(String(content));
+    doc = JSON.parse(String(input.content));
   } catch {
-    // No JSON, or an edit that fails by itself: napkin land refuses such a file.
+    // No JSON: napkin land refuses such a file.
     return [];
   }
   const { notes, long, texts } = keptNotes(ctx.cwd, fence.vaultRoot);
   const kept = { notes: notes.map(({ path }) => path), long, texts };
   const ops = doc?.ops;
-  // The file on disk has no quotes any more, so a change to it can't be checked.
-  if (event.toolName === "edit" && writesKeptNote(ops, [MAIN_NOTE]))
-    return [
-      `with a change to ${MAIN_NOTE} in it, write the whole ops file again with the write tool, "said" included`,
-    ];
   if (!writesKeptNote(ops, kept.notes)) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(
@@ -2497,14 +2651,23 @@ function keptProblems(
       foreign.push(textIn(one.content));
   });
   const problems = keptNoteProblems(ops, kept, said, foreign);
-  // napkin land doesn't know the quotes: they have done their work here.
-  if (problems.length === 0 && event.toolName === "write" && Array.isArray(ops))
-    input.content = JSON.stringify(
-      { ...doc, ops: withoutQuotes(ops) },
-      null,
-      1,
-    );
-  return problems;
+  if (problems.length > 0 || !Array.isArray(ops)) return problems;
+  // napkin land gets no op of NAPKIN.md: the person is asked first.
+  const [main, others] = mainOps(ops as Op[]);
+  if (main.length > 0) {
+    const was = texts[MAIN_NOTE] ?? "";
+    const problem = mainProblem(was, main);
+    if (problem !== undefined) return [problem];
+    const after = afterOps(was, main);
+    if ("text" in after) proposal.change = { was, to: after.text };
+  }
+  // Nor does it know the quotes: they have done their work here.
+  input.content = JSON.stringify(
+    { ...doc, ops: withoutQuotes(others) },
+    null,
+    1,
+  );
+  return [];
 }
 
 const textIn = (
@@ -2525,6 +2688,21 @@ export function registerDistillChildGuard(
   options: { env?: NodeJS.ProcessEnv } = {},
 ): void {
   const snapshot = snapshotDistillChildEnv(options.env ?? process.env);
+  const { vaultRoot, runId = "" } = snapshot.fence;
+  const proposal: Proposal = {};
+  const ask = (): void => {
+    if (proposal.change === undefined || vaultRoot === undefined) return;
+    try {
+      askFor(vaultRoot, runId, proposal.change);
+      delete proposal.change;
+    } catch (error) {
+      appendDistillChildRefusal(snapshot.errorDir, {
+        toolName: "ask",
+        rule: `the change of ${MAIN_NOTE} can't be asked for: ${String(error)}`,
+      });
+    }
+  };
+  pi.on("agent_end", ask);
   pi.on("tool_call", (event, ctx) => {
     if (!snapshot.isChild) return undefined;
     const decision = evaluateDistillChildCall(
@@ -2533,8 +2711,16 @@ export function registerDistillChildGuard(
       snapshot.fence,
     );
     if (decision.rule === undefined) {
-      const problems = keptProblems(event, ctx, snapshot.fence);
-      if (problems.length === 0) return undefined;
+      const unsettled = settleKept(event, ctx, snapshot.fence);
+      const problems =
+        unsettled === undefined
+          ? keptProblems(event, ctx, snapshot.fence, proposal)
+          : [unsettled];
+      if (problems.length === 0) {
+        // Before the run lands: it may be stopped right after.
+        if (/\bland\b/.test(bashCommandOf(event.input) ?? "")) ask();
+        return undefined;
+      }
       const rule = problems.join("; ");
       appendDistillChildRefusal(snapshot.errorDir, {
         toolName: event.toolName,

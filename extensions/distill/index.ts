@@ -44,6 +44,7 @@ import {
   DISTILL_PROMPT_CACHE_KEY_ENV,
   DistillError,
   type DistillOutcome,
+  detectDefaultBranch,
   findDistillErrorLogForBranch,
   findDistillOutcomeForBranch,
   getDistillState,
@@ -61,7 +62,12 @@ import {
   surfaceHealthFindings,
 } from "./health-notify";
 import { showMainNote, tellMainNote } from "./main-note-news";
-import { resolveDistillPipeline } from "./ops-run";
+import {
+  landApproved,
+  registerNapkinChanges,
+  tellWaiting,
+} from "./main-note-waits";
+import { resolveBundledNapkinCli, resolveDistillPipeline } from "./ops-run";
 import {
   type ClaimSourceEntry,
   DISTILL_CLAIM_CUSTOM_TYPE,
@@ -752,6 +758,29 @@ export default function (pi: ExtensionAPI) {
   registerDistillChildGuard(pi);
   keepTyped(pi);
   showMainNote(pi);
+  /** What the person said yes to gets into the vault, as a run of its own. */
+  const landMainNote = (ctx: ExtensionContext, vault: string) =>
+    landApproved(
+      ctx,
+      vault,
+      () => {
+        const cli = resolveBundledNapkinCli();
+        const napkin = cli === undefined ? ["napkin"] : [process.execPath, cli];
+        return {
+          cli: [...napkin, "--vault", vault],
+          env: {
+            NAPKIN_DISTILL_DEFAULT_BRANCH: detectDefaultBranch(vault),
+            NAPKIN_DISTILL_ORIGIN: "origin",
+          },
+        };
+      },
+      () => tellMainNote(pi, ctx.mode, vault),
+    );
+  registerNapkinChanges(
+    pi,
+    (cwd) => resolveDistillVault(cwd)?.contentPath,
+    landMainNote,
+  );
 
   let intervalHandle: ReturnType<typeof setInterval> | null = null;
   let countdownHandle: ReturnType<typeof setInterval> | null = null;
@@ -1122,6 +1151,8 @@ export default function (pi: ExtensionAPI) {
         resolveDistillErrorDir(vaultContentPath),
       );
       tellMainNote(pi, ctx.mode, vaultContentPath);
+      tellWaiting(ctx, vaultContentPath);
+      if (ctx.hasUI) void landMainNote(ctx, vaultContentPath);
     } catch {
       // Failure surfacing is advisory; never block session_start on it.
     }
@@ -2480,6 +2511,7 @@ export default function (pi: ExtensionAPI) {
           const startSha = readRunState(stateFilePath)?.startSha;
           postOverlapNoticeOnCompletion(rctx, vaultContentPath, startSha);
           tellMainNote(pi, rctx.mode, vaultContentPath, startSha);
+          tellWaiting(rctx, vaultContentPath);
         },
         checkFailure: () => findDistillErrorLogForBranch(errorDir, branchShort),
         checkOutcome: () => findDistillOutcomeForBranch(errorDir, branchShort),

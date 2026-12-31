@@ -1572,7 +1572,8 @@ if [ "$PIPELINE" = "ops" ]; then
     # The shim routes the child's `napkin` to the same CLI with --vault
     # pinned: pi runs at the parent's cwd, which need not be in the vault.
     # It lives under .napkin/distill/, which the fence never lets the child
-    # write.
+    # write. It sees the words the shell made of the command, so it has the
+    # last say on them: only this run's ops file, scratch and vault.
     SHIM_DIR="$OPS_INTERNAL_DIR/bin"
     if ! mkdir -p "$SHIM_DIR"; then
       log_error "failed to mkdir shim dir: $SHIM_DIR"
@@ -1582,6 +1583,27 @@ if [ "$PIPELINE" = "ops" ]; then
       printf '#!/usr/bin/env bash\n'
       printf '# Auto-generated distill napkin shim (ops run): the vault is pinned\n'
       printf '# and napkin land is the only writer. Removed with the scratch dir.\n'
+      printf 'ops=%q scratch=%q vault=%q\n' "$OPS_FILE" "$SCRATCH" "$LAND_VAULT"
+      cat <<'SHIM'
+own() {
+  case "$1" in
+    --ops) [ "$2" = "$ops" ] || [ "$2" -ef "$ops" ] ;;
+    --scratch) [ "$2" -ef "$scratch" ] ;;
+    --vault) [ "$2" -ef "$vault" ] ;;
+  esac && return
+  printf 'napkin: %s %s is not this distill run'"'"'s own\n' "$1" "$2" >&2
+  exit 2
+}
+flag=
+for word; do
+  [ -z "$flag" ] || own "$flag" "$word"
+  flag=
+  case "$word" in
+    --ops | --scratch | --vault) flag=$word ;;
+    --ops=* | --scratch=* | --vault=*) own "${word%%=*}" "${word#*=}" ;;
+  esac
+done
+SHIM
       printf 'exec'
       printf ' %q' "${LAND_CMD[@]}"
       printf ' --vault %q "$@"\n' "$LAND_VAULT"

@@ -33,11 +33,19 @@ import {
   promptFor,
 } from "../shared/distill/prompt.ts";
 import {
+  afterOps,
+  mainOps,
+  sizeOf,
+  tooLong,
+} from "../shared/distill/waiting.ts";
+import {
   type DistillWait,
   distillWait,
   dueAt,
   latestAt,
 } from "../shared/distill/when.ts";
+
+import { type Asks, mainNoteTasks } from "./main-note.ts";
 
 type Any = any;
 
@@ -95,6 +103,8 @@ export type App = {
   readonly fork?: Any;
   /** Whether this person is the one the notes belong to: only they can allow a vault nobody allowed yet. */
   owner?(person: string, context: Any): Promise<boolean>;
+  /** Has a change of NAPKIN.md asked, which then waits for the owner's yes. Without it such a change is saved as any other. */
+  readonly asks?: Asks;
   /** Said to the person who asks for a run in a chat whose machine doesn't have the landing step. */
   readonly elsewhere?: string;
   log(message: string): void;
@@ -145,6 +155,9 @@ type Run = {
   vault?: string;
   /** The notes chats start with that this run keeps, when the fork was told about them, and which were too long then. */
   kept?: KeptPaths;
+  /** Where the vault is, and what NAPKIN.md would say after the yes this waits for. */
+  home?: string;
+  waits?: { was: string; to: string };
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
 };
@@ -476,6 +489,22 @@ export function startNotes(
   );
 }
 
+/** Whether this path in a repository, whose folder the vault can be, is one of these notes. */
+const isOneOf = (notes: readonly string[], path: string): boolean =>
+  notes.some((note) =>
+    `/${path}`.toLowerCase().endsWith(`/${note}`.toLowerCase()),
+  );
+
+/** Whether a landing stopped at a conflict in one of these notes. A note's own line can look like a note's name there: then it counts as one. */
+export const inConflict = (
+  got: { readonly [field: string]: string },
+  notes: readonly string[],
+): boolean =>
+  got.outcome === "merge" &&
+  text64(String(got.conflicts ?? ""))
+    .split("\n")
+    .some((line) => line.startsWith("=== ") && isOneOf(notes, line.slice(4)));
+
 /** Asked again, once per round, with what was wrong and never the secret itself. */
 export function againPrompt(problems: readonly string[]): string {
   return (
@@ -604,7 +633,7 @@ export function distillExtension(app: App) {
     runtime: Any,
     input: Any,
     one: Run,
-    merge?: { ops: string; id: string },
+    merge?: { ops: string; id: string; both?: string },
   ) => {
     const id = await tx.createTask(
       Fork,
@@ -719,6 +748,45 @@ export function distillExtension(app: App) {
       entry: { kind: app.name + ":saved", data },
       requestId: "pc-notes:" + String(runtime.taskId) + ":" + key,
     });
+
+  const main =
+    app.asks === undefined
+      ? undefined
+      : mainNoteTasks({
+          name: app.name,
+          asks: app.asks,
+          log: (message) => app.log(message),
+          tell,
+          read: async (env, file, context) => {
+            const got = await run(
+              env,
+              ["sh", "-c", 'if [ -e "$1" ]; then cat -- "$1"; fi', "sh", file],
+              context,
+            );
+            if (got.code !== 0) throw new Error("the note can't be read");
+            return got.out;
+          },
+          land: (env, vault, id, what, context) => {
+            const land = app.land();
+            return landWith(
+              env,
+              // One that looks for the vault itself takes no path.
+              withVault(land, land.includes("--docs") ? undefined : vault, [
+                "--label",
+                labelOf(app.chat(id).name, String(id)),
+                ...(what === undefined
+                  ? []
+                  : ["--run", what.run, "--through", String(id) + "-0"]),
+              ]),
+              { "--ops-file": what?.ops },
+              context,
+            ).then(({ root, conflicts, ...got }) => ({
+              ...got,
+              root: text64(root ?? ""),
+              conflicts: text64(conflicts ?? ""),
+            }));
+          },
+        });
 
   const definition: Any = {
     name: app.name + ":distill",
@@ -969,6 +1037,7 @@ export function distillExtension(app: App) {
             startedAt: now,
             leftMs: Number(check.max ?? 10) * 60_000,
             round: 1,
+            home: vaultPath,
             ...(vault === undefined ? {} : { vault }),
             ...(notes === undefined
               ? {}
@@ -1042,8 +1111,28 @@ export function distillExtension(app: App) {
           writesKeptNote(parseAnswer(String(said.text))?.ops, kept.notes)
             ? await whoSaid(runtime, Number(one.fork), one.at, context)
             : { said: [], foreign: [] };
+        /** NAPKIN.md as this run read it, and its ops in it. */
+        const was = kept?.texts?.[MAIN_NOTE] ?? "";
+        const mainAfter = (ops: unknown[]) => {
+          const [main] = mainOps(ops as Any[]);
+          return app.asks === undefined || main.length === 0
+            ? undefined
+            : afterOps(was, main);
+        };
+        const mainProblems = (ops: unknown[]): string[] => {
+          const after = mainAfter(ops);
+          if (after === undefined) return [];
+          if ("problem" in after) return [`${MAIN_NOTE}: ${after.problem}`];
+          const { length, limit } = sizeOf(after.text);
+          return tooLong(was, after.text)
+            ? [
+                `${MAIN_NOTE} would be ${length} characters and may have ${limit}: say less`,
+              ]
+            : [];
+        };
         const problemsOf = (doc: { ops: unknown[]; summary?: unknown }) => [
           ...opsProblems(doc),
+          ...mainProblems(doc.ops),
           ...(kept !== undefined
             ? keptNoteProblems(doc.ops, kept, wrote, foreign)
             : writesKeptNote(doc.ops, [MAIN_NOTE])
@@ -1060,15 +1149,21 @@ export function distillExtension(app: App) {
               failed: "the agent that writes them stopped: " + said.text,
             });
           // No usable answer is no resolution: the land says once more what is open, and the rounds end it.
-          if (merge !== undefined)
+          if (merge !== undefined) {
             return go({
               ...one,
               phase: "land",
               ...merge,
-              resolved: JSON.stringify(parseResolved(said.text)),
+              // Never one that chats start with (issue #351): it wasn't asked about any (inConflict).
+              resolved: JSON.stringify(
+                parseResolved(said.text).filter(
+                  ({ path }) => !isOneOf(kept?.notes ?? [MAIN_NOTE], path),
+                ),
+              ),
               tries: 0,
               late: 0,
             });
+          }
           const doc = parseAnswer(said.text);
           if (doc === undefined)
             return one.round < ROUNDS
@@ -1111,8 +1206,13 @@ export function distillExtension(app: App) {
               doc.summary = "notes from a chat";
           }
           // Without a note of its own too, as the CLI's wrapper does: the land carries what else changed in the vault.
+          const after = mainAfter(doc.ops);
+          if (after !== undefined) [, doc.ops] = mainOps(doc.ops);
           return go({
             ...one,
+            ...(after !== undefined && "text" in after && after.text !== was
+              ? { waits: { was, to: after.text } }
+              : {}),
             phase: "land",
             ops: JSON.stringify({ ...doc, ops: withoutQuotes(doc.ops) }),
             id: idOf(runtime) + "-" + one.startedAt + "-" + one.round,
@@ -1149,26 +1249,35 @@ export function distillExtension(app: App) {
         const about = app.chat(id);
         const env = await runtime.env(context);
         const none = JSON.parse(ops).ops.length === 0;
-        const got =
+        const kepts: readonly string[] = one.kept?.notes ?? [MAIN_NOTE];
+        const save = (alone: boolean) =>
+          landWith(
+            env,
+            withVault(app.land(), task.state.checkpoint.vault, [
+              "--label",
+              labelOf(about.name, String(id)),
+              // Without notes there is no list: the landing step then settles a conflict itself, keeping both texts.
+              ...(alone
+                ? []
+                : ["--run", land, "--through", String(id) + "-" + one.at]),
+            ]),
+            alone ? {} : { "--ops-file": ops, "--resolved-file": resolved },
+            context,
+          );
+        let got =
           env === undefined
             ? { outcome: "failed", say: "the machine is not there" }
-            : await landWith(
-                env,
-                withVault(app.land(), task.state.checkpoint.vault, [
-                  "--label",
-                  labelOf(about.name, String(id)),
-                  // Without notes there is no list: the landing step then settles a conflict itself, keeping both texts.
-                  ...(none
-                    ? []
-                    : ["--run", land, "--through", String(id) + "-" + one.at]),
-                ]),
-                none ? {} : { "--ops-file": ops, "--resolved-file": resolved },
-                context,
-              );
+            : await save(none);
+        // A note chats start with is never settled by the fork, whose answer nobody reads first (issue #351): both texts stay.
+        if (inConflict(got, kepts)) {
+          await save(true);
+          got = await save(false);
+          if (inConflict(got, kepts))
+            got = { outcome: "busy", say: "these notes are being written" };
+        }
         const say = String(got.say ?? got.outcome);
         const root = text64(String(got.root ?? ""));
         const { ops: changes } = JSON.parse(ops) as { ops: Any[] };
-        const kepts: readonly string[] = one.kept?.notes ?? [MAIN_NOTE];
         const shown =
           env !== undefined &&
           got.outcome === "landed" &&
@@ -1329,6 +1438,10 @@ export function distillExtension(app: App) {
       end: async (task: Any, runtime: Any, context: Any) => {
         const { fork, at, heard, startedAt, miss, saved, keep, failed, vault } =
           task.state.checkpoint;
+        // One that failed is run again as a whole, and finds this again.
+        const waits: Run["waits"] = keep
+          ? task.state.checkpoint.waits
+          : undefined;
         const id = runtime.conversationId;
         const env = await runtime.env(context);
         // Its place goes to the next run; one that is never given back ends by its age.
@@ -1375,7 +1488,11 @@ export function distillExtension(app: App) {
               saved !== null ? "saved" : "failed",
               line,
             );
-          else if (failed === undefined && task.input?.now === true)
+          else if (
+            failed === undefined &&
+            waits === undefined &&
+            task.input?.now === true
+          )
             await say(tx, chat, "Distill found nothing to save.");
           const kept = await tx.doc(KeptDoc, id);
           const further = keep && at > kept.through;
@@ -1397,6 +1514,12 @@ export function distillExtension(app: App) {
             delete kept.failures;
           }
           kept.doneAt = runtime.now();
+          if (waits !== undefined)
+            await main?.propose(tx, id, {
+              vault: task.state.checkpoint.home ?? app.vaultPath,
+              run: `${idOf(runtime)}-${startedAt}`,
+              ...waits,
+            });
           // Put away, so the list of subagents keeps what is running apart; its name is free for the next run.
           if (fork !== "")
             await tx.createTask(
@@ -1669,7 +1792,14 @@ export function distillExtension(app: App) {
   return {
     name: app.name + ":distill",
     byHand,
-    tasks: [Distill, Arm],
+    tasks: [
+      Distill,
+      Arm,
+      ...(main === undefined ? [] : [main.Propose, main.Write]),
+    ],
+    /** The owner said yes: written once for each question, in a commit of the host's. False: it was made already. */
+    approved: main?.approved,
+    look: main?.look,
     hooks: [
       {
         task: GENERATION,

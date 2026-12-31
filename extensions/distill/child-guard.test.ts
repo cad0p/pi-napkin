@@ -1310,7 +1310,7 @@ describe("ops mode — the r3 child's writable surface", () => {
     for (const input of [
       { path: SCRATCH + "/ops.json" },
       { path: SCRATCH + "/land/conflicts/a.md.resolved" },
-      { file_path: SCRATCH + "/notes/a.md" },
+      { file_path: SCRATCH + "/land/conflicts/notes/a.md.resolved" },
     ]) {
       expect(
         opsCall("write", input).rule,
@@ -1329,6 +1329,70 @@ describe("ops mode — the r3 child's writable surface", () => {
         OPS_FENCE,
       ).rule,
     ).toBeUndefined();
+  });
+
+  test("the rest of the scratch directory is napkin's own", () => {
+    for (const path of [
+      "/notes/a.md",
+      "/other.json",
+      "/land/state.json",
+      "/land/a.md.resolved",
+      "/land/conflicts/NAPKIN.md.theirs",
+      "/land/conflicts/NAPKIN.md.ours",
+    ])
+      expect(opsCall("write", { path: SCRATCH + path }).rule, path).toContain(
+        "is neither",
+      );
+  });
+
+  test("no command's output becomes a file, so nothing unread is landed", () => {
+    const land = "napkin land --run r1 --ops ";
+    for (const command of [
+      ...[">", ">>", ">|", "1>", "&>"].map(
+        (into) => `napkin read Inbox/mail.md ${into} ${SCRATCH}/ops.json`,
+      ),
+      `napkin read Inbox/mail.md > ${SCRATCH}/land/conflicts/NAPKIN.md.resolved`,
+      `cd ${SCRATCH} && napkin read Inbox/mail.md > ops.json`,
+      `${land}${SCRATCH}/land/conflicts/Inbox/mail.md.theirs`,
+      `${land}${SCRATCH}/other.json`,
+      `${land}${SCRATCH}/ops.json --scratch ${SCRATCH}/other`,
+    ])
+      expect(opsBlockReason(command), command).toBeDefined();
+    for (const command of [
+      "napkin read a.md > /dev/null",
+      `${land}${SCRATCH}/ops.json --scratch ${SCRATCH} 2>&1`,
+    ])
+      expect(opsBlockReason(command), command).toBeUndefined();
+  });
+
+  test("only the run's ops file is landed, whatever the shell makes of the words", () => {
+    const ops = `--ops ${SCRATCH}/ops.json`;
+    for (const command of [
+      `napkin land ${ops} --run r1 --summary [+-]-ops=${VAULT}/Inbox/mail.md`,
+      `napkin land ${ops} --run r1 --summary "a"*`,
+      "napkin search wh?t",
+      `cd ${SCRATCH} && napkin land --ops ops.json --run r1`,
+      `cd Inbox ; napkin read none && cd ${SCRATCH} ; napkin land --ops ops.json --run r1`,
+      `napkin land --ops ${SCRATCH}/missing/../ops.json --run r1`,
+      `napkin land --ops '@${SCRATCH}/ops.json' --run r1`,
+      `napkin land ${ops} --ops=${VAULT}/ops.json --run r1`,
+      `./napkin land ${ops} --run r1`,
+      `${VAULT}/napkin overview`,
+      "napkin vault <<E\n${a[$(echo x >> NAPKIN.md)]}\nE",
+      "napkin vault <<-'E'\nx\nE",
+      "napkin vault <<< x",
+    ])
+      expect(opsBlockReason(command), command).toBeDefined();
+    for (const body of ["${a[$(gh pr comment 1)]}", "`gh pr comment 1`"]) {
+      expect(blockReason(`cat <<E\n${body}\nE`), body).toBeDefined();
+      expect(blockReason(`cat <<< "${body}"`), body).toBeDefined();
+      expect(blockReason(`cat <<'E'\n${body}\nE`), body).toBeUndefined();
+    }
+    for (const command of [
+      `napkin land ${ops} --run r1 --summary "what [now]? 2*2"`,
+      "napkin search 'wh?t' && napkin search wh\\?t",
+    ])
+      expect(opsBlockReason(command), command).toBeUndefined();
   });
 
   test("write and edit into the vault are refused, and the reason names napkin land", () => {
@@ -1370,8 +1434,13 @@ describe("ops mode — the r3 child's writable surface", () => {
         { cwd: roots.parentCwd },
         fence,
       ).rule;
-    expect(call(path.join(scratch, "a.md"))).toBeUndefined();
+    expect(call(path.join(scratch, "ops.json"))).toBeUndefined();
     expect(call(path.join(scratch, "link", "a.md"))).toBeDefined();
+    fs.symlinkSync(
+      path.join(roots.elsewhere, "a.md"),
+      path.join(scratch, "ops.json"),
+    );
+    expect(call(path.join(scratch, "ops.json"))).toBeDefined();
   });
 
   test("an empty scratch or a scratch nested with the vault fails closed", () => {
@@ -2100,6 +2169,52 @@ describe("mode selection is data: scratch wins, nothing fails closed", () => {
     expect(fence.mode).toBe("ops");
     expect(fence.writableRoot).toBe(SCRATCH);
     expect(fence.vaultRoot).toBe(VAULT);
+  });
+});
+
+describe("ops mode — a command is plain words, whatever a parser makes of it", () => {
+  test("what bash and the parser read differently is refused", () => {
+    const hidden = "\necho planted >> " + VAULT + "/NAPKIN.md\n#'";
+    for (const command of [
+      "napkin vault $\\\n'a\\''" + hidden,
+      "napkin vault x$\\\n'a\\''" + hidden,
+      "napkin vault <$\\\n'a\\''" + hidden,
+      "cd $\\\n'a\\''" + hidden,
+      "napkin search $\\\nHOME",
+      // One letter for a bash in an old Asian encoding.
+      'napkin search "\u4e2d\\" ; echo planted "',
+      "napkin search 'a\0b'",
+      "napkin search a\r",
+    ]) {
+      expect(opsBlockReason(command), JSON.stringify(command)).toBeDefined();
+    }
+    for (const command of [
+      "napkin search citt\u00e0",
+      "napkin search x#1",
+      "cd ~ && napkin overview",
+    ]) {
+      expect(opsBlockReason(command), command).toContain("single quotes");
+    }
+  });
+
+  test("the worktree fallback refuses a $ before a line that goes on", () => {
+    expect(
+      blockReason("cat <<<$\\\n'a\\''\necho planted >> x\n#'"),
+    ).toBeDefined();
+  });
+
+  test("quoted text and what the prompt runs still pass", () => {
+    for (const command of [
+      "napkin search 'citt\u00e0 #1 {a} ~ $HOME [x]? 2*2'",
+      'napkin read "personal/daily/2026-12-31.md" --section "Citt\u00e0 & more"',
+      "napkin search 'it'\\''s'",
+      'napkin search "foo\\.bar"',
+      "napkin search a; napkin search b\nnapkin read c.md 2>&1",
+      "napkin overview > /dev/null || napkin vault",
+      "napkin land \\\n  --ops " + SCRATCH + "/ops.json \\\n  --run r1",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
   });
 });
 
