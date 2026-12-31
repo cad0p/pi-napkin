@@ -120,12 +120,15 @@ const napkin = (
     );
   });
 
-/** Lands `ops`. Where GitHub has other lines in the same place both stay, in every note: nobody is there to choose. */
+/**
+ * Lands `ops`; false when they don't fit the note as GitHub has it. Where GitHub has other lines in the same place as this
+ * computer, both stay, in every note: nobody is there to choose.
+ */
 async function land(
   landing: Landing,
   run: string,
   ops: readonly unknown[],
-): Promise<void> {
+): Promise<boolean> {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-yes-"));
   try {
     const file = path.join(scratch, "ops.json");
@@ -145,7 +148,8 @@ async function land(
       }
       got = await napkin(landing, scratch, [...args, "--continue"]);
     }
-    if (got.code !== 0) throw new Error(got.out.slice(-600));
+    if (got.code !== 0 && got.code !== 13) throw new Error(got.out.slice(-600));
+    return got.code === 0;
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -156,6 +160,8 @@ export const bothIn = (hunks: string): string =>
   bothSides(`=== ${MAIN_NOTE}\n${hunks}`)[0]?.text ?? "";
 
 const MOVED = `${MAIN_NOTE} was written by somebody else after your yes, so nothing was written over it.`;
+const BEHIND = (vault: string): string =>
+  `${vault} has commits that GitHub doesn't have, so what GitHub has can't get in. Run git pull there.`;
 /** One landing at a time in this process. */
 let landingNow = false;
 
@@ -177,19 +183,26 @@ export async function landApproved(
     const landing = how();
     for (const { id, now, text } of approved) {
       const run = `yes-${id}-${Date.now().toString(36)}`;
-      if (readNote(vault) !== text) {
-        // First what else changed, here and on GitHub: then the note here is the newest one.
-        await land(landing, `${run}-0`, []);
-        if (readNote(vault) === now)
-          await land(landing, run, landOps(now, text));
+      let is = readNote(vault);
+      // Saved by an earlier try, or somebody wrote the same.
+      let done = is === text;
+      if (is === now) {
+        done = await land(landing, run, landOps(now, text));
+        // GitHub's note says something else there: that one comes in first.
+        if (!done) await land(landing, `${run}-0`, []);
+        is = readNote(vault);
+        if (!done && is === now) throw new Error(BEHIND(vault));
       }
-      const is = readNote(vault);
-      if (is === text) {
+      if (done) {
         store().taken(id);
         landed();
+        if (is === now)
+          ctx.ui.notify(
+            `Your change of ${MAIN_NOTE} is on GitHub, but not here yet: ${BEHIND(vault)}`,
+            "warning",
+          );
         continue;
       }
-      if (is === now) throw new Error("the note is as it was");
       const left = moved({ now, text }, is);
       if (left !== undefined)
         store().propose({
@@ -214,9 +227,9 @@ export async function landApproved(
   }
 }
 
+const EDIT = "Edit the text";
 const YES = "Approve";
-const EDIT = "Change the text first";
-const NO = "Not now";
+const NO = "Decline";
 
 /** The lines a yes would take out and put in, a sign nobody sees by its name. */
 export const changedLines = (now: string, text: string): string[] => {
@@ -259,7 +272,8 @@ async function answer(
         "",
         ...changedLines(waits.now, text).map(paint),
       ].join("\n"),
-      [YES, EDIT, NO],
+      // An Enter too many decides nothing.
+      [EDIT, YES, NO],
     );
     if (said === undefined) return;
     if (said === EDIT) {
