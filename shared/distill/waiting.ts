@@ -117,15 +117,13 @@ export function bothOf(base: string, first: string, second: string): string {
   return withHunks(base, [...mine, ...rest]);
 }
 
-/** By what a change is known again after a no: its words, whatever stands around them. */
+/** By what a change is known again after a no: its words and signs such as "C#", whatever punctuation stands around them. */
 const keyOf = (base: string, { from, to, lines }: Hunk): string => {
-  const words = (text: readonly string[]) =>
-    text
-      .join(" ")
-      .normalize("NFKC")
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .trim();
+  const words = (text: readonly string[]) => {
+    const all = text.join(" ").normalize("NFKC").toLowerCase();
+    const bare = all.replace(/[\s.,;:!?'"“”‘’`*_()[\]–—-]+/g, " ").trim();
+    return bare === "" ? all.trim() : bare;
+  };
   return `${words(linesOf(base).slice(from, to))} > ${words(lines)}`;
 };
 
@@ -172,8 +170,8 @@ const isMain = (path: unknown): boolean =>
 /** The ops of NAPKIN.md, and the others. */
 export function mainOps<T extends Op>(ops: readonly T[]): [T[], T[]] {
   return [
-    ops.filter((op) => isMain(op.path)),
-    ops.filter((op) => !isMain(op.path)),
+    ops.filter((op) => isMain(op?.path)),
+    ops.filter((op) => !isMain(op?.path)),
   ];
 }
 
@@ -185,7 +183,9 @@ const HEAD = /^---[ \t]*\n(?:[\s\S]*?\n)?---[ \t]*(?:\n|$)/;
 export function sizeOf(note: string): { length: number; limit: number } {
   const text = note.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const head = HEAD.exec(text)?.[0] ?? "";
-  const own = Number(/^max_chars:[ \t]*(\d+)[ \t]*$/m.exec(head)?.[1] ?? 0);
+  const own = Number(
+    /^max_chars:[ \t]*(\d+)[ \t]*(?:#.*)?$/m.exec(head)?.[1] ?? 0,
+  );
   return {
     length: [...text.slice(head.length).trim()].length,
     limit: own > 0 ? own : MOST,
@@ -198,27 +198,8 @@ export function tooLong(now: string, text: string): boolean {
   return length > limit && length > sizeOf(now).length;
 }
 
-/**
- * Each note in the text of a conflict (`=== path`, then the note with both sides between git's marks) with both sides'
- * lines kept, one after the other: nothing in it that somebody hadn't written there.
- */
-export function bothSides(conflicts: string): { path: string; text: string }[] {
-  const notes: { path: string; lines: string[] }[] = [];
-  let base = false;
-  for (const line of conflicts.split("\n")) {
-    const path = /^=== (.+\.md)$/.exec(line)?.[1];
-    if (path !== undefined) {
-      notes.push({ path, lines: [] });
-      base = false;
-    } else if (line.startsWith("||||||| ")) base = true;
-    else if (line === "=======" || /^(?:<{7}|>{7}) /.test(line)) base = false;
-    else if (!base) notes.at(-1)?.lines.push(line);
-  }
-  return notes.map(({ path, lines }) => ({
-    path,
-    text: `${lines.join("\n").replace(/\n+$/, "")}\n`,
-  }));
-}
+/** How a note with other line ends is read here. */
+export const plainEnds = (text: string): string => text.replace(/\r\n?/g, "\n");
 
 const HEADING = /^(#{1,6})\s+(.*?)\s*$/;
 
@@ -295,11 +276,13 @@ export function afterOps(
 }
 
 /**
- * The ops with which napkin land makes `text` out of `now`, and out of nothing else: the anchor is all between the
- * first and the last changed line, with as many lines around it as make it stand there once.
+ * The ops with which napkin land makes `text` out of the note that says `raw`, and out of nothing else: the anchor is all
+ * between the first and the last changed line, with as many lines around it as make it stand there once. WHOLE LINES, their
+ * ends included: GitHub's note can have more words in one of them, and those are its owner's too.
  */
-export function landOps(now: string, text: string): Op[] {
+export function landOps(raw: string, text: string): Op[] {
   const path = "NAPKIN.md";
+  const now = plainEnds(raw);
   if (now === text) return [];
   if (now.trim() === "") return [{ op: "create", path, body: text }];
   const hunks = hunksOf(now, text);
@@ -319,6 +302,10 @@ export function landOps(now: string, text: string): Op[] {
     from = Math.max(0, from - 1);
     to = Math.min(lines.length, to + 1);
   }
+  const whole = (put: string): string => {
+    const lined = `${from > 0 ? "\n" : ""}${put}${to < lines.length ? "\n" : ""}`;
+    return raw.includes("\r\n") ? lined.replace(/\n/g, "\r\n") : lined;
+  };
   const put = then.slice(from, end()).join("\n");
-  return [{ op: "replace", path, old: cut(), new: put }];
+  return [{ op: "replace", path, old: whole(cut()), new: whole(put) }];
 }

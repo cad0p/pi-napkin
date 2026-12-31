@@ -9,9 +9,9 @@
 import { MAIN_NOTE } from "../extensions/steering/note-rules.ts";
 import {
   bothOf,
-  bothSides,
   landOps,
   moved,
+  plainEnds,
 } from "../shared/distill/waiting.ts";
 
 type Any = any;
@@ -60,14 +60,8 @@ type Host = {
     env: Any,
     vault: string,
     chat: unknown,
-    /** Without ops only what else changed is saved, and what GitHub has comes in. */
-    what:
-      | {
-          readonly run: string;
-          readonly ops: string;
-          readonly resolved?: string;
-        }
-      | undefined,
+    /** Without ops only what else changed is saved, and what GitHub has comes in; of a note in conflict both texts stay. */
+    what: { readonly run: string; readonly ops: string } | undefined,
     context: Any,
   ): Promise<{ readonly [field: string]: string }>;
   tell(
@@ -142,7 +136,7 @@ export function mainNoteTasks(host: Host) {
         propose: trying("not asked for yet", async (task, runtime, context) => {
           const { vault } = task.input as Proposal | Look;
           const env = await machine(runtime, context);
-          const now = await host.read(env, noteOf(vault), context);
+          const now = plainEnds(await host.read(env, noteOf(vault), context));
           const id = runtime.conversationId;
           if ("look" in task.input) {
             const run = "look-" + String(runtime.taskId);
@@ -154,7 +148,7 @@ export function mainNoteTasks(host: Host) {
             return runtime.commit(() => DONE, context);
           }
           const { run, was, to } = task.input as Proposal;
-          const wanted = bothOf(was, now, to);
+          const wanted = bothOf(plainEnds(was), now, plainEnds(to));
           if (wanted !== now)
             await host.asks.propose(
               { machine: idOf(env), vault, run, now, to: wanted },
@@ -196,11 +190,8 @@ export function mainNoteTasks(host: Host) {
           const chat = await runtime.conversation(id, context);
           const run =
             "yes-" + question.replace(/[^A-Za-z0-9-]+/g, "").slice(-60);
-          const land = (what?: {
-            run: string;
-            ops: string;
-            resolved?: string;
-          }) => host.land(env, vault, id, what, context);
+          const land = (what?: { run: string; ops: string }) =>
+            host.land(env, vault, id, what, context);
           const saved = (got: { readonly [field: string]: string }) =>
             runtime.commit(async (tx: Any) => {
               await host.tell(tx, chat, runtime, "saved", {
@@ -213,29 +204,28 @@ export function mainNoteTasks(host: Host) {
               });
               return DONE;
             }, context);
-          let is = await host.read(env, noteOf(vault), context);
+          const raw = await host.read(env, noteOf(vault), context);
+          let is = plainEnds(raw);
           // A landing of this task whose answer was lost, or somebody wrote the same.
           if (is === text) return saved({});
           if (is === now) {
             const ops = JSON.stringify({
               version: 1,
               summary: "a change of " + MAIN_NOTE + " its owner approved",
-              ops: landOps(now, text),
+              ops: landOps(raw, text),
             });
             let got = await land({ run, ops });
-            // GitHub has other lines in the same place: they are the owner's as well, so both stay.
-            if (got.outcome === "merge")
-              got = await land({
-                run,
-                ops,
-                resolved: JSON.stringify(bothSides(String(got.conflicts))),
-              });
+            // Some note has other lines on GitHub in the same place: they are the owner's as well, so both stay.
+            if (got.outcome === "merge") {
+              await land();
+              got = await land({ run, ops });
+            }
             if (got.outcome === "landed") return saved(got);
             if (got.outcome !== "ops")
               throw new Error(String(got.say ?? got.outcome));
             // It doesn't fit the note as GitHub has it: that one comes in first.
             await land();
-            is = await host.read(env, noteOf(vault), context);
+            is = plainEnds(await host.read(env, noteOf(vault), context));
             if (is === now) throw new Error(String(got.say));
           }
           // Written by somebody meanwhile: what the owner approved was a change of another text.

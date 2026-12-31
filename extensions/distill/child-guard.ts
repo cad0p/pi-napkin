@@ -281,7 +281,6 @@ import {
 } from "../../shared/distill/waiting.ts";
 import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
-import { reconstructEdit } from "../steering/frontmatter.ts";
 import {
   isAgentFile,
   MAIN_NOTE,
@@ -2425,17 +2424,16 @@ export function appendDistillChildRefusal(
 }
 
 /** What this run would change in NAPKIN.md: the person is asked, whatever becomes of the rest of the run. */
-type Proposals = { ops?: Change; settled?: Change };
+type Proposal = { change?: Change };
 
 /**
  * How a run settles a conflict in a note chats start with (issue #351): both sides' lines stay, and no word of the run's gets
- * into it unread. What it would have made of NAPKIN.md is asked.
+ * into it unread.
  */
 function settleKept(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   { mode, writableRoot, vaultRoot }: DistillChildFence,
-  proposals: Proposals,
 ): string | undefined {
   if (ctx === undefined || mode !== "ops") return undefined;
   if (writableRoot === undefined || vaultRoot === undefined) return undefined;
@@ -2446,26 +2444,18 @@ function settleKept(
     realpathDeepestAncestor(conflicts),
     realpathDeepestAncestor(resolveToCwdLikePi(String(input.path), ctx.cwd)),
   );
-  const note = file.replace(/\.resolved$/, "");
+  const note = file.replace(/\.resolved$/i, "");
   if (
     note === file ||
-    !keptNotes(ctx.cwd, vaultRoot).notes.some((one) => one.path === note)
+    !keptNotes(ctx.cwd, vaultRoot).notes.some((one) =>
+      // napkin names it from the top of the repository, which the vault can be a folder of.
+      `/${note}`.toLowerCase().endsWith(`/${one.path}`.toLowerCase()),
+    )
   )
     return undefined;
-  if (event.toolName === "edit")
-    return `write the whole ${file} with the write tool`;
-  const side = (name: string): string | undefined => {
-    const at = path.join(conflicts, `${note}.${name}`);
-    return fs.existsSync(at) ? fs.readFileSync(at, "utf-8") : undefined;
-  };
-  const hunks = side("hunks");
-  // Deleted on one side: the note as the other one has it.
-  const both =
-    hunks === undefined ? (side("theirs") ?? side("ours")) : bothIn(hunks);
-  if (both === undefined) return `${note} has no conflict to settle`;
-  const to = String(input.content);
-  if (note === MAIN_NOTE && !tooLong(both, to))
-    proposals.settled = { was: both, to };
+  const both = bothIn(path.join(conflicts, note));
+  if (both === undefined)
+    return `${note} has no two sides that can be put together; leave it as it is`;
   input.content = both;
   return undefined;
 }
@@ -2492,38 +2482,25 @@ function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
-  proposals: Proposals,
+  proposal: Proposal,
 ): string[] {
   if (ctx?.sessionManager === undefined || fence.vaultRoot === undefined)
     return [];
-  if (event.toolName !== "write" && event.toolName !== "edit") return [];
-  const input = event.input as {
-    path?: unknown;
-    content?: unknown;
-    edits?: { oldText: string; newText: string }[];
-  };
+  // What an edit leaves behind can't be told: pi matches loosely, and checks all edits of a message before it does the first.
+  if (event.toolName === "edit" && fence.mode === "ops")
+    return ["write the whole file again with the write tool"];
+  if (event.toolName !== "write") return [];
+  const input = event.input as { content?: unknown };
   let doc: { ops?: unknown };
   try {
-    const content =
-      event.toolName === "write"
-        ? input.content
-        : reconstructEdit(
-            resolveToCwdLikePi(String(input.path), ctx.cwd),
-            input.edits ?? [],
-          );
-    doc = JSON.parse(String(content));
+    doc = JSON.parse(String(input.content));
   } catch {
-    // No JSON, or an edit that fails by itself: napkin land refuses such a file.
+    // No JSON: napkin land refuses such a file.
     return [];
   }
   const { notes, long, texts } = keptNotes(ctx.cwd, fence.vaultRoot);
   const kept = { notes: notes.map(({ path }) => path), long, texts };
   const ops = doc?.ops;
-  // The file on disk has no quotes any more, so a change to it can't be checked.
-  if (event.toolName === "edit" && writesKeptNote(ops, [MAIN_NOTE]))
-    return [
-      `with a change to ${MAIN_NOTE} in it, write the whole ops file again with the write tool, "said" included`,
-    ];
   if (!writesKeptNote(ops, kept.notes)) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(
@@ -2561,8 +2538,7 @@ function keptProblems(
       foreign.push(textIn(one.content));
   });
   const problems = keptNoteProblems(ops, kept, said, foreign);
-  if (problems.length > 0 || event.toolName !== "write" || !Array.isArray(ops))
-    return problems;
+  if (problems.length > 0 || !Array.isArray(ops)) return problems;
   // napkin land gets no op of NAPKIN.md: the person is asked first.
   const [main, others] = mainOps(ops as Op[]);
   if (main.length > 0) {
@@ -2570,7 +2546,7 @@ function keptProblems(
     const problem = mainProblem(was, main);
     if (problem !== undefined) return [problem];
     const after = afterOps(was, main);
-    if ("text" in after) proposals.ops = { was, to: after.text };
+    if ("text" in after) proposal.change = { was, to: after.text };
   }
   // Nor does it know the quotes: they have done their work here.
   input.content = JSON.stringify(
@@ -2600,13 +2576,12 @@ export function registerDistillChildGuard(
 ): void {
   const snapshot = snapshotDistillChildEnv(options.env ?? process.env);
   const { vaultRoot, runId = "" } = snapshot.fence;
-  const proposals: Proposals = {};
-  const ask = (which: keyof Proposals): void => {
-    const change = proposals[which];
-    if (change === undefined || vaultRoot === undefined) return;
+  const proposal: Proposal = {};
+  const ask = (): void => {
+    if (proposal.change === undefined || vaultRoot === undefined) return;
     try {
-      askFor(vaultRoot, `${runId}-${which}`, change);
-      delete proposals[which];
+      askFor(vaultRoot, runId, proposal.change);
+      delete proposal.change;
     } catch (error) {
       appendDistillChildRefusal(snapshot.errorDir, {
         toolName: "ask",
@@ -2614,11 +2589,7 @@ export function registerDistillChildGuard(
       });
     }
   };
-  pi.on("agent_end", () => {
-    ask("ops");
-    // A change of the note as the landing leaves it, so not before that.
-    ask("settled");
-  });
+  pi.on("agent_end", ask);
   pi.on("tool_call", (event, ctx) => {
     if (!snapshot.isChild) return undefined;
     const decision = evaluateDistillChildCall(
@@ -2627,14 +2598,14 @@ export function registerDistillChildGuard(
       snapshot.fence,
     );
     if (decision.rule === undefined) {
-      const unsettled = settleKept(event, ctx, snapshot.fence, proposals);
+      const unsettled = settleKept(event, ctx, snapshot.fence);
       const problems =
         unsettled === undefined
-          ? keptProblems(event, ctx, snapshot.fence, proposals)
+          ? keptProblems(event, ctx, snapshot.fence, proposal)
           : [unsettled];
       if (problems.length === 0) {
         // Before the run lands: it may be stopped right after.
-        if (/\bland\b/.test(bashCommandOf(event.input) ?? "")) ask("ops");
+        if (/\bland\b/.test(bashCommandOf(event.input) ?? "")) ask();
         return undefined;
       }
       const rule = problems.join("; ");

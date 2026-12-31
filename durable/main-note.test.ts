@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { afterOps, bothSides } from "../shared/distill/waiting.ts";
+import { afterOps } from "../shared/distill/waiting.ts";
+import { inConflict } from "./distill.ts";
 import { type Asks, mainNoteTasks, type Waits } from "./main-note.ts";
 
 /** One chat of an app that asks: the note, what is asked, and the tasks as the engine would run them. */
@@ -13,6 +14,8 @@ function app(note: string, waits: Waits = "here") {
     landings: 0,
     offline: false,
     lost: false,
+    /** Another note has two versions, until a landing without ops keeps both. */
+    conflict: false,
   };
   const tasks: { definition: any; input: any; status: string }[] = [];
   const asks: Asks = {
@@ -29,14 +32,12 @@ function app(note: string, waits: Waits = "here") {
     land: async (_env, _vault, _chat, what): Promise<any> => {
       here.landings++;
       if (what === undefined) {
+        here.conflict = false;
         here.note = here.github ?? here.note;
         here.github = undefined;
         return { outcome: "nothing" };
       }
-      if (what.resolved !== undefined) {
-        here.note = JSON.parse(what.resolved)[0].text;
-        return { outcome: "landed", sha: "2" };
-      }
+      if (here.conflict) return { outcome: "merge" };
       const after = afterOps(
         here.github ?? here.note,
         JSON.parse(what.ops).ops,
@@ -163,6 +164,14 @@ describe("after the owner's yes", () => {
     ]);
   });
 
+  it("a conflict in another note is settled by a landing without it first", async () => {
+    const it = app(NOTE);
+    it.here.conflict = true;
+    await it.yes(LATER);
+    await it.run();
+    expect(it.here).toMatchObject({ note: LATER, landings: 3 });
+  });
+
   it("a landing whose answer was lost isn't done twice", async () => {
     const it = app(NOTE);
     it.here.lost = true;
@@ -204,10 +213,16 @@ describe("after the owner's yes", () => {
   });
 });
 
-it("both sides of a conflict are the owner's lines", () => {
-  const text =
-    "=== NAPKIN.md\n# Shop\n<<<<<<< a\n- at 10\n||||||| b\n- at 9\n=======\n- at 8\n>>>>>>> c\n";
-  expect(bothSides(text)).toEqual([
-    { path: "NAPKIN.md", text: "# Shop\n- at 10\n- at 8\n" },
-  ]);
+it("the landing step settles a conflict in a note chats start with, never the run", () => {
+  const got = (conflicts: string, outcome = "merge") => ({
+    outcome,
+    conflicts: btoa(conflicts),
+  });
+  const notes = ["NAPKIN.md", "work/shop.md"];
+  for (const path of ["NAPKIN.md", "notes/napkin.md", "work/shop.md"])
+    expect(inConflict(got(`=== a.md\nx\n=== ${path}\ny\n`), notes)).toBe(true);
+  expect(inConflict(got("=== a.md\nNAPKIN.md\n=== shop.md\n"), notes)).toBe(
+    false,
+  );
+  expect(inConflict(got("=== NAPKIN.md\n", "ops"), notes)).toBe(false);
 });

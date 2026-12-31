@@ -25,17 +25,17 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
-  rmdirSync,
   rmSync,
   statSync,
   watch,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   bothOf,
   declinedBy,
   moved,
+  plainEnds,
   proposed,
   sizeOf,
   tooLong,
@@ -55,7 +55,10 @@ export type Waits = Place &
   };
 /** `draft`: what the person has made of the text, where that is something else. */
 export type Shown = Waits & { readonly draft?: string };
-export type Approved = Omit<Waits, "stamp">;
+/** `by`: who is landing it now, where more than one process could. */
+export type Approved = Omit<Waits, "stamp"> & {
+  readonly by?: { readonly pid: number; readonly at: number };
+};
 /** "gone": nothing was left of it, because the note says it already or says something else there. */
 export type How = "yes" | "no" | "gone";
 type Held = {
@@ -119,11 +122,21 @@ const withChat = (chats: readonly Chat[], chat: Chat | undefined): Chat[] =>
             one.conversation !== chat.conversation,
         ),
       ].slice(0, CHATS);
+/** Longer than any landing takes. */
+const LANDS_MS = 30 * 60_000;
+function busy({ pid, at }: { readonly pid: number; readonly at: number }) {
+  if (Date.now() - at > LANDS_MS) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Somebody else's process is one too.
+    return codeOf(error) === "EPERM";
+  }
+}
 /** What a yes says of the text it is for: the sha256 of its bytes, in hex. */
 export const shaOf = (text: string): string =>
   createHash("sha256").update(text, "utf8").digest("hex");
-/** A text box writes plain line ends, and a pasted text may not. */
-const plainEnds = (text: string): string => text.replace(/\r\n?/g, "\n");
 const codeOf = (error: unknown): unknown =>
   (error as { readonly code?: unknown }).code;
 
@@ -143,8 +156,12 @@ export function noteStore({
   readonly log?: (message: string) => void;
 }) {
   const file = join(folder, "main-note.json");
-  const shared = texts !== undefined && texts !== "" && existsSync(texts);
   const own = join(folder, "waiting");
+  const shared =
+    texts !== undefined &&
+    texts !== "" &&
+    resolve(texts) !== resolve(own) &&
+    existsSync(texts);
   const place = shared ? texts : own;
   const watchers = new Set<() => void>();
 
@@ -161,7 +178,7 @@ export function noteStore({
     } catch (error) {
       // Kept beside the new one, never written over.
       log(`the changes of NAPKIN.md that wait can't be read: ${String(error)}`);
-      renameSync(file, `${file}.unreadable`);
+      renameSync(file, `${file}.${Date.now()}.unreadable`);
       return NOTHING;
     }
   }
@@ -170,6 +187,7 @@ export function noteStore({
   function alone<T>(run: () => T): T {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const lock = join(folder, "lock");
+    const mine = join(lock, randomUUID());
     const pause = new Int32Array(new SharedArrayBuffer(4));
     for (;;) {
       try {
@@ -178,17 +196,20 @@ export function noteStore({
       } catch (error) {
         if (codeOf(error) !== "EEXIST") throw error;
         try {
-          if (Date.now() - statSync(lock).mtimeMs > HELD_MS) rmdirSync(lock);
+          if (Date.now() - statSync(lock).mtimeMs > HELD_MS)
+            rmSync(lock, { recursive: true });
           else Atomics.wait(pause, 0, 0, 20);
         } catch (gone) {
           if (codeOf(gone) !== "ENOENT") throw gone;
         }
       }
     }
+    writeFileSync(mine, "");
     try {
       return run();
     } finally {
-      rmSync(lock, { recursive: true, force: true });
+      // Not the next one's, when this one took too long.
+      if (existsSync(mine)) rmSync(lock, { recursive: true, force: true });
     }
   }
 
@@ -539,6 +560,35 @@ export function noteStore({
           ended: ending(held, id, "no"),
         });
         return OK;
+      });
+    },
+
+    /** Whether this process may land it: one at a time, until it is taken or that process is gone. */
+    claim(id: string): boolean {
+      return alone(() => {
+        const held = read();
+        const one = held.approved.find((other) => other.id === id);
+        if (one === undefined || (one.by !== undefined && busy(one.by)))
+          return false;
+        const by = { pid: process.pid, at: Date.now() };
+        save(held, {
+          approved: held.approved.map((other) =>
+            other === one ? { ...one, by } : other,
+          ),
+        });
+        return true;
+      });
+    },
+
+    /** Not landed after all: anybody may try again. */
+    free(id: string): void {
+      alone(() => {
+        const held = read();
+        save(held, {
+          approved: held.approved.map(({ by, ...one }) =>
+            one.id === id || by === undefined ? one : { ...one, by },
+          ),
+        });
       });
     },
 

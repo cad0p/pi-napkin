@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   afterOps,
-  bothSides,
   declinedBy,
   hunksOf,
   landOps,
@@ -66,9 +65,10 @@ describe("the ops of NAPKIN.md", () => {
     { op: "replace", path: "./napkin.md" },
     { op: "append", path: "work/shop.md" },
     { op: "daily", namespace: "work" },
+    null as never,
   ];
   it("are told from the others", () => {
-    expect(mainOps(ops)).toEqual([[ops[0]], [ops[1], ops[2]]]);
+    expect(mainOps(ops)).toEqual([[ops[0]], ops.slice(1)]);
   });
 
   it("put a text in as it is, dollar signs too", () => {
@@ -119,13 +119,22 @@ it("lands exactly the approved text, on one place of the note", () => {
   }
 });
 
-it("keeps both sides of a conflict and no mark", () => {
-  const conflict =
-    "=== NAPKIN.md\n# Me\n<<<<<<< ours\nPorto\n||||||| base\nRome\n=======\nOslo\n>>>>>>> theirs\n- tea\n\n=== a.md\nx\n";
-  expect(bothSides(conflict)).toEqual([
-    { path: "NAPKIN.md", text: "# Me\nPorto\nOslo\n- tea\n" },
-    { path: "a.md", text: "x\n" },
-  ]);
+it("doesn't fit a line that has more words on GitHub, and keeps the note's line ends", () => {
+  const [op] = landOps(NOTE, LISBON);
+  const longer = NOTE.replace("in Rome.", "in Rome. Since 2020 in Oslo.");
+  expect(longer).not.toContain(op?.old);
+  const [windows] = landOps(NOTE.replace(/\n/g, "\r\n"), LISBON);
+  expect(windows).toMatchObject({
+    old: "\r\nI live in Rome.\r\n",
+    new: "\r\nI live in Lisbon.\r\n",
+  });
+});
+
+it("tells a no to one thing from another that differs by a sign", () => {
+  const no = (line: string) => declinedBy({ now: NOTE, text: NOTE + line });
+  expect(no("Use C++.")).not.toEqual(no("Use C#."));
+  expect(no("- Use C++")).toEqual(no("Use C++."));
+  expect(no("---")).not.toEqual(no("***"));
 });
 
 it("counts the length as napkin does", () => {

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -137,6 +138,23 @@ test("a folder for the texts that comes later takes over what lies in the store'
   expect(existsSync(join(top, "own/waiting"))).toBe(false);
   store.decline(id);
   expect(readdirSync(texts)).toEqual([]);
+});
+
+test("one process lands a yes, until it gives up or is gone", () => {
+  propose("1", TEN);
+  const at = seen();
+  store.approve(at);
+  expect([store.claim(at.id), store.claim(at.id)]).toEqual([true, false]);
+  store.free(at.id);
+  expect(store.claim(at.id)).toBe(true);
+  // A process that ended in the middle.
+  const file = join(top, "own/main-note.json");
+  const { pid } = spawnSync(process.execPath, ["-e", ""]);
+  const held = readFileSync(file, "utf8");
+  writeFileSync(file, held.replace(`"pid":${process.pid}`, `"pid":${pid}`));
+  expect(store.claim(at.id)).toBe(true);
+  store.taken(at.id);
+  expect(store.claim(at.id)).toBe(false);
 });
 
 test("a save by somebody else's editor is told", async () => {

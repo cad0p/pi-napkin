@@ -3,7 +3,7 @@
  * for this computer). A distill's child proposes (child-guard.ts); the person answers with /napkin-changes in any chat of that
  * vault; a yes is landed by this process, as a commit of its own, and stays written down until that is done.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,12 +21,13 @@ import {
 } from "../../shared/distill/note-store.ts";
 import {
   bothOf,
-  bothSides,
   hunksOf,
   landOps,
   moved,
+  plainEnds,
 } from "../../shared/distill/waiting.ts";
 import { MAIN_NOTE } from "../steering/note-rules.ts";
+import { runGit } from "./distill-workspace.ts";
 
 /** What a distill made out of the note that said `was`. */
 export type Change = { readonly was: string; readonly to: string };
@@ -43,7 +44,8 @@ const placeOf = (vault: string) => ({
   vault: fs.realpathSync(vault),
 });
 
-function readNote(vault: string): string {
+/** As it is in the file, line ends included. */
+function rawNote(vault: string): string {
   try {
     return fs.readFileSync(path.join(vault, MAIN_NOTE), "utf-8");
   } catch (error) {
@@ -52,10 +54,12 @@ function readNote(vault: string): string {
   }
 }
 
+const readNote = (vault: string): string => plainEnds(rawNote(vault));
+
 /** Asks for a change; the same `run` again asks nothing new. */
 export function askFor(vault: string, run: string, { was, to }: Change): void {
   const now = readNote(vault);
-  const wanted = bothOf(was, now, to);
+  const wanted = bothOf(plainEnds(was), now, plainEnds(to));
   if (wanted !== now)
     store().propose({ ...placeOf(vault), run, now, to: wanted });
 }
@@ -140,12 +144,14 @@ async function land(
     const conflicts = path.join(scratch, "land", "conflicts");
     if (got.code === 13 && fs.existsSync(conflicts)) {
       for (const name of fs.readdirSync(conflicts, { recursive: true })) {
-        const note = path.join(conflicts, String(name));
-        if (note.endsWith(".md.hunks"))
-          fs.writeFileSync(
-            note.replace(/hunks$/, "resolved"),
-            bothIn(fs.readFileSync(note, "utf-8")),
+        const file = path.join(conflicts, String(name));
+        if (!file.endsWith(".hunks")) continue;
+        const both = bothIn(file.slice(0, -".hunks".length));
+        if (both === undefined)
+          throw new Error(
+            `${String(name).slice(0, -".hunks".length)} changed here and on GitHub, and the two can't be put together by themselves.`,
           );
+        fs.writeFileSync(file.replace(/hunks$/, "resolved"), both);
       }
       got = await napkin(landing, scratch, [...args, "--continue"]);
     }
@@ -156,9 +162,37 @@ async function land(
   }
 }
 
-/** A conflict's text with both sides' lines kept. */
-export const bothIn = (hunks: string): string =>
-  bothSides(`=== ${MAIN_NOTE}\n${hunks}`)[0]?.text ?? "";
+/**
+ * A note in conflict with both sides' lines kept, from the sides napkin laid down beside `stem`; one that was deleted on one
+ * side comes back as the other has it. Undefined for what is no note, or can't be read as text.
+ */
+export function bothIn(stem: string): string | undefined {
+  if (!stem.endsWith(".md")) return undefined;
+  const sides = ["ours", "base", "theirs"].map((side) => `${stem}.${side}`);
+  if (!sides.every((side) => fs.existsSync(side))) return undefined;
+  const merged = spawnSync("git", ["merge-file", "-p", "--union", ...sides], {
+    encoding: "utf-8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  // napkin takes such a line of the note's own for a mark git left behind.
+  return merged.status === 0
+    ? merged.stdout.replace(/^(?=={7}|<{7}|>{7})/gm, " ")
+    : undefined;
+}
+
+/** Whether an earlier try got this yes into the vault's history, and only its end wasn't written down. */
+const landedBefore = (vault: string, id: string): boolean =>
+  runGit(vault, [
+    "log",
+    "-n",
+    "1",
+    "--format=%H",
+    "--fixed-strings",
+    `--grep=Distill-Run: yes-${id}-`,
+    "HEAD",
+    "--remotes=origin",
+    "--",
+  ]).stdout.trim() !== "";
 
 const MOVED = `${MAIN_NOTE} was written by somebody else after your yes, so nothing was written over it.`;
 const BEHIND = (vault: string): string =>
@@ -178,19 +212,24 @@ export async function landApproved(
 ): Promise<void> {
   if (landingNow) return;
   landingNow = true;
+  let mine: string | undefined;
   try {
     const { approved } = held(vault);
     if (approved.length === 0) return;
     const landing = how();
     for (const { id, now, text } of approved) {
-      const run = `yes-${id}-${Date.now().toString(36)}`;
+      // Another pi has it.
+      if (!store().claim(id)) continue;
+      mine = id;
+      const at = Date.now().toString(36);
       let is = readNote(vault);
       // Saved by an earlier try, or somebody wrote the same.
-      let done = is === text;
-      if (is === now) {
-        done = await land(landing, run, landOps(now, text));
+      let done = is === text || landedBefore(vault, id);
+      if (!done && is === now) {
+        const ops = landOps(rawNote(vault), text);
+        done = await land(landing, `yes-${id}-${at}`, ops);
         // GitHub's note says something else there: that one comes in first.
-        if (!done) await land(landing, `${run}-0`, []);
+        if (!done) await land(landing, `before-${id}-${at}`, []);
         is = readNote(vault);
         if (!done && is === now) throw new Error(BEHIND(vault));
       }
@@ -219,6 +258,7 @@ export async function landApproved(
       );
     }
   } catch (error) {
+    if (mine !== undefined) store().free(mine);
     ctx.ui.notify(
       `Your change of ${MAIN_NOTE} isn't saved yet. It is tried again when pi starts, or with /${COMMAND}. ${error instanceof Error ? error.message : String(error)}`,
       "warning",
@@ -278,7 +318,12 @@ async function answer(
     );
     if (said === undefined) return;
     if (said === EDIT) {
-      const typed = await ctx.ui.editor(`${MAIN_NOTE} after your yes`, text);
+      const typed = await ctx.ui.editor(
+        `${MAIN_NOTE} after your yes`,
+        // Signs that would steer the terminal, and that nobody wants in a note.
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: they are what is taken out
+        text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""),
+      );
       if (typed === undefined) continue;
       const kept = store().keep({ id, stamp, text: typed });
       if (!kept.ok) ctx.ui.notify(kept.text, "warning");

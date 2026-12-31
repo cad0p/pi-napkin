@@ -425,13 +425,13 @@ export const CHANGES_ASKED = [
   "--no-textconv",
 ] as const;
 
-/** A sign nobody sees, or that breaks or turns a line, by its name. Joiners stay: words and emoji are written with them. */
+/** A sign nobody sees, or that breaks or turns a line, by its name. Joiners and forms stay where words and emoji are written with them. */
 export const named = (line: string): string =>
   line
     .replace(/\r$/, "")
     .replace(/\t/g, " ")
     .replace(
-      /(?![\u200c\u200d])(?:[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|[\u{e0100}-\u{e01ef}])/gu,
+      /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|[\u{e0100}-\u{e01ef}]|(?<!\p{Lo}|\p{M}|\p{S})(?:\u200c|\u200d)|\u034f|[\u115f\u1160\u2800\u3164\uffa0]|[\ufe00-\ufe0e]|(?<![\p{S}\d#*\u203c\u2049])\ufe0f/gu,
       (sign) => {
         const code = sign.codePointAt(0) ?? 0;
         return `[U+${code.toString(16).toUpperCase().padStart(4, "0")}]`;
