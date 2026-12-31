@@ -1,7 +1,7 @@
 /**
- * A change of NAPKIN.md that waits for the person's yes: every new chat follows that note, so nothing gets into it unasked.
- * There is one waiting change, whichever chats it comes from, and always as a change of the note as it is now. This says
- * what becomes of it; where it is kept and who is asked is the app's.
+ * A change that waits for the person's yes, of a note that chats start with: NAPKIN.md, and the note of a folder. Later chats
+ * follow them, so nothing gets into one unasked. There is one waiting change for each note, whichever chats it comes from, and
+ * always as a change of the note as it is now. This says what becomes of it; where it is kept and who is asked is the app's.
  * Lines are the unit: where two changes touch the same lines, one of them goes, never half of each. Changes side by side, and
  * lines added in the same place, all stay: the person sees the text before it counts.
  * PURE, NO IMPORTS: see prompt.ts.
@@ -161,25 +161,32 @@ export function moved(
 
 type Op = { readonly [field: string]: unknown };
 
-const isMain = (path: unknown): boolean =>
+/** A note by its name, however an op spells the path. */
+const nameOf = (path: unknown): string =>
   String(path ?? "")
     .replace(/^(?:\.?\/)+/, "")
+    .replace(/\/{2,}/g, "/")
     .replace(/\.md$/i, "")
-    .toLowerCase() === "napkin";
+    .toLowerCase();
 
-/** The ops of NAPKIN.md, and the others. */
-export function mainOps<T extends Op>(ops: readonly T[]): [T[], T[]] {
-  return [
-    ops.filter((op) => isMain(op?.path)),
-    ops.filter((op) => !isMain(op?.path)),
-  ];
+/** The ops of each note that is `asked` for, and the others. */
+export function askedOps<T extends Op>(
+  ops: readonly T[],
+  asked: readonly string[],
+): { readonly by: { note: string; ops: T[] }[]; readonly others: T[] } {
+  const by = asked.flatMap((note) => {
+    const own = ops.filter((op) => nameOf(op?.path) === nameOf(note));
+    return own.length > 0 ? [{ note, ops: own }] : [];
+  });
+  const taken = new Set(by.flatMap((one) => one.ops));
+  return { by, others: ops.filter((op) => !taken.has(op)) };
 }
 
 /** What such a note may have without a `max_chars` of its own (napkin's NAPKIN_MAX_CHARS), its frontmatter not counted. */
 const MOST = 1200;
 const HEAD = /^---[ \t]*\n(?:[\s\S]*?\n)?---[ \t]*(?:\n|$)/;
 
-/** How long NAPKIN.md is as napkin counts it, and how long it may be. */
+/** How long such a note is as napkin counts it, and how long it may be. */
 export function sizeOf(note: string): { length: number; limit: number } {
   const text = note.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const head = HEAD.exec(text)?.[0] ?? "";
@@ -218,8 +225,9 @@ function headingsOf(lines: readonly string[]) {
   });
 }
 
-/** What NAPKIN.md says after its ops, as napkin land would write it, or why one doesn't fit. `now`: "" for no note. */
+/** What `note` says after its ops, as napkin land would write it, or why one doesn't fit. `now`: "" for no note. */
 export function afterOps(
+  note: string,
   now: string,
   ops: readonly Op[],
 ): { text: string } | { problem: string } {
@@ -231,16 +239,24 @@ export function afterOps(
       if (parts.length === 2) text = parts.join(put);
       else if (parts.length > 2)
         return {
-          problem: `"old" stands ${parts.length - 1} times in NAPKIN.md; copy more of the lines around it`,
+          problem: `"old" stands ${parts.length - 1} times in ${note}; copy more of the lines around it`,
         };
       else if (put === "" || !text.includes(put))
-        return { problem: '"old" isn\'t in NAPKIN.md; copy it exactly' };
+        return { problem: `"old" isn't in ${note}; copy it exactly` };
       continue;
     }
     const add = String((op.op === "create" ? op.body : op.text) ?? "").replace(
       /\n+$/,
       "",
     );
+    // Only a note that isn't there yet gets the frontmatter an op brings.
+    if (op.op === "create" && text.trim() === "" && Object(op.frontmatter) === op.frontmatter) {
+      const head = Object.entries(op.frontmatter as Op).map(
+        ([key, value]) => `${key}: ${JSON.stringify(value)}`,
+      );
+      text = `${[...(head.length > 0 ? ["---", ...head, "---", ""] : []), add].join("\n")}\n`;
+      continue;
+    }
     if (add === "") continue;
     const lines = text.replace(/\n+$/, "").split("\n");
     let end = lines.length;
@@ -253,7 +269,7 @@ export function afterOps(
       const [found, more] = headings.filter((one) => one.text === wanted);
       if (found === undefined || more !== undefined)
         return {
-          problem: `the heading "${wanted}" isn't in NAPKIN.md exactly once`,
+          problem: `the heading "${wanted}" isn't in ${note} exactly once`,
         };
       start = found.at + 1;
       end =
@@ -276,12 +292,34 @@ export function afterOps(
 }
 
 /**
+ * What a distill may ask for: `note` as it would be after its ops, or why it can't be asked. One that is over its limit
+ * already may only get shorter, and doesn't have to fit at once.
+ */
+export function wantedOf(
+  note: string,
+  now: string,
+  ops: readonly Op[],
+): { text: string } | { problem: string } {
+  const after = afterOps(note, now, ops);
+  if ("problem" in after) return { problem: `${note}: ${after.problem}` };
+  const [is, was] = [sizeOf(after.text), sizeOf(now)];
+  return is.length <= is.limit || is.length < was.length
+    ? after
+    : {
+        problem: `${note} would be ${is.length} characters and may have ${is.limit}: say less`,
+      };
+}
+
+/**
  * The ops with which napkin land makes `text` out of the note that says `raw`, and out of nothing else: the anchor is all
  * between the first and the last changed line, with as many lines around it as make it stand there once. WHOLE LINES, their
  * ends included: GitHub's note can have more words in one of them, and those are its owner's too.
  */
-export function landOps(raw: string, text: string): Op[] {
-  const path = "NAPKIN.md";
+export function landOps(
+  path: string,
+  raw: string,
+  text: string,
+): Op[] {
   const now = plainEnds(raw);
   if (now === text) return [];
   if (now.trim() === "") return [{ op: "create", path, body: text }];

@@ -1,8 +1,8 @@
 /**
  * What a distill may not do to the notes that chats start with: the vault's NAPKIN.md, which every chat gets, and a
  * folder's note. Later chats follow them, so no sentence gets into one that only somebody or something else than the
- * person said: a weak model copies an instruction planted in a file word for word, whatever its prompt says. And one that
- * is already too long isn't changed at all, nor how long one may be.
+ * person said: a weak model copies an instruction planted in a file word for word, whatever its prompt says. How long one
+ * may be isn't changed either, and one that is already too long only where the person is asked for it first.
  * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces. In
  * NAPKIN.md one name is enough, "lives in Lisbon" goes wrong by a single word, and each change there names the person's
  * words it rests on. Whether those words mean the change it can't tell, nor that they pasted text of somebody else's.
@@ -78,7 +78,9 @@ const noteOf = (path: unknown): string =>
 export type KeptPaths = {
   readonly notes: readonly string[];
   readonly long: readonly string[];
-  /** What those that aren't too long say now, whole files by path; none from a host that can't say it. */
+  /** Those whose change waits for the person's yes; none from a host that can't ask. */
+  readonly asked?: readonly string[];
+  /** What they say now, whole files by path; none from a host that can't say it. */
   readonly texts?: { readonly [path: string]: string };
 };
 
@@ -340,8 +342,8 @@ export function foreignNameProblems(
 }
 
 /**
- * A note that is already over its limit (`long`) is left as it is: nothing added, cut or put right, so that no text of
- * the person's goes away without them. Who wants a line of it changed asks in a chat.
+ * A note that is already over its limit (`long`) is left as it is where nobody is asked: nothing added, cut or put right, so
+ * that no text of the person's goes away without them. Who wants a line of it changed asks in a chat.
  */
 export function longNoteProblems(
   ops: unknown,
@@ -400,13 +402,17 @@ export function limitProblems(
 /** Everything of this file about one ops document. */
 export const keptNoteProblems = (
   ops: unknown,
-  { notes, long, texts = {} }: KeptPaths,
+  { notes, long, asked = [], texts = {} }: KeptPaths,
   said: readonly string[],
   foreign: readonly string[],
 ): string[] => {
   const own = [textOf(texts, { path: "NAPKIN.md" }), ...said];
   return [
-    ...longNoteProblems(ops, long),
+    ...longNoteProblems(
+      ops,
+      // Where the person is asked it may get shorter (waiting.ts, wantedOf).
+      long.filter((note) => !asked.includes(note)),
+    ),
     ...limitProblems(ops, notes, texts),
     ...unsaidProblems(ops, notes, said),
     ...plantedProblems(ops, notes, own, foreign, texts),
