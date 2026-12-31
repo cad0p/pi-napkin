@@ -18,10 +18,9 @@ import {
 } from "../extensions/steering/note-rules.ts";
 import { chatName } from "../shared/distill/chat-name.ts";
 import {
-  CHANGES_ASKED,
   type KeptPaths,
+  keptNoteOf,
   keptNoteProblems,
-  mainNoteChanges,
   withoutQuotes,
   writesKeptNote,
 } from "../shared/distill/folder-note-ops.ts";
@@ -1180,31 +1179,11 @@ export function distillExtension(app: App) {
                 ).out,
               )
             : [];
-        // The commit holds this run's changes alone: what else changed in the vault has one of its own.
-        const shown =
-          env !== undefined &&
-          got.outcome === "landed" &&
-          writesKeptNote(changes, [MAIN_NOTE])
-            ? await run(
-                env,
-                [
-                  "git",
-                  ...(root === "" ? [] : ["-C", root]),
-                  "show",
-                  ...CHANGES_ASKED,
-                  String(got.sha ?? ""),
-                  "--",
-                  `:(glob)**/${MAIN_NOTE}`,
-                ],
-                context,
-              )
-            : undefined;
-        const main =
-          shown === undefined
-            ? []
-            : shown.code === 0
-              ? mainNoteChanges(shown.out)
-              : [`Which lines can't be shown here: git show ${got.sha ?? ""}`];
+        // New chats start with these notes, so the person is told of each change to them.
+        const kepts = one.kept?.notes ?? [MAIN_NOTE];
+        const starts = kepts.filter((note: string) =>
+          changes.some((op) => keptNoteOf(op.path, kepts) === note),
+        );
         const chat = await runtime.conversation(id, context);
         const kept: Kept | undefined = await runtime.snapshot(
           KeptDoc,
@@ -1236,7 +1215,7 @@ export function distillExtension(app: App) {
               ...new Set([
                 ...doc.ops.flatMap((op: Any) =>
                   op.path !== undefined
-                    ? [op.path]
+                    ? [keptNoteOf(op.path, kepts) ?? op.path]
                     : days.length > 0
                       ? []
                       : [op.namespace + "/daily"],
@@ -1251,7 +1230,7 @@ export function distillExtension(app: App) {
               saved: {
                 paths,
                 ...(days.length === 0 ? {} : { days }),
-                ...(main.length === 0 ? {} : { main }),
+                ...(starts.length === 0 ? {} : { starts }),
                 sha: String(got.sha ?? ""),
                 where: String(got.where ?? "github"),
                 // The repository's real path: with the commit id, all a git view needs.

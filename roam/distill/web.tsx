@@ -1,5 +1,7 @@
 // The one quiet line under an answer: which notes were written from this chat, each a link into Docs, or why none were.
-// Its first words open the commit beside the chat: exactly what was written.
+// Its first words open the commit beside the chat: exactly what was written. A note new chats start with says that it
+// changed, and the word opens what the commit did to that note alone. Both are Pi Roam's own Changes screen, and a
+// note's name opens the note in Docs: the owner's, so nobody else gets a button (the server refuses them too).
 // The entry is passive (no model message), so the chat's agent never reads it and the cache stays whole.
 import type { Entry } from "@earendil-works/pi-durable";
 import {
@@ -8,6 +10,7 @@ import {
   plugin,
   Translations,
 } from "@earendil-works/pi-roam/v1";
+import { useMe } from "@earendil-works/pi-roam/v1/web";
 import {
   type EntryRendererProps,
   entryRenderer,
@@ -26,7 +29,9 @@ type Saved = {
   readonly paths?: readonly string[];
   /** Which of them are the day's note. */
   readonly days?: readonly string[];
-  /** The lines of NAPKIN.md that changed, "- before" and "+ after": every new chat follows it, so the person sees them here. */
+  /** Which of them new chats start with: NAPKIN.md and the note of the chat's folder. */
+  readonly starts?: readonly string[];
+  /** An older version's: the lines of NAPKIN.md that changed. */
   readonly main?: readonly string[];
   readonly where?: string;
   /** The commit's full id, and the full path of its repository on the chat's machine. */
@@ -59,14 +64,22 @@ function addressOf(root: string | undefined, path: string): string | undefined {
 
 function Line({ entry }: EntryRendererProps<Saved>) {
   const side = useSessionSide();
+  const me = useMe();
+  const owner = me?.kind === "person" && me.owner === true;
   const { root, sha } = entry.data ?? {};
   const show =
     PATCHED &&
+    owner &&
     side !== undefined &&
     root?.startsWith("/") &&
     FULL_ID.test(sha ?? "")
       ? // A slice's own patch lets the Changes pane show one commit; the published types know a conversation only.
-        () => side.open(ChangesPaneToken, { root, commit: sha } as never)
+        (file?: string) =>
+          side.open(ChangesPaneToken, {
+            root,
+            commit: sha,
+            ...(file === undefined ? {} : { file }),
+          } as never)
       : undefined;
   const paths = Array.isArray(entry.data?.paths)
     ? entry.data.paths.filter((one) => typeof one === "string")
@@ -81,10 +94,12 @@ function Line({ entry }: EntryRendererProps<Saved>) {
   if (typeof entry.data?.said === "string")
     return <p className={styles.line}>{entry.data.said}</p>;
   if (paths.length === 0) return null;
-  const main = Array.isArray(entry.data?.main)
-    ? entry.data.main.filter((one) => typeof one === "string")
-    : [];
-  const saved = (
+  const starts: readonly string[] = Array.isArray(entry.data?.starts)
+    ? entry.data.starts
+    : Array.isArray(entry.data?.main)
+      ? ["NAPKIN.md"]
+      : [];
+  return (
     <p className={styles.line}>
       {show === undefined ? (
         "Saved to your notes"
@@ -92,7 +107,7 @@ function Line({ entry }: EntryRendererProps<Saved>) {
         <button
           type="button"
           className={styles.show}
-          onClick={show}
+          onClick={() => show()}
           title="Show what was written"
         >
           Saved to your notes
@@ -100,11 +115,15 @@ function Line({ entry }: EntryRendererProps<Saved>) {
       )}
       :{" "}
       {paths.map((path, at) => {
+        const file = path.split("/").at(-1) ?? path;
+        const changed = starts.includes(path);
         const name =
           path.endsWith("/daily") || entry.data?.days?.includes(path) === true
             ? "today's note"
-            : path.replace(/\.md$/, "").split("/").at(-1);
-        const href = addressOf(root, path);
+            : changed
+              ? file
+              : file.replace(/\.md$/, "");
+        const href = owner ? addressOf(root, path) : undefined;
         return (
           <span key={path}>
             {at > 0 ? ", " : ""}
@@ -115,18 +134,26 @@ function Line({ entry }: EntryRendererProps<Saved>) {
                 {name}
               </a>
             )}
+            {!changed ? null : show === undefined ? (
+              " changed"
+            ) : (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  className={styles.show}
+                  onClick={() => show(path)}
+                  aria-label={`changed: show what changed in ${file}`}
+                  title={`Show what changed in ${file}`}
+                >
+                  changed
+                </button>
+              </>
+            )}
           </span>
         );
       })}
     </p>
-  );
-  if (main.length === 0) return saved;
-  return (
-    <>
-      {saved}
-      <p className={styles.line}>NAPKIN.md changed:</p>
-      <pre className={styles.changed}>{main.join("\n")}</pre>
-    </>
   );
 }
 
