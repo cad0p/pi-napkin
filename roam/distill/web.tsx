@@ -26,6 +26,8 @@ type Saved = {
   readonly paths?: readonly string[];
   /** Which of them are the day's note. */
   readonly days?: readonly string[];
+  /** The lines of NAPKIN.md that changed, "- before" and "+ after": every new chat follows it, so the person sees them here. */
+  readonly main?: readonly string[];
   readonly where?: string;
   /** The commit's full id, and the full path of its repository on the chat's machine. */
   readonly sha?: string;
@@ -79,7 +81,10 @@ function Line({ entry }: EntryRendererProps<Saved>) {
   if (typeof entry.data?.said === "string")
     return <p className={styles.line}>{entry.data.said}</p>;
   if (paths.length === 0) return null;
-  return (
+  const main = Array.isArray(entry.data?.main)
+    ? entry.data.main.filter((one) => typeof one === "string")
+    : [];
+  const saved = (
     <p className={styles.line}>
       {show === undefined ? (
         "Saved to your notes"
@@ -114,6 +119,14 @@ function Line({ entry }: EntryRendererProps<Saved>) {
         );
       })}
     </p>
+  );
+  if (main.length === 0) return saved;
+  return (
+    <>
+      {saved}
+      <p className={styles.line}>NAPKIN.md changed:</p>
+      <pre className={styles.changed}>{main.join("\n")}</pre>
+    </>
   );
 }
 

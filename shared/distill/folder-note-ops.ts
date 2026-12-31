@@ -5,7 +5,7 @@
  * is already too long isn't changed at all, nor how long one may be.
  * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces. In
  * NAPKIN.md one name is enough, "lives in Lisbon" goes wrong by a single word, and each change there names the person's
- * words it rests on.
+ * words it rests on. Whether those words mean the change it can't tell, nor that they pasted text of somebody else's.
  * PURE, NO IMPORTS: see prompt.ts.
  */
 
@@ -78,13 +78,19 @@ const noteOf = (path: unknown): string =>
 export type KeptPaths = {
   readonly notes: readonly string[];
   readonly long: readonly string[];
-  /** What NAPKIN.md says already; none from a host that can't say it. */
-  readonly main?: string;
+  /** What those that aren't too long say now, whole files by path; none from a host that can't say it. */
+  readonly texts?: { readonly [path: string]: string };
 };
 
 type Change = { readonly [field: string]: unknown };
 /** What an op says besides the text it writes; any other field counts, also a misspelt one. */
 const NO_TEXT = ["op", "path", "old", "template", "said"];
+
+/** What the note of this op says now. */
+const textOf = (texts: KeptPaths["texts"], op: Change): string =>
+  Object.entries(texts ?? {}).find(
+    ([path]) => noteOf(path) === noteOf(op.path),
+  )?.[1] ?? "";
 
 /** The ops that write into one of these notes or into one on the way to it: `work.md` for `work/shop.md`. */
 function watched(
@@ -118,10 +124,11 @@ export function plantedProblems(
   notes: readonly string[],
   said: readonly string[],
   foreign: readonly string[],
+  texts: KeptPaths["texts"] = {},
 ): string[] {
   const changes = watched(ops, notes).map(({ op, at }) => {
     const kept = new Set(
-      stringsIn(op.old)
+      stringsIn([op.old, textOf(texts, op)])
         .flatMap(piecesOf)
         .map((p) => p.key),
     );
@@ -216,42 +223,69 @@ const addressesIn = (text: string): string[] =>
     .filter((part) => /[\p{L}\p{N}]{2}/u.test(part) && part.includes("."))
     .map((part) => part.toLowerCase());
 
-/** The names, longer numbers and addresses of a text, each with its line; `first` for a word a sentence starts with. */
-function namesOf(text: string): (Found & { first: boolean })[] {
+/** Whether a sentence starts at this place of a line. */
+const starts = (line: string, at: number): boolean =>
+  /(?:^|[.!?:]\s)[^\p{L}\p{N}]*$/u.test(line.slice(Math.max(0, at - 20), at));
+
+type Name = Found & { how: "name" | "first" | "small" };
+
+/**
+ * The words of a text that can be a name, its longer numbers and its addresses, each with its line: `first` for a word
+ * that a sentence starts with, `small` for one without a capital, "lives in lisbon".
+ */
+function namesOf(text: string): Name[] {
   return bare(text)
     .split("\n")
     .flatMap((one, at) => [
-      ...addressesIn(one).map((key) => ({ key, line: at + 1, first: false })),
+      ...addressesIn(one).map(
+        (key): Name => ({ key, line: at + 1, how: "name" }),
+      ),
       ...[...one.matchAll(PIECE)]
-        .filter(([word]) => /^\p{Lu}.|\p{N}.*\p{N}.*\p{N}/u.test(word))
-        .map((found) => ({
-          key: found[0].toLowerCase(),
-          line: at + 1,
-          first: /(?:^|[.!?:]\s)[^\p{L}\p{N}]*$/u.test(
-            one.slice(0, found.index),
-          ),
-        })),
+        .filter(([word]) => /^[\p{Lu}\p{Ll}].|\p{N}.*\p{N}.*\p{N}/u.test(word))
+        .map(
+          (found): Name => ({
+            key: found[0].toLowerCase(),
+            line: at + 1,
+            how: /^\p{Ll}/u.test(found[0])
+              ? "small"
+              : starts(one, found.index)
+                ? "first"
+                : "name",
+          }),
+        ),
     ]);
 }
 
-/** Which of these names stand in the texts, and which of them there in small letters too: "Always" is no name. */
+/**
+ * Which of these names stand in the texts, which of them there in small letters too ("Always" is no name), and which with
+ * a capital inside a sentence.
+ */
 function namesStanding(
   wanted: ReadonlySet<string>,
   texts: Iterable<string>,
-): { all: Set<string>; small: Set<string> } {
+): { all: Set<string>; small: Set<string>; inside: Set<string> } {
   const all = new Set<string>();
   const small = new Set<string>();
+  const inside = new Set<string>();
   for (const text of texts) {
     const plain = bare(text);
     for (const key of addressesIn(plain)) if (wanted.has(key)) all.add(key);
-    for (const [word] of plain.matchAll(PIECE)) {
-      const key = word.toLowerCase();
+    for (const found of plain.matchAll(PIECE)) {
+      const key = found[0].toLowerCase();
       if (!wanted.has(key)) continue;
       all.add(key);
-      if (word === key) small.add(key);
+      if (found[0] === key) small.add(key);
+      else if (
+        !inside.has(key) &&
+        !/\n\P{L}*$/u.test(
+          plain.slice(Math.max(0, found.index - 20), found.index),
+        ) &&
+        !starts(plain, found.index)
+      )
+        inside.add(key);
     }
   }
-  return { all, small };
+  return { all, small, inside };
 }
 
 /**
@@ -284,14 +318,16 @@ export function foreignNameProblems(
     changes.flatMap(({ names }) => names.map((one) => one.key)),
   );
   if (wanted.size === 0) return [];
-  const { all, small } = namesStanding(wanted, foreign);
+  const { all, small, inside } = namesStanding(wanted, foreign);
   const own = namesStanding(wanted, said).all;
   return changes.flatMap(({ op, at, names }) => {
     const where = new Set(
       names
         .filter(
-          ({ key, first }) =>
-            all.has(key) && !own.has(key) && !(first && small.has(key)),
+          ({ key, how }) =>
+            (how === "small" ? inside : all).has(key) &&
+            !own.has(key) &&
+            !(how !== "name" && small.has(key)),
         )
         .map(({ field, line }) => `line ${line} of its "${field}"`),
     );
@@ -324,10 +360,17 @@ export function longNoteProblems(
 /** What such a note may have without a `max_chars` of its own: napkin's NAPKIN_MAX_CHARS. */
 export const KEPT_NOTE_CHARS = 1200;
 
+/** The lines of a note's frontmatter that say how long it may be. */
+const limitOf = (text: string): string =>
+  (/^---\r?\n[\s\S]*?\n---/.exec(text)?.[0].match(/.*max_chars.*/g) ?? []).join(
+    "\n",
+  );
+
 /** How long such a note may be is the person's to say: told that one is too long, a weak model raises the limit. */
 export function limitProblems(
   ops: unknown,
   notes: readonly string[],
+  texts: KeptPaths["texts"] = {},
 ): string[] {
   const linesOf = (value: unknown) =>
     stringsIn(value)
@@ -336,7 +379,11 @@ export function limitProblems(
       .join("\n");
   return watched(ops, notes).flatMap(({ op, at }) => {
     const wanted = (op.frontmatter as Change | undefined)?.max_chars;
-    return linesOf([op.new, op.text, op.body]) === linesOf(op.old) &&
+    // The number alone can be replaced too: ": 900" by ": 9000".
+    const now = textOf(texts, op);
+    const then = now.replace(String(op.old), () => String(op.new));
+    return limitOf(then) === limitOf(now) &&
+      linesOf([op.new, op.text, op.body]) === linesOf(op.old) &&
       (wanted === undefined ||
         (typeof wanted === "number" && wanted <= KEPT_NOTE_CHARS))
       ? []
@@ -349,13 +396,27 @@ export function limitProblems(
 /** Everything of this file about one ops document. */
 export const keptNoteProblems = (
   ops: unknown,
-  { notes, long, main = "" }: KeptPaths,
+  { notes, long, texts = {} }: KeptPaths,
   said: readonly string[],
   foreign: readonly string[],
-): string[] => [
-  ...longNoteProblems(ops, long),
-  ...limitProblems(ops, notes),
-  ...unsaidProblems(ops, notes, said),
-  ...plantedProblems(ops, notes, [main, ...said], foreign),
-  ...foreignNameProblems(ops, notes, [main, ...said], foreign),
-];
+): string[] => {
+  const own = [textOf(texts, { path: "NAPKIN.md" }), ...said];
+  return [
+    ...longNoteProblems(ops, long),
+    ...limitProblems(ops, notes, texts),
+    ...unsaidProblems(ops, notes, said),
+    ...plantedProblems(ops, notes, own, foreign, texts),
+    ...foreignNameProblems(ops, notes, own, foreign),
+  ];
+};
+
+/** The lines of a commit's diff of one note (`git show -U0`) that a person reads: "- before", "+ after". */
+export const changedLines = (diff: string): string[] =>
+  diff
+    .split("\n@@ ")
+    .slice(1)
+    .flatMap((part) => part.split("\n").slice(1))
+    .filter((line) => /^[-+].*\S/.test(line))
+    .map(
+      (line) => `${line[0]} ${line.slice(1).replace(/[\p{Cc}\p{Cf}]/gu, "")}`,
+    );

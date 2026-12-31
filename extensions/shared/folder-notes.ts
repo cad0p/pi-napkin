@@ -73,8 +73,8 @@ export interface KeptNotes {
   notes: { path: string; exists: boolean }[];
   /** Which of all the chat starts with are longer than such a note may be: a distill leaves them alone. */
   long: string[];
-  /** What NAPKIN.md says now: a name in it is no news from a tool. */
-  main: string;
+  /** What the others of `notes` say now, whole files by path: a name in one is no news from a tool. */
+  texts: Record<string, string>;
 }
 
 /**
@@ -94,32 +94,30 @@ export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
         !isAgentFile(file) &&
         !/(?:^|\/)\.|[`{}\\\p{Cc}\p{Zl}\p{Zp}]/u.test(file),
     );
+  const kept = [MAIN_NOTE, ...own];
+  const texts: Record<string, string> = {};
+  const long: string[] = [];
+  for (const file of files) {
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(vaultRoot, file), "utf-8");
+    } catch {
+      continue;
+    }
+    const { length, limit = NAPKIN_MAX_CHARS } = noteSize(file, text);
+    // One that is too long isn't changed: nobody needs its text.
+    if (length > limit) long.push(file);
+    else if (kept.includes(file)) texts[file] = text;
+  }
   return {
     vault: real(vaultRoot),
-    notes: [MAIN_NOTE, ...own].map((file) => ({
+    notes: kept.map((file) => ({
       path: file,
       exists: fs.existsSync(path.join(vaultRoot, file)),
     })),
-    long: files.filter((one) => sizeOf(vaultRoot, one).long),
-    main: sizeOf(vaultRoot, MAIN_NOTE).text,
+    long,
+    texts,
   };
-}
-
-function sizeOf(
-  vaultRoot: string,
-  file: string,
-): { text: string; long: boolean } {
-  try {
-    const {
-      text,
-      length,
-      limit = NAPKIN_MAX_CHARS,
-    } = noteSize(file, fs.readFileSync(path.join(vaultRoot, file), "utf-8"));
-    // One that is too long isn't changed: nobody needs its text.
-    return length > limit ? { text: "", long: true } : { text, long: false };
-  } catch {
-    return { text: "", long: false };
-  }
 }
 
 /** Those that exist and say something, each cut at its limit. */

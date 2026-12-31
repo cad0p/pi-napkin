@@ -100,6 +100,8 @@ Distill keeps two of them current, so neither needs a line that asks for it:
 
 It changes a line only when it is wrong or something important is missing. It never changes a note that is already too long, nor how long one may be, and makes none for the folders on the way. Sentences copied from a file, a web page, another agent or a guest stay out, unless you wrote them too. A change to `NAPKIN.md` also needs words of yours that it rests on, and a name, a number or an address that only a file, a page, another agent or a guest gave stays out, even when you agreed to it with a "yes": write it yourself, or ask for it in the chat. It doesn't change `AGENTS.md` or `CLAUDE.md`.
 
+Only what you typed counts as your words: not a file you attached or mentioned, nor the text a skill or a prompt template puts into your message. pi keeps what you typed in the session file for this; a chat from before that, or one that an app drives over RPC, changes nothing in `NAPKIN.md`. **What you paste counts as typed**: a mail pasted into the chat can bring its own sentences in. And whether your words really mean the change, only the model judges. So each change of `NAPKIN.md` is shown to you, in the chat or in the next one you open: "NAPKIN.md changed", with the lines before and after. Each is a git commit you can revert.
+
 Nothing already sent changes while a chat runs. After a rewind (pi-tree-navigator) one message brings the notes and overview folders that changed since what the chat still shows; after a rewind to `start` the first messages themselves are the current ones. In Pi Roam the message comes after a rewind to `start` too, and the first ones stay as they were.
 
 ## Auto-distill requires subdir vault layout

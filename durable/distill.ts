@@ -18,6 +18,7 @@ import {
 } from "../extensions/steering/note-rules.ts";
 import { chatName } from "../shared/distill/chat-name.ts";
 import {
+  changedLines,
   type KeptPaths,
   keptNoteProblems,
   withoutQuotes,
@@ -79,6 +80,11 @@ export type App = {
   store?(): Any;
   /** Whether this chat is a helper's, for an app whose helpers' chats have no owner in the store (bb). */
   helper?(conversationId: unknown): Promise<boolean>;
+  /**
+   * What the person typed in an entry of theirs, and what else their message holds: attached files, other people's
+   * words, a filled-in template. Without it, or when it can't tell, nothing in the message counts as their word.
+   */
+  typed?(entry: Any): { typed: string; rest: readonly Any[] } | undefined;
   /** The chat's name and address, for the notes. */
   chat(conversationId: unknown): { readonly name: string; readonly id: string };
   /** After a line about the notes is in the chat, for an app that shows its lines in a way of its own (bb). */
@@ -299,7 +305,11 @@ async function keptOf(
   vault: string,
   context: Any,
 ): Promise<
-  | { notes: { path: string; exists: boolean }[]; long: string[]; main: string }
+  | {
+      notes: { path: string; exists: boolean }[];
+      long: string[];
+      texts: Record<string, string>;
+    }
   | undefined
 > {
   if (command === undefined) return undefined;
@@ -313,7 +323,7 @@ async function keptOf(
             exists: one.exists === true,
           })),
           long: kept.long.map(String),
-          main: String(kept.main ?? ""),
+          texts: kept.texts ?? {},
         }
       : undefined;
   } catch {
@@ -947,7 +957,7 @@ export function distillExtension(app: App) {
                   kept: {
                     notes: notes.notes.map(({ path }) => path),
                     long: notes.long,
-                    main: notes.main,
+                    texts: notes.texts,
                   },
                 }),
           });
@@ -1011,7 +1021,7 @@ export function distillExtension(app: App) {
           kept !== undefined &&
           merge === undefined &&
           writesKeptNote(parseAnswer(String(said.text))?.ops, kept.notes)
-            ? await whoSaid(runtime, context)
+            ? await whoSaid(runtime, Number(one.fork), one.at, context)
             : { said: [], foreign: [] };
         const problemsOf = (doc: { ops: unknown[]; summary?: unknown }) => [
           ...opsProblems(doc),
@@ -1169,6 +1179,32 @@ export function distillExtension(app: App) {
                 ).out,
               )
             : [];
+        // The commit holds this run's changes alone: what else changed in the vault has one of its own.
+        const main =
+          env !== undefined &&
+          got.outcome === "landed" &&
+          root !== "" &&
+          writesKeptNote(changes, [MAIN_NOTE])
+            ? changedLines(
+                (
+                  await run(
+                    env,
+                    [
+                      "git",
+                      "-C",
+                      root,
+                      "show",
+                      "--format=",
+                      "-U0",
+                      String(got.sha ?? ""),
+                      "--",
+                      `:(glob)**/${MAIN_NOTE}`,
+                    ],
+                    context,
+                  )
+                ).out,
+              )
+            : [];
         const chat = await runtime.conversation(id, context);
         const kept: Kept | undefined = await runtime.snapshot(
           KeptDoc,
@@ -1215,6 +1251,7 @@ export function distillExtension(app: App) {
               saved: {
                 paths,
                 ...(days.length === 0 ? {} : { days }),
+                ...(main.length === 0 ? {} : { main }),
                 sha: String(got.sha ?? ""),
                 where: String(got.where ?? "github"),
                 // The repository's real path: with the commit id, all a git view needs.
@@ -1497,11 +1534,14 @@ export function distillExtension(app: App) {
   }
 
   /**
-   * What the owner of the notes wrote in this chat, and what anything or anybody else put into it: tools, other agents,
-   * guests. The agent's own words are neither, nor is a summary, which holds words of both.
+   * What the owner of the notes typed in this chat, and what anything or anybody else put into it: tools, other agents,
+   * guests, an attached file, and what the copy `fork` read itself after `at`. The agent's own words are neither, nor is
+   * a summary, which holds words of both.
    */
   async function whoSaid(
     runtime: Any,
+    fork: number,
+    at: number,
     context: Any,
   ): Promise<{ said: string[]; foreign: string[] }> {
     const owners = new Map<string, boolean>();
@@ -1520,14 +1560,38 @@ export function distillExtension(app: App) {
     const foreign: string[] = [];
     for (const entry of await read(runtime, 0, context)) {
       if (/compact|rewind|rewound|summary/i.test(String(entry.kind))) continue;
-      const own = await byOwner(entry);
+      const own = (await byOwner(entry)) ? app.typed?.(entry) : undefined;
+      if (own !== undefined) {
+        said.push(own.typed);
+        foreign.push(wordsOf({ content: own.rest }));
+        continue;
+      }
       for (const message of entry.model ?? [])
-        if (message?.role !== "assistant")
-          (own && message?.role === "user" ? said : foreign).push(
-            wordsOf(message),
-          );
+        if (message?.role !== "assistant") foreign.push(wordsOf(message));
     }
+    for (const message of await forkSaid(runtime, fork, at, context))
+      if (message.role === "toolResult") foreign.push(wordsOf(message));
     return { said, foreign };
+  }
+
+  /** What was said in the copy of the chat, after what it copied. */
+  async function forkSaid(
+    runtime: Any,
+    fork: number,
+    at: number,
+    context: Any,
+  ): Promise<Any[]> {
+    let seen: Any[] = [];
+    await runtime.commit(async (tx: Any) => {
+      seen = (
+        await tx.scanEntries(
+          { conversationId: fork, minEntryId: at + 1, order: "ascending" },
+          200,
+        )
+      ).items.flatMap((entry: Any) => entry.model ?? []);
+      return undefined;
+    }, context);
+    return seen;
   }
 
   /** What the fork cost, as the provider counted it: its first request, and all of them. */
@@ -1537,23 +1601,9 @@ export function distillExtension(app: App) {
     at: number,
     context: Any,
   ) {
-    let seen: Any[] = [];
-    await runtime.commit(async (tx: Any) => {
-      const items = (
-        await tx.scanEntries(
-          { conversationId: fork, minEntryId: at + 1, order: "ascending" },
-          200,
-        )
-      ).items;
-      seen = items.flatMap((entry: Any) =>
-        (entry.model ?? [])
-          .filter(
-            (one: Any) => one.role === "assistant" && one.usage !== undefined,
-          )
-          .map((one: Any) => ({ model: one.model, usage: one.usage })),
-      );
-      return undefined;
-    }, context);
+    const seen = (await forkSaid(runtime, fork, at, context)).filter(
+      (one) => one.role === "assistant" && one.usage !== undefined,
+    );
     const first = seen[0]?.usage;
     const sum = (key: string) =>
       seen.reduce((all, one) => all + Number(one.usage?.[key] ?? 0), 0);

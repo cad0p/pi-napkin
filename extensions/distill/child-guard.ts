@@ -273,6 +273,7 @@ import {
   withoutQuotes,
   writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
+import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
 import {
@@ -2392,9 +2393,11 @@ export function appendDistillChildRefusal(
 
 /**
  * What the ops file this call leaves behind may not do to NAPKIN.md and the
- * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). Of the
- * child's own calls only read and grep count as foreign: napkin quotes the ops
- * in its answers. [] when it is no ops file.
+ * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). [] when
+ * it is no ops file. Only what typed.ts kept is the person's: a message can hold a
+ * file, a skill or a template too, so each one counts as foreign, and a chat from
+ * before that has no word of theirs. What the child read itself is foreign as well,
+ * but not the answers of napkin land, which quote the ops.
  */
 function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
@@ -2423,8 +2426,8 @@ function keptProblems(
     // No JSON, or an edit that fails by itself: napkin land refuses such a file.
     return [];
   }
-  const { notes, long, main } = keptNotes(ctx.cwd, fence.vaultRoot);
-  const kept = { notes: notes.map(({ path }) => path), long, main };
+  const { notes, long, texts } = keptNotes(ctx.cwd, fence.vaultRoot);
+  const kept = { notes: notes.map(({ path }) => path), long, texts };
   const ops = doc?.ops;
   // The file on disk has no quotes any more, so a change to it can't be checked.
   if (event.toolName === "edit" && writesKeptNote(ops, [MAIN_NOTE]))
@@ -2438,7 +2441,13 @@ function keptProblems(
   );
   const said: string[] = [];
   const foreign: string[] = [];
+  const lands = new Set<string>();
   entries.forEach((entry, at) => {
+    if (entry.type === "custom") {
+      if (entry.customType === NAPKIN_TYPED_CUSTOM_TYPE)
+        said.push(String((entry.data as { text?: unknown } | undefined)?.text));
+      return;
+    }
     if (entry.type === "custom_message") {
       // A rewind's message is the agent's own summary, which holds the person's words too.
       if (!entry.customType.startsWith("navigate-tree-"))
@@ -2447,18 +2456,17 @@ function keptProblems(
     }
     if (entry.type !== "message") return;
     const one = entry.message;
-    if (one.role === "user" && at < prompt) {
-      const text = textIn(one.content);
-      // Another agent's message, and a file given with pi @file, come in a frame of their own.
-      if (/^\s*<cross-session-message\b/.test(text)) foreign.push(text);
-      else {
-        said.push(text.replace(FILE_FRAME, "\n"));
-        foreign.push(...(text.match(FILE_FRAME) ?? []));
-      }
+    if (one.role === "assistant" && at > prompt) {
+      for (const part of one.content)
+        if (
+          part.type === "toolCall" &&
+          /\bland --ops\b/.test(JSON.stringify(part.arguments))
+        )
+          lands.add(part.id);
     } else if (one.role === "bashExecution") foreign.push(one.output);
     else if (
-      one.role === "toolResult" &&
-      (at < prompt || one.toolName === "read" || one.toolName === "grep")
+      (one.role === "user" && at < prompt) ||
+      (one.role === "toolResult" && !lands.has(one.toolCallId))
     )
       foreign.push(textIn(one.content));
   });
@@ -2472,9 +2480,6 @@ function keptProblems(
     );
   return problems;
 }
-
-/** Up to the last end tag, since a file may hold one; without any, all the rest. */
-const FILE_FRAME = /<file name=[\s\S]*<\/file>|<file name=[\s\S]*/g;
 
 const textIn = (
   content: string | readonly { type: string; text?: string }[],

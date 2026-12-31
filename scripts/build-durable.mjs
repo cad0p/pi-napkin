@@ -35,6 +35,7 @@ for (const file of [
   "plugin.ts",
   "contract.ts",
   "began.ts",
+  "typed.ts",
   "worker.ts",
   "server.ts",
   "web.tsx",
