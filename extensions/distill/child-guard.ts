@@ -269,11 +269,10 @@ import type {
 } from "unbash";
 import { parse } from "unbash";
 import {
-  longNoteProblems,
-  plantedProblems,
-  writesFolderNote,
+  keptNoteProblems,
+  writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
-import { ownNote } from "../shared/folder-notes.ts";
+import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
 import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
 
@@ -2387,12 +2386,12 @@ export function appendDistillChildRefusal(
 }
 
 /**
- * What the ops file this call leaves behind may not do to the note of the
- * folder the chat worked in (shared/distill/folder-note-ops.ts). Of the
+ * What the ops file this call leaves behind may not do to NAPKIN.md and the
+ * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). Of the
  * child's own calls only read and grep count as foreign: napkin quotes the ops
  * in its answers. [] when it is no ops file.
  */
-function folderNoteProblems(
+function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
@@ -2419,8 +2418,9 @@ function folderNoteProblems(
     // No JSON, or an edit that fails by itself: napkin land refuses such a file.
     return [];
   }
-  const note = ownNote(ctx.cwd, fence.vaultRoot);
-  if (note === undefined || !writesFolderNote(ops, note.path)) return [];
+  const { notes, long } = keptNotes(ctx.cwd, fence.vaultRoot);
+  const kept = { notes: notes.map(({ path }) => path), long };
+  if (!writesKeptNote(ops, kept.notes)) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(
     (one) => one.type === "message" && one.message.role === "user",
@@ -2451,10 +2451,7 @@ function folderNoteProblems(
     )
       foreign.push(textIn(one.content));
   });
-  return [
-    ...longNoteProblems(ops, note.long),
-    ...plantedProblems(ops, note.path, said, foreign),
-  ];
+  return keptNoteProblems(ops, kept, said, foreign);
 }
 
 /** Up to the last end tag, since a file may hold one; without any, all the rest. */
@@ -2486,7 +2483,7 @@ export function registerDistillChildGuard(
       snapshot.fence,
     );
     if (decision.rule === undefined) {
-      const problems = folderNoteProblems(event, ctx, snapshot.fence);
+      const problems = keptProblems(event, ctx, snapshot.fence);
       if (problems.length === 0) return undefined;
       const rule = problems.join("; ");
       appendDistillChildRefusal(snapshot.errorDir, {

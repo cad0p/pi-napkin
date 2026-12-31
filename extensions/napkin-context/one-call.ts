@@ -7,7 +7,7 @@
  *
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
- *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes; "notes" has them one by one, when there is a vault, and "own" says which one is its own folder's, also before it exists
+ *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes; "notes" has them one by one, when there is a vault, and "kept" says which of them a distill keeps, also before they exist
  *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} and once it is built: the overview, or {"error": "..."}; "warnings" beside it when its database failed;
  *                                                                            without a vault none, and "person": "..." when one is set that can't be opened
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
@@ -23,7 +23,7 @@ import {
   NAPKIN_CONTEXT_CUSTOM_TYPE,
   NAPKIN_NOTES_CUSTOM_TYPE,
 } from "../shared/custom-types";
-import { ownNote, readNotes } from "../shared/folder-notes";
+import { keptNotes, readNotes } from "../shared/folder-notes";
 import napkinContext, { __overviewBuildsPending } from "./index";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
@@ -87,7 +87,7 @@ export async function answer(
     return {
       messages: text === "" ? [] : [text],
       notes,
-      own: ownNote(cwd, vault),
+      kept: keptNotes(cwd, vault),
     };
   }
   const tools: Tool[] = [];

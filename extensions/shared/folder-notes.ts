@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MAX_CHARS, noteSize } from "@cad0p/napkin/validate";
-import { isAgentFile } from "../steering/note-rules";
+import { isAgentFile, MAIN_NOTE } from "../steering/note-rules";
 import type { FolderNote } from "./folder-note";
 
 function real(dir: string): string {
@@ -60,41 +60,44 @@ export function notePaths(
   const rel = inside(vault, dir) ?? inside(real(home), dir) ?? "";
   const parts = rel.split(path.sep).filter((part) => part !== "");
   return [
-    "NAPKIN.md",
+    MAIN_NOTE,
     ...parts.map((_, at) => `${parts.slice(0, at + 1).join("/")}.md`),
   ];
 }
 
-/** The note of the folder a chat works in, for the distill that keeps it. */
-export interface OwnNote {
-  /** The vault it is in: its real path. */
+/** The notes a distill keeps, of those a chat starts with. */
+export interface KeptNotes {
+  /** The vault they are in: its real path. */
   vault: string;
-  /** Vault-relative, with "/". */
-  path: string;
-  exists: boolean;
-  /** Which of it and the notes on the way are longer than such a note may be: a distill leaves their length alone. */
+  /** NAPKIN.md, and the note of the chat's own folder when it has one; vault-relative, with "/". */
+  notes: { path: string; exists: boolean }[];
+  /** Which of all the chat starts with are longer than such a note may be: a distill leaves them alone. */
   long: string[];
 }
 
 /**
- * The note of the chat's own folder, not of those on the way to it. None in
- * the home folder itself or outside it, in a hidden folder, where a name
- * would not fit into the sentence that tells a distill about it, or where the
- * note would be a file a distill may not write (a folder called "agents").
+ * The vault's NAPKIN.md and the note of the chat's own folder, not of those on
+ * the way to it. No folder's note in the home folder itself or outside it, in
+ * a hidden folder, where a name would not fit into the sentence that tells a
+ * distill about it, or where the note would be a file a distill may not write
+ * (a folder called "agents").
  */
-export function ownNote(cwd: string, vaultRoot: string): OwnNote | undefined {
-  const files = notePaths(cwd, vaultRoot).slice(1);
-  const file = files.at(-1);
-  if (
-    file === undefined ||
-    isAgentFile(file) ||
-    /(?:^|\/)\.|[`{}\\\p{Cc}\p{Zl}\p{Zp}]/u.test(file)
-  )
-    return undefined;
+export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
+  const files = notePaths(cwd, vaultRoot);
+  const own = files
+    .slice(1)
+    .slice(-1)
+    .filter(
+      (file) =>
+        !isAgentFile(file) &&
+        !/(?:^|\/)\.|[`{}\\\p{Cc}\p{Zl}\p{Zp}]/u.test(file),
+    );
   return {
     vault: real(vaultRoot),
-    path: file,
-    exists: fs.existsSync(path.join(vaultRoot, file)),
+    notes: [MAIN_NOTE, ...own].map((file) => ({
+      path: file,
+      exists: fs.existsSync(path.join(vaultRoot, file)),
+    })),
     long: files.filter((one) => isLong(vaultRoot, one)),
   };
 }

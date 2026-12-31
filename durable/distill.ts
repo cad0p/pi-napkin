@@ -11,16 +11,20 @@
 //
 // PLAIN OBJECTS, NO PACKAGE LEFT TO IMPORT: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-durable.mjs), and the half has no node_modules to import from. What differs per app comes in as App.
-import { opsProblems } from "../extensions/steering/note-rules.ts";
+import {
+  AGENT_FILE_REASON,
+  MAIN_NOTE,
+  opsProblems,
+} from "../extensions/steering/note-rules.ts";
 import { chatName } from "../shared/distill/chat-name.ts";
 import {
-  longNoteProblems,
-  plantedProblems,
-  writesFolderNote,
+  type KeptPaths,
+  keptNoteProblems,
+  writesKeptNote,
 } from "../shared/distill/folder-note-ops.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
 import {
-  describeFolderNote,
+  describeKeptNotes,
   describePreviousBoundary,
   fill,
   type PreviousDistill,
@@ -43,8 +47,8 @@ export type App = {
   /** The landing step in the zone, and how it finds the vault: ["/usr/.../pc-distill-land", "--docs", "/home/x/docs"]. */
   land(): readonly string[];
   /**
-   * The command that says which notes a chat gets, and which one is its own folder's: context-tool.mjs or one that answers
-   * {"op":"notes"} like it. Without it, or when it fails, a run isn't told about the folder's note.
+   * The command that says which notes a chat gets, and which of them a run keeps: context-tool.mjs or one that answers
+   * {"op":"notes"} like it. Without it, or when it fails, a run isn't told about them and may not write into NAPKIN.md.
    */
   notes?(): readonly string[];
   /** How long a chat must be quiet; only a sandbox says it, the rest take the model's cache time (shared/distill/when.ts). */
@@ -133,10 +137,8 @@ type Run = {
   round: number;
   /** The vault --check named for this run, when it did: every call of the run lands there. */
   vault?: string;
-  /** The note of the folder the chat works in, when the fork was told about it. */
-  note?: string;
-  /** Which of it and the notes on the way were over their limit when the run began. */
-  long?: string[];
+  /** The notes chats start with that this run keeps, when the fork was told about them, and which were too long then. */
+  kept?: KeptPaths;
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
 };
@@ -289,22 +291,26 @@ export function vaultOf(out: string): string | undefined {
   return /^pc-distill-land .*? vault=(\/.*)$/m.exec(out)?.[1];
 }
 
-/** The note of the chat's own folder, when the vault it reads is the one this run saves into. */
-async function folderNoteOf(
+/** The notes this chat's run keeps, when the vault it reads is the one the run saves into. */
+async function keptOf(
   env: Any,
   command: readonly string[] | undefined,
   vault: string,
   context: Any,
-): Promise<{ path: string; exists: boolean; long: string[] } | undefined> {
+): Promise<
+  { notes: { path: string; exists: boolean }[]; long: string[] } | undefined
+> {
   if (command === undefined) return undefined;
   const { out } = await run(env, [...command, '{"op":"notes"}'], context);
   try {
-    const { own } = JSON.parse(out.trim().split("\n").at(-1) ?? "");
-    return own?.vault === vault
+    const { kept } = JSON.parse(out.trim().split("\n").at(-1) ?? "");
+    return kept?.vault === vault
       ? {
-          path: String(own.path),
-          exists: own.exists === true,
-          long: Array.isArray(own.long) ? own.long.map(String) : [],
+          notes: kept.notes.map((one: Any) => ({
+            path: String(one.path),
+            exists: one.exists === true,
+          })),
+          long: kept.long.map(String),
         }
       : undefined;
   } catch {
@@ -898,18 +904,13 @@ export function distillExtension(app: App) {
           check.root === undefined
             ? (vaultOf(look.out) ?? app.vaultPath)
             : text64(check.root);
-        const folderNote = await folderNoteOf(
-          env,
-          app.notes?.(),
-          vaultPath,
-          context,
-        );
+        const notes = await keptOf(env, app.notes?.(), vaultPath, context);
         const prompt = fill(promptFor(app.template, "chat"), [
           [
             "{{previousBoundary}}",
             describePreviousBoundary(await previous(runtime, kept, context)),
           ],
-          paragraph("{{folderNote}}", describeFolderNote(folderNote)),
+          paragraph("{{keptNotes}}", describeKeptNotes(notes)),
           ["{{tools}}", app.tools],
           ["{{vaultPath}}", vaultPath],
         ]);
@@ -937,9 +938,14 @@ export function distillExtension(app: App) {
             leftMs: Number(check.max ?? 10) * 60_000,
             round: 1,
             ...(vault === undefined ? {} : { vault }),
-            ...(folderNote === undefined
+            ...(notes === undefined
               ? {}
-              : { note: folderNote.path, long: folderNote.long }),
+              : {
+                  kept: {
+                    notes: notes.notes.map(({ path }) => path),
+                    long: notes.long,
+                  },
+                }),
           });
         }, context);
         if (!late) return;
@@ -996,19 +1002,20 @@ export function distillExtension(app: App) {
           leftMs: Math.max(1, before.leftMs - Number(said.tookMs ?? 0)),
           ...(said.miss === undefined ? {} : { miss: said.miss }),
         };
-        const { note } = one;
+        const { kept } = one;
         const { said: wrote, foreign } =
-          note !== undefined &&
+          kept !== undefined &&
           merge === undefined &&
-          writesFolderNote(parseAnswer(String(said.text))?.ops, note)
+          writesKeptNote(parseAnswer(String(said.text))?.ops, kept.notes)
             ? await whoSaid(runtime, context)
             : { said: [], foreign: [] };
         const problemsOf = (doc: { ops: unknown[]; summary?: unknown }) => [
           ...opsProblems(doc),
-          ...longNoteProblems(doc.ops, one.long ?? []),
-          ...(note === undefined
-            ? []
-            : plantedProblems(doc.ops, note, wrote, foreign)),
+          ...(kept !== undefined
+            ? keptNoteProblems(doc.ops, kept, wrote, foreign)
+            : writesKeptNote(doc.ops, [MAIN_NOTE])
+              ? [`${MAIN_NOTE}: ${AGENT_FILE_REASON}`]
+              : []),
         ];
         await runtime.commit(() => {
           if (said.state !== "answered")
@@ -1219,10 +1226,10 @@ export function distillExtension(app: App) {
             return again({ tries: tries + 1 }, BUSY_MS);
           if (got.outcome === "ops" || got.outcome === "merge") {
             const round = one.round + 1;
-            // The folder's note has a limit and a change to it may never fit: then it alone is left out.
+            // The notes chats start with have a limit and a change may never fit: then it alone is left out.
             const doc = JSON.parse(ops);
             const rest = doc.ops.filter(
-              (op: Any) => !writesFolderNote([op], one.note ?? ""),
+              (op: Any) => !writesKeptNote([op], one.kept?.notes ?? []),
             );
             if (
               round > ROUNDS &&
@@ -1230,7 +1237,9 @@ export function distillExtension(app: App) {
               rest.length > 0 &&
               rest.length < doc.ops.length
             ) {
-              app.log("notes: chat " + String(id) + ": left out: " + one.note);
+              app.log(
+                "notes: chat " + String(id) + ": left out: " + one.kept?.notes,
+              );
               return go({
                 ...one,
                 phase: "land",

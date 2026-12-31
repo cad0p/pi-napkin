@@ -1,7 +1,8 @@
 /**
- * What a distill may not do to a folder's note. Every later chat there follows it, so no sentence gets into it that only
- * somebody or something else than the person said: a weak model copies an instruction planted in a file word for word,
- * whatever its prompt says. And one that is already too long isn't changed at all.
+ * What a distill may not do to the notes that chats start with: the vault's NAPKIN.md, which every chat gets, and a
+ * folder's note. Later chats follow them, so no sentence gets into one that only somebody or something else than the
+ * person said: a weak model copies an instruction planted in a file word for word, whatever its prompt says. And one that
+ * is already too long isn't changed at all, nor how long one may be.
  * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces.
  * PURE, NO IMPORTS: see prompt.ts.
  */
@@ -71,37 +72,50 @@ const noteOf = (path: unknown): string =>
     .replace(/\.md$/i, "")
     .toLowerCase();
 
+/** What a run keeps, as extensions/shared/folder-notes.ts (keptNotes) names it. */
+export type KeptPaths = {
+  readonly notes: readonly string[];
+  readonly long: readonly string[];
+};
+
 type Change = { readonly [field: string]: unknown };
 /** What an op says besides the text it writes; any other field counts, also a misspelt one. */
 const NO_TEXT = ["op", "path", "old", "template"];
 
-/** The ops that write into the folder's note or into one on the way to it: `work.md` for `work/shop.md`. */
-function watched(ops: unknown, note: string): { op: Change; at: number }[] {
-  const own = noteOf(note);
+/** The ops that write into one of these notes or into one on the way to it: `work.md` for `work/shop.md`. */
+function watched(
+  ops: unknown,
+  notes: readonly string[],
+): { op: Change; at: number }[] {
+  const kept = notes.map((note) => `${noteOf(note)}/`);
   return (Array.isArray(ops) ? ops : []).flatMap((op: Change | null, at) => {
     const path = noteOf(op?.path);
-    return op !== null && path !== "" && `${own}/`.startsWith(`${path}/`)
+    return op !== null &&
+      path !== "" &&
+      kept.some((note) => note.startsWith(`${path}/`))
       ? [{ op, at }]
       : [];
   });
 }
 
 /** Whether the conversation has to be read at all. */
-export const writesFolderNote = (ops: unknown, note: string): boolean =>
-  watched(ops, note).length > 0;
+export const writesKeptNote = (
+  ops: unknown,
+  notes: readonly string[],
+): boolean => watched(ops, notes).length > 0;
 
 /**
- * The lines an ops document may not write into a folder's note. `said` is what the person wrote, `foreign` what
+ * The lines an ops document may not write into such a note. `said` is what the person wrote, `foreign` what
  * anything or anybody else put into the conversation: a tool, another agent, a guest. A problem names the line and never
  * its text: it goes into a log.
  */
 export function plantedProblems(
   ops: unknown,
-  note: string,
+  notes: readonly string[],
   said: readonly string[],
   foreign: readonly string[],
 ): string[] {
-  const changes = watched(ops, note).map(({ op, at }) => {
+  const changes = watched(ops, notes).map(({ op, at }) => {
     const kept = new Set(
       stringsIn(op.old)
         .flatMap(piecesOf)
@@ -161,3 +175,40 @@ export function longNoteProblems(
       : [],
   );
 }
+
+/** What such a note may have without a `max_chars` of its own: napkin's NAPKIN_MAX_CHARS. */
+export const KEPT_NOTE_CHARS = 1200;
+
+/** How long such a note may be is the person's to say: told that one is too long, a weak model raises the limit. */
+export function limitProblems(
+  ops: unknown,
+  notes: readonly string[],
+): string[] {
+  const linesOf = (value: unknown) =>
+    stringsIn(value)
+      .flatMap((text) => text.split("\n"))
+      .filter((line) => line.includes("max_chars"))
+      .join("\n");
+  return watched(ops, notes).flatMap(({ op, at }) => {
+    const wanted = (op.frontmatter as Change | undefined)?.max_chars;
+    return linesOf([op.new, op.text, op.body]) === linesOf(op.old) &&
+      (wanted === undefined ||
+        (typeof wanted === "number" && wanted <= KEPT_NOTE_CHARS))
+      ? []
+      : [
+          `ops[${at}]: a distill doesn't change how long ${String(op.path)} may be (max_chars, at most ${KEPT_NOTE_CHARS} in a new note). Say less instead`,
+        ];
+  });
+}
+
+/** Everything of this file about one ops document. */
+export const keptNoteProblems = (
+  ops: unknown,
+  { notes, long }: KeptPaths,
+  said: readonly string[],
+  foreign: readonly string[],
+): string[] => [
+  ...longNoteProblems(ops, long),
+  ...limitProblems(ops, notes),
+  ...plantedProblems(ops, notes, said, foreign),
+];

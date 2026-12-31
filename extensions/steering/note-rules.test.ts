@@ -155,6 +155,10 @@ describe("opsProblems", () => {
   });
 
   test("a file agents obey", () => {
+    for (const path of ["NAPKIN.md", "AGENTS.md", "./NAPKIN.md", "x/NAPKIN.md"])
+      expect(of({ op: "append", path, text: "x" }), path).toHaveLength(
+        path === "NAPKIN.md" ? 0 : 1,
+      );
     expect(of({ op: "append", path: "x/AGENTS.md", text: "x" })).toHaveLength(
       1,
     );
