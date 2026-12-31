@@ -2484,7 +2484,15 @@ function keptProblems(
         entry.customType === LISTENED_WORDS_CUSTOM_TYPE &&
         Array.isArray(words)
       )
-        said.push(...words.map(String));
+        // A quote in it ("> ...", the feed's Quote button) is somebody else's.
+        said.push(
+          ...words.map((one) =>
+            String(one)
+              .split("\n")
+              .filter((line) => !/^\s{0,3}>/.test(line))
+              .join("\n"),
+          ),
+        );
       // A rewind's message is the agent's own summary, which holds the person's words too.
       if (!entry.customType.startsWith("navigate-tree-"))
         foreign.push(textIn(entry.content));

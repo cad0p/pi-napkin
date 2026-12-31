@@ -133,6 +133,7 @@ test("what they wrote in their feed is, and not the title or the news beside it"
   ).toBeUndefined();
   for (const one of [
     branch(framed("yes", PLANTED), words, ["yes"]),
+    branch(framed("yes"), words, [`> ${PLANTED}\n\nyes`]),
     branch(framed(PLANTED), "scheduled-work:news", [PLANTED]),
     branch(framed(PLANTED), words),
   ])
