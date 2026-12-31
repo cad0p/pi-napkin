@@ -23,6 +23,8 @@ export type Proposal = {
   readonly was: string;
   readonly to: string;
 };
+/** Nothing new: the app only hears what the note says now, so that its card shows the change against that. */
+export type Look = { readonly vault: string; readonly look: true };
 /** `id`: the question's. `text`: what the owner approved, a change of the note that says `now`. */
 export type Approved = {
   readonly id: string;
@@ -134,11 +136,17 @@ export function mainNoteTasks(host: Host) {
       initial: () => ({ phase: "propose", tries: 0 }),
       phases: {
         propose: trying("not asked for yet", async (task, runtime, context) => {
-          const { vault, run, was, to } = task.input as Proposal;
+          const { vault } = task.input as Proposal | Look;
           const env = await machine(runtime, context);
           const now = await host.read(env, noteOf(vault), context);
-          const wanted = bothOf(was, now, to);
           const id = runtime.conversationId;
+          if ("look" in task.input) {
+            const run = "look-" + String(runtime.taskId);
+            await host.asks.propose({ vault, run, now, to: now }, id, context);
+            return runtime.commit(() => DONE, context);
+          }
+          const { run, was, to } = task.input as Proposal;
+          const wanted = bothOf(was, now, to);
           const waits =
             wanted === now
               ? "no"
@@ -151,7 +159,12 @@ export function mainNoteTasks(host: Host) {
           return runtime.commit(async (tx: Any) => {
             // Its own card says it already.
             if (waits === "there")
-              await host.tell(tx, chat, runtime, "waits", { waits });
+              await host.tell(tx, chat, runtime, "waits", {
+                said:
+                  "One more change of " +
+                  MAIN_NOTE +
+                  " waits for your yes. It is on the card in the chat that asked first, and in the Inbox.",
+              });
             return DONE;
           }, context);
         }),
@@ -159,7 +172,7 @@ export function mainNoteTasks(host: Host) {
       abort,
     },
   };
-  const propose = (tx: Any, id: unknown, input: Proposal) =>
+  const propose = (tx: Any, id: unknown, input: Proposal | Look) =>
     tx.createTask(Propose, input, {
       ownership: { kind: "conversation" },
       conversationId: id,
@@ -224,7 +237,14 @@ export function mainNoteTasks(host: Host) {
           // Written by somebody meanwhile: what the owner approved was a change of another text.
           const left = moved({ now, text }, is);
           await runtime.commit(async (tx: Any) => {
-            await host.tell(tx, chat, runtime, "moved", { moved: true });
+            await host.tell(tx, chat, runtime, "moved", {
+              said:
+                MAIN_NOTE +
+                " was written by somebody else after your yes, so nothing was written over it. " +
+                (left === undefined
+                  ? "Nothing is left of the change."
+                  : "What is left of the change is asked again."),
+            });
             if (left !== undefined)
               await propose(tx, id, { vault, run, was: is, to: left.text });
             return DONE;
@@ -257,5 +277,17 @@ export function mainNoteTasks(host: Host) {
     });
     return true;
   };
-  return { Propose, Write, propose, approved };
+  /** Asked for by a card that is opened; one look at a time. */
+  const look = async (tx: Any, id: unknown, vault: string) => {
+    for (const status of ["pending", "running"])
+      for (const one of (
+        await tx.scanTasks(
+          { conversationId: id, kind: Propose.definition.name, status },
+          20,
+        )
+      ).items)
+        if (one.input?.look === true) return;
+    await propose(tx, id, { vault, look: true });
+  };
+  return { Propose, Write, propose, approved, look };
 }

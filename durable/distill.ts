@@ -1791,6 +1791,7 @@ export function distillExtension(app: App) {
     ],
     /** The owner said yes: written once for each question, in a commit of the host's. False: it was made already. */
     approved: main?.approved,
+    look: main?.look,
     hooks: [
       {
         task: GENERATION,

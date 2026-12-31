@@ -35,6 +35,7 @@ for (const file of [
   "plugin.ts",
   "contract.ts",
   "began.ts",
+  "asks.ts",
   "typed.ts",
   "worker.ts",
   "server.ts",
@@ -49,6 +50,8 @@ mkdirSync(join(folder, "durable"));
 copyFileSync("bb/distill/index.ts", join(folder, "durable/index.ts"));
 // What the plugins here share is laid into each: a plugin's folder stands alone on a slice.
 copyFileSync("roam/docs-address.ts", join(folder, "docs-address.ts"));
+// Not for this plugin itself: the plugin that keeps the waiting change (asks.ts) works with it.
+copyFileSync("shared/distill/waiting.ts", join(folder, "waiting.ts"));
 const json = (file, value) =>
   writeFileSync(join(folder, file), `${JSON.stringify(value, null, 2)}\n`);
 json("plugin.json", {
