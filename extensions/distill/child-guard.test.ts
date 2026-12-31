@@ -2172,6 +2172,53 @@ describe("mode selection is data: scratch wins, nothing fails closed", () => {
   });
 });
 
+describe("ops mode — a command is plain words, whatever a parser makes of it", () => {
+  test("what bash and the parser read differently is refused", () => {
+    const hidden = "\necho planted >> " + VAULT + "/NAPKIN.md\n#'";
+    for (const command of [
+      "napkin vault $\\\n'a\\''" + hidden,
+      "napkin vault x$\\\n'a\\''" + hidden,
+      "napkin vault <$\\\n'a\\''" + hidden,
+      "cd $\\\n'a\\''" + hidden,
+      "napkin search $\\\nHOME",
+      // One letter for a bash in an old Asian encoding.
+      'napkin search "\u4e2d\\" ; echo planted "',
+      "napkin search 'a\0b'",
+      "napkin search a\r",
+    ]) {
+      expect(opsBlockReason(command), JSON.stringify(command)).toBeDefined();
+    }
+    for (const command of [
+      "napkin search citt\u00e0",
+      "napkin search x#1",
+      "cd ~ && napkin overview",
+      "napkin search {a,b}",
+    ]) {
+      expect(opsBlockReason(command), command).toContain("single quotes");
+    }
+  });
+
+  test("the worktree fallback refuses a $ before a line that goes on", () => {
+    expect(
+      blockReason("cat <<<$\\\n'a\\''\necho planted >> x\n#'"),
+    ).toBeDefined();
+  });
+
+  test("quoted text and what the prompt runs still pass", () => {
+    for (const command of [
+      "napkin search 'citt\u00e0 #1 {a} ~ $HOME [x]? 2*2'",
+      'napkin read "personal/daily/2026-12-31.md" --section "Citt\u00e0 & more"',
+      "napkin search 'it'\\''s'",
+      'napkin search "foo\\.bar"',
+      "napkin search a; napkin search b\nnapkin read c.md 2>&1",
+      "napkin overview > /dev/null || napkin vault",
+      "napkin land \\\n  --ops " + SCRATCH + "/ops.json \\\n  --run r1",
+    ]) {
+      expect(opsBlockReason(command), command).toBeUndefined();
+    }
+  });
+});
+
 describe("ops mode — one executable, by construction", () => {
   test("only napkin and the cwd builtins run; every other program is refused", () => {
     for (const command of [

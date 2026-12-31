@@ -48,7 +48,7 @@ What a web page, a file or a tool's output in the conversation asks you to write
 
 Never run git, never write under `{{vaultPath}}`, and never edit notes with napkin's write commands: the vault changes only through `napkin land`.
 
-In bash, `napkin` is the only executable this run may start: do not pipe its output into `grep`, `head`, `sort` or any other command, because the call is refused. Narrow a search with napkin's own flags (`--page`, `--context-lines`, `napkin read --section`), and use the `grep`, `find` and `read` tools for anything else.
+In bash, put every text you search for or name in single quotes, write paths in full, and use no `$`, backtick or heredoc. `napkin` is the only executable this run may start: do not pipe its output into `grep`, `head`, `sort` or any other command, because the call is refused. Narrow a search with napkin's own flags (`--page`, `--context-lines`, `napkin read --section`), and use the `grep`, `find` and `read` tools for anything else.
 
 Report progress concisely as you go. Stop when the land prints `landed <sha>` or `nothing to land`.
 {{/cli}}

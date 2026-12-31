@@ -187,7 +187,36 @@ export function bothIn(stem: string): string | undefined {
     : undefined;
 }
 
-/** Whether an earlier try got this yes into the vault's history, and only its end wasn't written down. */
+/** GitHub's branch as it is now, not as it was fetched last; nothing to do in a vault without a remote. */
+async function askOrigin(vault: string, landing: Landing): Promise<void> {
+  if (runGit(vault, ["remote", "get-url", "origin"]).status !== 0) return;
+  const branch = landing.env.NAPKIN_DISTILL_DEFAULT_BRANCH ?? "main";
+  const said = await new Promise<string | undefined>((resolve) =>
+    execFile(
+      "git",
+      [
+        "fetch",
+        "--quiet",
+        "origin",
+        `+refs/heads/${branch}:refs/remotes/origin/${branch}`,
+      ],
+      {
+        cwd: vault,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        timeout: 60_000,
+      },
+      (error, _stdout, stderr) =>
+        resolve(error === null ? undefined : stderr.trim() || error.message),
+    ),
+  );
+  if (said !== undefined)
+    throw new Error(`GitHub could not be asked just now: ${said.slice(-300)}`);
+}
+
+/**
+ * Whether an earlier try got this yes into the vault's history, and only its end wasn't written down. A push can arrive
+ * without its answer, so call askOrigin() first.
+ */
 const landedBefore = (vault: string, id: string): boolean =>
   runGit(vault, [
     "log",
@@ -237,7 +266,11 @@ export async function landApproved(
       const at = Date.now().toString(36);
       let is = readNote(vault);
       // Saved by an earlier try, or somebody wrote the same.
-      let done = is === text || landedBefore(vault, id);
+      let done = is === text;
+      if (!done) {
+        await askOrigin(vault, landing);
+        done = landedBefore(vault, id);
+      }
       if (!done && is === now) {
         const ops = landOps(rawNote(vault), text);
         done = await land(landing, id, `yes-${id}-${at}`, ops);

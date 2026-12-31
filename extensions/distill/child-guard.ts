@@ -2311,11 +2311,45 @@ function commandReason(
 }
 
 /**
+ * All an ops-mode command line may be made of. The parser and bash disagreed
+ * about where a quote ends (`$` + backslash-newline + `'`), and a command stood
+ * behind it; so nothing gets by here that a parser could read otherwise:
+ * plain ASCII words, '...', "..." without an expansion, a backslash before a
+ * visible sign, blanks, newlines, ; | && and output thrown away.
+ * No backslash after a letter outside ASCII inside "...": in an old Asian
+ * encoding bash takes the two for one letter, and the quote ends there.
+ */
+const OPS_PLAIN =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: NUL is one of the signs it keeps out
+  /^(?:[A-Za-z0-9_./:=@%+,-]|'[^'\0\r]*'|"(?:[^"\\$`\0\r]|(?<![^\0-\x7f])\\[ -~])*"|\\[!-~]|[ \t\n;|]|&&|[ \t]\\\n|(?<=[ \t])[012]?>&[12](?=[ \t\n;|]|$)|(?<=[ \t])(?:[012]|&)?>[ \t]?\/dev\/null(?=[ \t\n;|]|$)|(?<=[ \t])<[ \t]?\/dev\/null(?=[ \t\n;|]|$))*$/;
+
+const OPS_PLAIN_REASON =
+  "a command here is plain words: put a text with any other sign (# ~ { } or a letter like é) in single quotes, write a path in full, and use no $ or backtick";
+
+/**
+ * Judge a bash command line: today's rules, and in ops mode the plain
+ * grammar above too, whatever the parser made of the line.
+ */
+export function bashCommandBlockReason(
+  command: string,
+  options: { fence: DistillChildFence; cwd?: string },
+): string | undefined {
+  // bash drops the two signs and joins what is around them; unbash doesn't here.
+  if (/\$\\\r?\n/.test(command))
+    return "a $ at the end of a line that goes on; write it on one line";
+  const reason = parsedBlockReason(command, options);
+  if (reason !== undefined) return reason;
+  return distillChildModeOf(options.fence) === "ops" && !OPS_PLAIN.test(command)
+    ? OPS_PLAIN_REASON
+    : undefined;
+}
+
+/**
  * Judge a bash command line. Parsed with unbash, walked with
  * @cad0p/unbash-walker, allowed only when every command sits in S3's
  * grammar and S4's zone rules. Returns the refusal rule or undefined.
  */
-export function bashCommandBlockReason(
+function parsedBlockReason(
   command: string,
   options: { fence: DistillChildFence; cwd?: string },
 ): string | undefined {
