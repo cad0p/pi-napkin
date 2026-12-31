@@ -100,12 +100,17 @@ export const AGENT_FILE_REASON =
   "that file tells agents what to do, and a distill does not change it";
 
 export const LATER_DAY_REASON =
-  "that is the daily note of a day that hasn't come. For today's summary use a `daily` op, which sets the date itself";
+  "that is the daily note of a day that hasn't come. For today's summary use a `daily` op without a date, it sets the date itself";
 /** How far the clock of the person furthest ahead is before UTC. */
 const FURTHEST_AHEAD_MS = 14 * 60 * 60 * 1000;
-/** A daily note of a day that has begun nowhere yet: a model that isn't told the date takes the newest note's. */
-function isLaterDay(path: string): boolean {
-  const day = /(?:^|\/)daily\/(\d{4}-\d{2}-\d{2})\.md$/.exec(path)?.[1];
+/** An op for the daily note of a day that has begun nowhere yet: a model that isn't told the date takes the newest note's. */
+function isLaterDay({ op, path, date }: Record<string, unknown>): boolean {
+  const day =
+    op === "daily"
+      ? /^\d{4}-\d{2}-\d{2}/.exec(String(date))?.[0]
+      : op === "append" || op === "create"
+        ? /(?:^|\/)daily\/(\d{4}-\d{2}-\d{2})\.md$/.exec(String(path))?.[1]
+        : undefined;
   const latest = new Date(Date.now() + FURTHEST_AHEAD_MS).toISOString();
   return day !== undefined && day > latest.slice(0, 10);
 }
@@ -123,10 +128,7 @@ export function opsProblems(doc: unknown): string[] {
     return [
       ...(isAgentFile(String(written.path ?? "")) ? [AGENT_FILE_REASON] : []),
       ...(secret === undefined ? [] : [secret]),
-      ...((op?.op === "append" || op?.op === "create") &&
-      isLaterDay(String(written.path ?? ""))
-        ? [LATER_DAY_REASON]
-        : []),
+      ...(isLaterDay(written) ? [LATER_DAY_REASON] : []),
       ...(op?.op === "create" && nameHoldsSecret(String(written.path ?? ""))
         ? [NAME_REASON]
         : []),

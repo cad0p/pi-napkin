@@ -171,7 +171,10 @@ describe("opsProblems", () => {
       expect(made(`home/daily/${day(-3)}.md`)).toEqual([]);
       expect(made(`home/trips/${day(2)}.md`)).toEqual([]);
     }
-    expect(of({ op: "daily", namespace: "home", text: "x" })).toEqual([]);
+    const daily = { op: "daily", namespace: "home", text: "x" };
+    expect(of(daily)).toEqual([]);
+    expect(of({ ...daily, date: day(0) })).toEqual([]);
+    expect(of({ ...daily, date: day(2) })).toHaveLength(1);
   });
 
   test("anything else is no ops", () => {
