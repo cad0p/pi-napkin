@@ -13,7 +13,7 @@
  * Every call reads what is there, does its part and writes it whole, one process at a time: on a computer several pi run
  * beside each other. IT IMPORTS ONLY node's own and waiting.ts, which are laid beside each other where a slice has it.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -88,6 +88,8 @@ const NOTES = 20;
 const CHATS = 10;
 /** What a note can have at most here. napkin's own limit is far below it, but a person can raise that one. */
 export const NOTE_MAX = 200_000;
+/** How often the texts nobody waits for are taken away while somebody watches: an editor that is still open writes one again. */
+const SWEEP_MS = 60_000;
 /** Longer than any of these calls takes: who holds it longer was stopped in the middle. */
 const HELD_MS = 10_000;
 const AN_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
@@ -101,7 +103,7 @@ const no = (code: Said["code"], text: string): Said => ({
 const OVER = no("over", "This change doesn't wait any more.");
 const CHANGED = no(
   "changed",
-  "One more change came in since you looked, so nothing was saved. Look at it, and say yes again.",
+  "One more change came in since you looked, so nothing was saved. Look again, then approve.",
 );
 
 const noteOf = ({ machine, vault }: Place): string =>
@@ -117,6 +119,9 @@ const withChat = (chats: readonly Chat[], chat: Chat | undefined): Chat[] =>
             one.conversation !== chat.conversation,
         ),
       ].slice(0, CHATS);
+/** What a yes says of the text it is for: the sha256 of its bytes, in hex. */
+export const shaOf = (text: string): string =>
+  createHash("sha256").update(text, "utf8").digest("hex");
 /** A text box writes plain line ends, and a pasted text may not. */
 const plainEnds = (text: string): string => text.replace(/\r\n?/g, "\n");
 const codeOf = (error: unknown): unknown =>
@@ -139,7 +144,8 @@ export function noteStore({
 }) {
   const file = join(folder, "main-note.json");
   const shared = texts !== undefined && texts !== "" && existsSync(texts);
-  const place = shared ? texts : join(folder, "waiting");
+  const own = join(folder, "waiting");
+  const place = shared ? texts : own;
   const watchers = new Set<() => void>();
 
   function read(): Held {
@@ -202,12 +208,12 @@ export function noteStore({
 
   const textFile = (id: string): string => join(place, id, "NAPKIN.md");
   /** What the file says now, whoever wrote it last; undefined for none. Of one that is far too long only that it is. */
-  function typedOf(id: string): string | undefined {
+  function typedOf(id: string, file = textFile(id)): string | undefined {
     let open: number;
     try {
       // No link: the text is the person's own, never another file's.
       open = openSync(
-        textFile(id),
+        file,
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
     } catch (error) {
@@ -223,9 +229,9 @@ export function noteStore({
     }
   }
   /** The same to show it: one that can't be read shows as it was proposed. */
-  function shownOf(id: string): string | undefined {
+  function shownOf(id: string, file?: string): string | undefined {
     try {
-      return typedOf(id);
+      return typedOf(id, file);
     } catch (error) {
       log(`the text of a change of NAPKIN.md can't be read: ${String(error)}`);
       return undefined;
@@ -315,14 +321,25 @@ export function noteStore({
     return was === undefined ? OVER : was.stamp === stamp ? was : CHANGED;
   };
 
-  /** A stop in the middle leaves a text nobody waits for, or none for one that waits. */
-  alone(() => {
-    const { waiting } = read();
+  function sweep({ waiting }: Held): void {
     for (const name of existsSync(place) ? readdirSync(place) : [])
       if (AN_ID.test(name) && !waiting.some(({ id }) => id === name))
         rmSync(join(place, name), { recursive: true, force: true });
-    for (const { id, text } of waiting)
-      if (shownOf(id) === undefined) keepText(id, text);
+  }
+  let sweeps: ReturnType<typeof setInterval> | undefined;
+
+  /** A stop in the middle leaves a text nobody waits for, or none for one that waits. */
+  alone(() => {
+    const held = read();
+    sweep(held);
+    for (const { id, text } of held.waiting)
+      if (shownOf(id) === undefined)
+        // They lie here before there is a folder for them, and in a backup.
+        keepText(
+          id,
+          (shared ? shownOf(id, join(own, id, "NAPKIN.md")) : undefined) ?? text,
+        );
+    if (shared) rmSync(own, { recursive: true, force: true });
   });
 
   return {
@@ -345,8 +362,19 @@ export function noteStore({
     watch(tell: () => void): () => void {
       watchers.add(tell);
       follow(read());
+      sweeps ??= setInterval(() => {
+        try {
+          alone(() => sweep(read()));
+        } catch (error) {
+          log(`old texts of NAPKIN.md can't be taken away: ${String(error)}`);
+        }
+      }, SWEEP_MS).unref();
       return () => {
         watchers.delete(tell);
+        if (watchers.size === 0) {
+          clearInterval(sweeps);
+          sweeps = undefined;
+        }
         follow(NOTHING);
         if (watchers.size > 0) follow(read());
       };
@@ -450,11 +478,11 @@ export function noteStore({
       });
     },
 
-    /** The person's yes to `text`, seen where `stamp` was shown. */
+    /** The person's yes to the text that waits. `stamp` and `sha` (shaOf) say what was seen: anything else isn't approved. */
     approve(at: {
       readonly id: string;
       readonly stamp: string;
-      readonly text: string;
+      readonly sha: string;
     }): Said {
       return alone(() => {
         const held = read();
@@ -462,17 +490,18 @@ export function noteStore({
         if ("ok" in was) return was;
         const { stamp: _stamp, ...rest } = was;
         const { id, now } = was;
-        const text = plainEnds(at.text);
+        const text = typedOf(id) || was.text;
+        if (shaOf(text) !== at.sha) return CHANGED;
         if (text === now)
           return no(
             "same",
-            "The note says exactly this already. Say no if nothing is to change.",
+            "The note says exactly this already. Decline if nothing is to change.",
           );
         if (tooLong(now, text) || text.length > NOTE_MAX) {
           const { length, limit } = sizeOf(text);
           return no(
             "long",
-            `The note may have ${limit} characters, and this has ${length}. Take ${length - limit} out, and say yes again.`,
+            `The note may have ${limit} characters, and this has ${length}. Take ${length - limit} out, then approve.`,
           );
         }
         // What was proposed and isn't in the text any more is a no to that part.

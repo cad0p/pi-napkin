@@ -17,6 +17,7 @@ import {
   type NoteStore,
   noteStore,
   type Shown,
+  shaOf,
 } from "../../shared/distill/note-store.ts";
 import {
   bothOf,
@@ -284,7 +285,9 @@ async function answer(
       continue;
     }
     const got =
-      said === YES ? store().approve({ id, stamp, text }) : store().decline(id);
+      said === YES
+        ? store().approve({ id, stamp, sha: shaOf(text) })
+        : store().decline(id);
     if (!got.ok) {
       ctx.ui.notify(got.text, "warning");
       continue;
