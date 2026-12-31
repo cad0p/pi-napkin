@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { NAPKIN_MAX_CHARS, noteSize } from "@cad0p/napkin/validate";
+import { isAgentFile } from "../steering/note-rules";
 import type { FolderNote } from "./folder-note";
 
 function real(dir: string): string {
@@ -71,22 +72,43 @@ export interface OwnNote {
   /** Vault-relative, with "/". */
   path: string;
   exists: boolean;
+  /** Which of it and the notes on the way are longer than such a note may be: a distill leaves their length alone. */
+  long: string[];
 }
 
 /**
  * The note of the chat's own folder, not of those on the way to it. None in
- * the home folder itself or outside it, in a hidden folder, or where a name
- * would not fit into the sentence that tells a distill about it.
+ * the home folder itself or outside it, in a hidden folder, where a name
+ * would not fit into the sentence that tells a distill about it, or where the
+ * note would be a file a distill may not write (a folder called "agents").
  */
 export function ownNote(cwd: string, vaultRoot: string): OwnNote | undefined {
-  const file = notePaths(cwd, vaultRoot).slice(1).at(-1);
-  if (file === undefined || /(?:^|\/)\.|[`{}\p{Cc}]/u.test(file))
+  const files = notePaths(cwd, vaultRoot).slice(1);
+  const file = files.at(-1);
+  if (
+    file === undefined ||
+    isAgentFile(file) ||
+    /(?:^|\/)\.|[`{}\\\p{Cc}\p{Zl}\p{Zp}]/u.test(file)
+  )
     return undefined;
   return {
     vault: real(vaultRoot),
     path: file,
     exists: fs.existsSync(path.join(vaultRoot, file)),
+    long: files.filter((one) => isLong(vaultRoot, one)),
   };
+}
+
+function isLong(vaultRoot: string, file: string): boolean {
+  try {
+    const { length, limit = NAPKIN_MAX_CHARS } = noteSize(
+      file,
+      fs.readFileSync(path.join(vaultRoot, file), "utf-8"),
+    );
+    return length > limit;
+  } catch {
+    return false;
+  }
 }
 
 /** Those that exist and say something, each cut at its limit. */

@@ -93,7 +93,7 @@ A new chat starts with the vault's `NAPKIN.md` and the note of each folder on th
 
 Each may have 1,200 characters, or `max_chars` in its frontmatter; the frontmatter isn't counted and isn't sent.
 
-Distill keeps the note of the folder a chat worked in: it makes one when the chat showed something each agent there needs, and changes a line only when it is wrong or something important is missing. It never makes one for the folders on the way, and it doesn't change `NAPKIN.md`.
+Distill keeps the note of the folder a chat worked in: it makes one when the chat showed something each agent there needs, and changes a line only when it is wrong or something important is missing. It never makes one for the folders on the way, never shortens one that is already too long, and doesn't change `NAPKIN.md`.
 
 Nothing already sent changes while a chat runs. After a rewind (pi-tree-navigator) one message brings the notes and overview folders that changed since what the chat still shows; after a rewind to `start` the first messages themselves are the current ones. In Pi Roam the message comes after a rewind to `start` too, and the first ones stay as they were.
 

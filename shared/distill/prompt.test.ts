@@ -56,7 +56,7 @@ describe("one distill prompt for every host", () => {
 });
 
 it("names the folder's note, and leaves no gap without one", () => {
-  const told = (note?: { path: string; exists: boolean }) =>
+  const told = (note?: { path: string; exists: boolean; long?: string[] }) =>
     fill(template, [paragraph("{{folderNote}}", describeFolderNote(note))]);
   expect(told({ path: "work/shop.md", exists: false })).toContain(
     "Otherwise make none.",
@@ -64,6 +64,9 @@ it("names the folder's note, and leaves no gap without one", () => {
   expect(told({ path: "work/shop.md", exists: true })).toContain(
     "Read it first.",
   );
+  const long = told({ path: "a.md", exists: true, long: ["a.md"] });
+  expect(long).toContain("Add nothing to it and take nothing out.");
+  expect(long).not.toContain("what matters least");
   expect(told()).not.toMatch(/folderNote|\n\n\n/);
 });
 

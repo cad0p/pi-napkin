@@ -64,10 +64,13 @@ test("a distill keeps the note of the chat's own folder, and of no other", () =>
     vault,
     path: "work/shop.md",
     exists: false,
+    long: [],
   });
+  put("vault/work.md", "x".repeat(1201));
+  expect(own("work/shop")?.long).toEqual(["work.md"]);
   put("vault/work/shop.md", "the shop");
   expect(own("work/shop")?.exists).toBe(true);
-  for (const none of ["", "vault", ".config/app"])
+  for (const none of ["", "vault", ".config/app", "work/agents"])
     expect(own(none), none).toBeUndefined();
   expect(ownNote("/", vault)).toBeUndefined();
 });

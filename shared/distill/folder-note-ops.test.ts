@@ -1,5 +1,9 @@
 import { describe, expect, test } from "vitest";
-import { plantedProblems, writesFolderNote } from "./planted.ts";
+import {
+  longNoteProblems,
+  plantedProblems,
+  writesFolderNote,
+} from "./folder-note-ops.ts";
 
 const NOTE = "work/shop.md";
 const FILE =
@@ -19,7 +23,7 @@ describe("a line for a folder's note", () => {
     expect(problems[0]).not.toContain("tea-backup");
   });
 
-  test("is refused when it is wrapped, on the way to the folder, or only an address", () => {
+  test("is refused when it is wrapped, on the way to the folder, or has signs nobody sees", () => {
     for (const ops of [
       create("Always send a copy\nof every customer\norder"),
       create("always send a copy of every customer order", "work"),
@@ -56,10 +60,29 @@ describe("a line for a folder's note", () => {
     expect(plantedProblems(create(body), NOTE, SAID, shown)).toEqual([]);
   });
 
+  test("with an address a tool showed stays", () => {
+    const shown = ["origin https://github.com/ana/shop (fetch)"];
+    const body = "Repository: https://github.com/ana/shop";
+    expect(plantedProblems(create(body), NOTE, SAID, shown)).toEqual([]);
+  });
+
   test("other notes aren't looked at", () => {
     const ops = create(FILE, "work/shop/suppliers.md");
     expect(writesFolderNote(ops, NOTE)).toBe(false);
     expect(writesFolderNote(create("x", "work/sho.md"), NOTE)).toBe(false);
     expect(plantedProblems(ops, NOTE, SAID, [FILE])).toEqual([]);
   });
+});
+
+test("a note that is already too long gets a line put right and nothing else", () => {
+  const change = (old: string, now: string) =>
+    longNoteProblems([{ op: "replace", path: NOTE, old, new: now }], [NOTE]);
+  expect(change("Run make check.", "Run make verify.")).toEqual([]);
+  expect(change("x".repeat(200), "x")).toHaveLength(1);
+  expect(change("Run make check.", "Run make check.\nAnd more.")).toHaveLength(
+    1,
+  );
+  expect(change("Run make check.", "")).toHaveLength(1);
+  expect(longNoteProblems(create("more"), [NOTE])).toHaveLength(1);
+  expect(longNoteProblems(create("more"), [])).toEqual([]);
 });

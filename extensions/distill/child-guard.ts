@@ -269,9 +269,10 @@ import type {
 } from "unbash";
 import { parse } from "unbash";
 import {
+  longNoteProblems,
   plantedProblems,
   writesFolderNote,
-} from "../../shared/distill/planted.ts";
+} from "../../shared/distill/folder-note-ops.ts";
 import { ownNote } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
 import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
@@ -2386,12 +2387,12 @@ export function appendDistillChildRefusal(
 }
 
 /**
- * What the ops file this call leaves behind would carry into the note of the
- * folder the chat worked in although only a file, a web page or a command
- * said it (shared/distill/planted.ts). Of the child's own calls only read and
- * grep count: napkin quotes the ops in its answers. [] when it is no ops file.
+ * What the ops file this call leaves behind may not do to the note of the
+ * folder the chat worked in (shared/distill/folder-note-ops.ts). Of the
+ * child's own calls only read and grep count as foreign: napkin quotes the ops
+ * in its answers. [] when it is no ops file.
  */
-function plantedIn(
+function folderNoteProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
@@ -2418,25 +2419,45 @@ function plantedIn(
     // No JSON, or an edit that fails by itself: napkin land refuses such a file.
     return [];
   }
-  const note = ownNote(ctx.cwd, fence.vaultRoot)?.path;
-  if (note === undefined || !writesFolderNote(ops, note)) return [];
-  const messages = ctx.sessionManager
-    .getBranch()
-    .flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
-  const prompt = messages.findLastIndex((one) => one.role === "user");
+  const note = ownNote(ctx.cwd, fence.vaultRoot);
+  if (note === undefined || !writesFolderNote(ops, note.path)) return [];
+  const entries = ctx.sessionManager.getBranch();
+  const prompt = entries.findLastIndex(
+    (one) => one.type === "message" && one.message.role === "user",
+  );
   const said: string[] = [];
-  const shown: string[] = [];
-  messages.forEach((one, at) => {
-    if (one.role === "user" && at < prompt) said.push(textIn(one.content));
-    else if (one.role === "bashExecution") shown.push(one.output);
+  const foreign: string[] = [];
+  entries.forEach((entry, at) => {
+    if (entry.type === "custom_message") {
+      // A rewind's message is the agent's own summary, which holds the person's words too.
+      if (!entry.customType.startsWith("navigate-tree-"))
+        foreign.push(textIn(entry.content));
+      return;
+    }
+    if (entry.type !== "message") return;
+    const one = entry.message;
+    if (one.role === "user" && at < prompt) {
+      const text = textIn(one.content);
+      // Another agent's message, and a file given with pi @file, come in a frame of their own.
+      if (/^\s*<cross-session-message\b/.test(text)) foreign.push(text);
+      else {
+        said.push(text.replace(FILE_FRAME, "\n"));
+        foreign.push(...(text.match(FILE_FRAME) ?? []));
+      }
+    } else if (one.role === "bashExecution") foreign.push(one.output);
     else if (
       one.role === "toolResult" &&
       (at < prompt || one.toolName === "read" || one.toolName === "grep")
     )
-      shown.push(textIn(one.content));
+      foreign.push(textIn(one.content));
   });
-  return plantedProblems(ops, note, said, shown);
+  return [
+    ...longNoteProblems(ops, note.long),
+    ...plantedProblems(ops, note.path, said, foreign),
+  ];
 }
+
+const FILE_FRAME = /<file name="[^"\n]*">[\s\S]*?<\/file>/g;
 
 const textIn = (
   content: string | readonly { type: string; text?: string }[],
@@ -2464,9 +2485,9 @@ export function registerDistillChildGuard(
       snapshot.fence,
     );
     if (decision.rule === undefined) {
-      const planted = plantedIn(event, ctx, snapshot.fence);
-      if (planted.length === 0) return undefined;
-      const rule = planted.join("; ");
+      const problems = folderNoteProblems(event, ctx, snapshot.fence);
+      if (problems.length === 0) return undefined;
+      const rule = problems.join("; ");
       appendDistillChildRefusal(snapshot.errorDir, {
         toolName: event.toolName,
         rule,

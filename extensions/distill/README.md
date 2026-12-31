@@ -38,8 +38,10 @@ copy:
   napkin and lands its own ops; a chat's copy reads through `kb_*` and answers with
   them). `shared/distill/prompt.test.ts` pins the CLI's text byte for byte.
 - `shared/distill/` holds the boundary sentence, the paragraph about the folder's own note and the ops format.
-- `shared/distill/planted.ts` refuses a line for a folder's note that repeats six words in a row, or an address, that
-  only a tool's output held and the person never wrote. A paraphrase gets through, and other notes aren't looked at.
+- `shared/distill/folder-note-ops.ts` refuses a line for a folder's note that repeats six words in a row from a tool's
+  output, another agent or a guest, when the owner of the notes never wrote them. A paraphrase gets through, and so
+  does a script without spaces, such as Chinese; other notes aren't looked at. In a note that is already over its
+  limit it lets a wrong line be put right, and nothing be added or cut.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model
   (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step
   around `napkin land`. `roam/distill/` spells it for Pi Roam; `scripts/build-durable.mjs`
