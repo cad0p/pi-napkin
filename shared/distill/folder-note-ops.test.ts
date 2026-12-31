@@ -1,7 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
   foreignNameProblems,
-  keptNoteOf,
   keptNoteProblems,
   limitProblems,
   longNoteProblems,
@@ -224,14 +223,6 @@ test("how long such a note may be stays the person's to say", () => {
     '---\n"max\\u005fchars": 9000\n---\n# Ana',
   );
   expect(limitProblems(letters, NOTES, plain)).toHaveLength(1);
-});
-
-test("a note new chats start with is known by any spelling of its path", () => {
-  for (const path of ["NAPKIN.md", "./napkin", "/NAPKIN.md"])
-    expect(keptNoteOf(path, NOTES)).toBe("NAPKIN.md");
-  expect(keptNoteOf("work//shop", NOTES)).toBe(NOTE);
-  for (const path of ["work", "work/shop/prices.md", "old/NAPKIN.md", "", 3])
-    expect(keptNoteOf(path, NOTES)).toBeUndefined();
 });
 
 describe("what a person is told of a change", () => {

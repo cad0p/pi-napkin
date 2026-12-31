@@ -1,7 +1,8 @@
 // The one quiet line under an answer: which notes were written from this chat, each a link into Docs, or why none were.
 // Its first words open the commit beside the chat: exactly what was written. A note new chats start with says that it
 // changed, and the word opens what the commit did to that note alone. Both are Pi Roam's own Changes screen, and a
-// note's name opens the note in Docs: the owner's, so nobody else gets a button (the server refuses them too).
+// note's name opens the note in Docs. Only the owner gets these buttons and links. They are no lock: who may read the
+// folder on the machine can open the same commit by its address, as any other in it.
 // The entry is passive (no model message), so the chat's agent never reads it and the cache stays whole.
 import type { Entry } from "@earendil-works/pi-durable";
 import {

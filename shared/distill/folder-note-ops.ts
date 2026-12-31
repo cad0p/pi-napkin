@@ -114,12 +114,6 @@ export const writesKeptNote = (
   notes: readonly string[],
 ): boolean => watched(ops, notes).length > 0;
 
-/** The one of these notes a path names, however an op spells it. */
-export const keptNoteOf = (
-  path: unknown,
-  notes: readonly string[],
-): string | undefined => notes.find((note) => noteOf(note) === noteOf(path));
-
 /**
  * The lines an ops document may not write into such a note. `said` is what the person wrote, `foreign` what
  * anything or anybody else put into the conversation: a tool, another agent, a guest. A problem names the line and never

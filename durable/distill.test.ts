@@ -10,6 +10,7 @@ import {
   mayRun,
   modelOf,
   runName,
+  startNotes,
   vaultOf,
   wholeRounds,
   workingOn,
@@ -121,6 +122,22 @@ it("finds the day's note in the run's own commit", () => {
     "personal/daily/2026-12-26.md",
   ]);
   expect(dayNotes(ops, "chat-b-1-7", shown)).toEqual([]);
+});
+
+it("says that a note new chats start with changed only when its commit has it", () => {
+  const notes = ["NAPKIN.md", "work/shop.md"];
+  const ops = [{ path: "NAPKIN.md" }, { path: "work/shop.md" }];
+  const said = (shown: string, by = ops) =>
+    startNotes(by, notes, "chat-a-1-7", shown);
+  expect(said("chat-a-1-7\n\nNAPKIN.md\nwork/shop.md\nx.md\n")).toEqual(notes);
+  expect(said("chat-a-1-7\n\nkb/NAPKIN.md\n")).toEqual(["NAPKIN.md"]);
+  // The line was there already; another note; another run's commit; one that no op named.
+  expect(said("chat-a-1-7\n\nx.md\n")).toEqual([]);
+  expect(
+    said("chat-a-1-7\n\nwork/Shop.md\n", [{ path: "work/Shop.md" }]),
+  ).toEqual([]);
+  expect(said("chat-b-1-7\n\nNAPKIN.md\n")).toEqual([]);
+  expect(said("chat-a-1-7\n\nNAPKIN.md\n", [{ path: "x.md" }])).toEqual([]);
 });
 
 it("names the commit by the chat's name, in what napkin takes as a label", () => {
