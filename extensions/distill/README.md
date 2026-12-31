@@ -41,7 +41,10 @@ copy:
 - `shared/distill/folder-note-ops.ts` refuses a line for `NAPKIN.md` or a folder's note that repeats six words in a row from
   a tool's output, another agent or a guest, when the owner of the notes never wrote them. A paraphrase gets through, and
   so does a script without spaces, such as Chinese; other notes aren't looked at. It refuses every change of a note
-  that is already over its limit, and every change of the limit. A host that can't name these notes to the run gets no
+  that is already over its limit, and every change of the limit. For `NAPKIN.md` it asks for more: the op quotes the
+  person's words it rests on in a field `said`, which is looked up in what they wrote and taken out before `napkin land`
+  sees it, and no name, longer number or address comes from anywhere else. Whether the quote fits the change isn't
+  checked. A host that can't name these notes to the run gets no
   change to `NAPKIN.md` at all.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model
   (pi-subagents-tintinweb's `pc.subagents.chat-fork`), then the host's landing step

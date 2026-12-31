@@ -98,7 +98,7 @@ Distill keeps two of them current, so neither needs a line that asks for it:
 - `NAPKIN.md`, for what every chat needs: who you are, how you want things done, how the vault is laid out, what you work on now. It changes only after you said something that every chat has to know.
 - The note of the folder a chat worked in. Distill makes one when the chat showed something each agent there needs.
 
-It changes a line only when it is wrong or something important is missing. It never changes a note that is already too long, nor how long one may be, and makes none for the folders on the way. Sentences copied from a file, a web page, another agent or a guest stay out, unless you wrote them too. It doesn't change `AGENTS.md` or `CLAUDE.md`.
+It changes a line only when it is wrong or something important is missing. It never changes a note that is already too long, nor how long one may be, and makes none for the folders on the way. Sentences copied from a file, a web page, another agent or a guest stay out, unless you wrote them too. A change to `NAPKIN.md` also needs words of yours that it rests on, and a name, a number or an address that only a file, a page, another agent or a guest gave stays out, even when you agreed to it with a "yes": write it yourself, or ask for it in the chat. It doesn't change `AGENTS.md` or `CLAUDE.md`.
 
 Nothing already sent changes while a chat runs. After a rewind (pi-tree-navigator) one message brings the notes and overview folders that changed since what the chat still shows; after a rewind to `start` the first messages themselves are the current ones. In Pi Roam the message comes after a rewind to `start` too, and the first ones stay as they were.
 
