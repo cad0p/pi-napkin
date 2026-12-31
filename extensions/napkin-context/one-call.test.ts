@@ -63,6 +63,7 @@ test("gives the system prompt's sentence, with the vault's folder", async () => 
 test("gives the notes a session starts with, and the overview by itself", async () => {
   expect(await answer({ op: "notes" }, vault)).toEqual({
     messages: [expect.stringContaining("fixture")],
+    notes: [{ path: "NAPKIN.md", text: expect.stringContaining("fixture") }],
   });
   expect(await answer({ op: "message" }, vault)).toEqual({
     messages: [expect.stringMatching(/^<napkin-overview>[\s\S]*notes\//)],
