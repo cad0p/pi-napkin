@@ -4,13 +4,6 @@
   color: var(--semantic-color-text-secondary);
   font: var(--semantic-typography-ui-secondary);
 }
-.changed {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  color: var(--semantic-color-text-secondary);
-  font: var(--semantic-typography-ui-secondary);
-}
 .line a {
   color: inherit;
 }

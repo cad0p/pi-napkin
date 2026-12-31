@@ -18,10 +18,8 @@ import {
 } from "../extensions/steering/note-rules.ts";
 import { chatName } from "../shared/distill/chat-name.ts";
 import {
-  CHANGES_ASKED,
   type KeptPaths,
   keptNoteProblems,
-  mainNoteChanges,
   withoutQuotes,
   writesKeptNote,
 } from "../shared/distill/folder-note-ops.ts";
@@ -455,6 +453,26 @@ export function dayNotes(
       file.endsWith(".md") &&
       !named.has(file) &&
       folders.some((folder) => file.startsWith(folder)),
+  );
+}
+
+/**
+ * Which of the notes that new chats start with a landed run changed. An op alone doesn't say it: napkin adds no line that
+ * is there already, and `work/Shop.md` is another note than `work/shop.md`. A vault that is a folder of its repository has
+ * its notes further down in the commit.
+ */
+export function startNotes(
+  ops: readonly { path?: string }[],
+  notes: readonly string[],
+  land: string,
+  shown: string,
+): string[] {
+  const [run = "", ...files] = shown.split("\n").map((one) => one.trim());
+  if (run !== land) return [];
+  return notes.filter(
+    (note) =>
+      ops.some((op) => op.path === note) &&
+      files.some((file) => file === note || file.endsWith(`/${note}`)),
   );
 }
 
@@ -1150,61 +1168,37 @@ export function distillExtension(app: App) {
         const say = String(got.say ?? got.outcome);
         const root = text64(String(got.root ?? ""));
         const { ops: changes } = JSON.parse(ops) as { ops: Any[] };
-        const days =
-          env !== undefined &&
-          got.outcome === "landed" &&
-          root !== "" &&
-          changes.some((op) => op.op === "daily")
-            ? dayNotes(
-                changes,
-                land,
-                (
-                  await run(
-                    env,
-                    [
-                      "git",
-                      "-C",
-                      root,
-                      "-c",
-                      "core.quotePath=false",
-                      "log",
-                      "-1",
-                      "--relative",
-                      "--name-only",
-                      "--format=%(trailers:key=Distill-Run,valueonly,separator=%x20)",
-                      String(got.sha ?? ""),
-                      "--",
-                    ],
-                    context,
-                  )
-                ).out,
-              )
-            : [];
-        // The commit holds this run's changes alone: what else changed in the vault has one of its own.
+        const kepts: readonly string[] = one.kept?.notes ?? [MAIN_NOTE];
         const shown =
           env !== undefined &&
           got.outcome === "landed" &&
-          writesKeptNote(changes, [MAIN_NOTE])
-            ? await run(
-                env,
-                [
-                  "git",
-                  ...(root === "" ? [] : ["-C", root]),
-                  "show",
-                  ...CHANGES_ASKED,
-                  String(got.sha ?? ""),
-                  "--",
-                  `:(glob)**/${MAIN_NOTE}`,
-                ],
-                context,
-              )
-            : undefined;
-        const main =
-          shown === undefined
-            ? []
-            : shown.code === 0
-              ? mainNoteChanges(shown.out)
-              : [`Which lines can't be shown here: git show ${got.sha ?? ""}`];
+          root !== "" &&
+          (changes.some((op) => op.op === "daily") ||
+            writesKeptNote(changes, kepts))
+            ? (
+                await run(
+                  env,
+                  [
+                    "git",
+                    "-C",
+                    root,
+                    "-c",
+                    "core.quotePath=false",
+                    "log",
+                    "-1",
+                    "--relative",
+                    "--name-only",
+                    "--format=%(trailers:key=Distill-Run,valueonly,separator=%x20)",
+                    String(got.sha ?? ""),
+                    "--",
+                  ],
+                  context,
+                )
+              ).out
+            : "";
+        const days = dayNotes(changes, land, shown);
+        // New chats start with these notes, so the person is told of each change to them.
+        const starts = startNotes(changes, kepts, land, shown);
         const chat = await runtime.conversation(id, context);
         const kept: Kept | undefined = await runtime.snapshot(
           KeptDoc,
@@ -1251,7 +1245,7 @@ export function distillExtension(app: App) {
               saved: {
                 paths,
                 ...(days.length === 0 ? {} : { days }),
-                ...(main.length === 0 ? {} : { main }),
+                ...(starts.length === 0 ? {} : { starts }),
                 sha: String(got.sha ?? ""),
                 where: String(got.where ?? "github"),
                 // The repository's real path: with the commit id, all a git view needs.
