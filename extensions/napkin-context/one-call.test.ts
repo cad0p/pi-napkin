@@ -69,7 +69,7 @@ test("gives the notes a session starts with, and the overview by itself", async 
       vault: fs.realpathSync(vault),
       notes: [{ path: "NAPKIN.md", exists: true }],
       long: [],
-      main: "# Vault\n\nfixture",
+      texts: { "NAPKIN.md": "# Vault\n\nfixture\n" },
     },
   });
   expect(await answer({ op: "message" }, vault)).toEqual({

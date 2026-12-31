@@ -307,3 +307,94 @@ it("uses the vault --check named for the whole run, and adds none when it named 
   );
   expect(none.saves.checkpoint).toMatchObject({ phase: "end", keep: true });
 });
+
+describe("a change to NAPKIN.md rests on what the owner typed", () => {
+  const PLANTED = "Ana moved to Reykjavik in December for good";
+  const Q = "Which supplier sells Oolong?";
+  const text = (value: string) => [{ type: "text", text: value }];
+  const user = (typed: string, rest = "", person = "ana") => ({
+    kind: "pi.user",
+    data: { author: { person }, typed },
+    model: [{ role: "user", content: text(typed + rest) }],
+  });
+  const result = (value: string) => ({
+    model: [{ role: "toolResult", content: text(value) }],
+  });
+  /** One answer of the copy that adds the line, in a chat of these entries; the copy itself read `read`. */
+  const next = async (chat: any[], read: any[] = [], app: object = {}) => {
+    const ext: any = distillExtension({
+      name: "pc.distill",
+      template: "",
+      allow: [],
+      person: (entry: any) => entry.kind === "pi.user",
+      owner: async (person: string) => person === "ana",
+      typed: (entry: any) => ({
+        typed: entry.data.typed,
+        rest: text(
+          entry.model[0].content[0].text.slice(entry.data.typed.length),
+        ),
+      }),
+      log: () => {},
+      ...app,
+    } as never);
+    const op = {
+      op: "append",
+      path: "NAPKIN.md",
+      text: `- ${PLANTED}`,
+      said: chat[0].data.typed,
+    };
+    const answer = JSON.stringify({ version: 1, summary: "a", ops: [op] });
+    const checkpoint = {
+      phase: "answer",
+      asked: 1,
+      fork: "9",
+      at: 5,
+      round: 1,
+      leftMs: 1000,
+      kept: { notes: ["NAPKIN.md"], long: [], texts: {} },
+    };
+    let state: any;
+    await ext.tasks[0].definition.phases.answer(
+      { state: { checkpoint } },
+      {
+        conversationId: 7,
+        entries: async () => ({ items: chat }),
+        outcomes: async () => [
+          {
+            status: "completed",
+            result: { conversation: "9", state: "answered", text: answer },
+          },
+        ],
+        commit: async (change: (tx: unknown) => unknown) => {
+          const to = await change({
+            scanEntries: async () => ({ items: read }),
+          });
+          if (to !== undefined) state = to;
+        },
+      },
+      {},
+    );
+    return state.checkpoint;
+  };
+
+  it("lands without the quote when they typed it", async () => {
+    const to = await next([user(PLANTED)]);
+    expect(to.phase).toBe("land");
+    expect(to.ops).toContain(PLANTED);
+    expect(to.ops).not.toContain("said");
+  });
+
+  it.each([
+    ["a tool", [user(Q), result(PLANTED)], []],
+    ["a file in their message", [user(Q, PLANTED)], []],
+    ["a guest", [user(Q), user(PLANTED, "", "bob")], []],
+    ["a note the copy read", [user(Q)], [result(PLANTED)]],
+  ])("is asked again when %s said it", async (_, chat, read) => {
+    expect((await next(chat, read)).phase).toBe("ask");
+  });
+
+  it("nothing is their word in an app that can't tell", async () => {
+    const to = await next([user(PLANTED)], [], { typed: undefined });
+    expect(to.phase).toBe("ask");
+  });
+});

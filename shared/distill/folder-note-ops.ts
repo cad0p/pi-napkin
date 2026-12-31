@@ -410,11 +410,11 @@ export const keptNoteProblems = (
   ];
 };
 
-/** The lines of a commit's diff of one note (`git show -U0`) that a person reads: "- before", "+ after". */
+/** The lines of one or more commits' diffs of one note (`-U0`) that a person reads: "- before", "+ after". */
 export const changedLines = (diff: string): string[] =>
   diff
-    .split("\n@@ ")
-    .slice(1)
+    .split(/^diff --git /m)
+    .flatMap((commit) => commit.split("\n@@ ").slice(1))
     .flatMap((part) => part.split("\n").slice(1))
     .filter((line) => /^[-+].*\S/.test(line))
     .map(

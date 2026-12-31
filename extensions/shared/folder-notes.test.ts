@@ -65,13 +65,18 @@ test("a distill keeps NAPKIN.md and the note of the chat's own folder, and no ot
     vault,
     notes: [main, { path: "work/shop.md", exists: false }],
     long: [],
-    main: "",
+    texts: {},
   });
-  put("vault/NAPKIN.md", "---\nmax_chars: 900\n---\nAna\n");
-  expect(kept("work/shop").main).toBe("Ana");
+  const text = "---\nmax_chars: 900\n---\nAna\n";
+  put("vault/NAPKIN.md", text);
+  // Whole files, and only of those it keeps: work.md is on the way.
+  expect(kept("work/shop").texts).toEqual({ "NAPKIN.md": text });
   put("vault/work.md", "x".repeat(1201));
   put("vault/NAPKIN.md", "x".repeat(1201));
-  expect(kept("work/shop").long).toEqual(["NAPKIN.md", "work.md"]);
+  expect(kept("work/shop")).toMatchObject({
+    long: ["NAPKIN.md", "work.md"],
+    texts: {},
+  });
   put("vault/work/shop.md", "the shop");
   expect(kept("work/shop").notes.map((note) => note.exists)).toEqual([
     true,
