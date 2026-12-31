@@ -27,7 +27,7 @@ model's context and the child cannot find one (`describePreviousBoundary`,
 `readBoundaryAnchor`). `distill.pipeline: "worktree"` selects the pipeline
 below for one release as the trial fallback.
 
-## The same distill in Pi Roam and bb
+## The same distill in Pi Roam
 
 A chat there is a conversation in a pi-durable store: there is no session file to
 fork and no second pi to start. What is shared is one text and its rules, not a
