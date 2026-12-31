@@ -270,11 +270,16 @@ import type {
 import { parse } from "unbash";
 import {
   keptNoteProblems,
+  withoutQuotes,
   writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
-import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
+import {
+  MAIN_NOTE,
+  TITLE_REASON,
+  titleHoldsSecret,
+} from "../steering/note-rules.ts";
 
 /**
  * Reason attached to every refusal. Kept as one sentence because pi shows
@@ -2404,7 +2409,7 @@ function keptProblems(
     content?: unknown;
     edits?: { oldText: string; newText: string }[];
   };
-  let ops: unknown;
+  let doc: { ops?: unknown };
   try {
     const content =
       event.toolName === "write"
@@ -2413,13 +2418,19 @@ function keptProblems(
             resolveToCwdLikePi(String(input.path), ctx.cwd),
             input.edits ?? [],
           );
-    ops = JSON.parse(String(content)).ops;
+    doc = JSON.parse(String(content));
   } catch {
     // No JSON, or an edit that fails by itself: napkin land refuses such a file.
     return [];
   }
   const { notes, long, main } = keptNotes(ctx.cwd, fence.vaultRoot);
   const kept = { notes: notes.map(({ path }) => path), long, main };
+  const ops = doc?.ops;
+  // The file on disk has no quotes any more, so a change to it can't be checked.
+  if (event.toolName === "edit" && writesKeptNote(ops, [MAIN_NOTE]))
+    return [
+      `with a change to ${MAIN_NOTE} in it, write the whole ops file again with the write tool, "said" included`,
+    ];
   if (!writesKeptNote(ops, kept.notes)) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(
@@ -2451,7 +2462,15 @@ function keptProblems(
     )
       foreign.push(textIn(one.content));
   });
-  return keptNoteProblems(ops, kept, said, foreign);
+  const problems = keptNoteProblems(ops, kept, said, foreign);
+  // napkin land doesn't know the quotes: they have done their work here.
+  if (problems.length === 0 && event.toolName === "write" && Array.isArray(ops))
+    input.content = JSON.stringify(
+      { ...doc, ops: withoutQuotes(ops) },
+      null,
+      1,
+    );
+  return problems;
 }
 
 /** Up to the last end tag, since a file may hold one; without any, all the rest. */

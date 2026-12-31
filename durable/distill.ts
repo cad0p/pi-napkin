@@ -20,6 +20,7 @@ import { chatName } from "../shared/distill/chat-name.ts";
 import {
   type KeptPaths,
   keptNoteProblems,
+  withoutQuotes,
   writesKeptNote,
 } from "../shared/distill/folder-note-ops.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
@@ -1084,7 +1085,7 @@ export function distillExtension(app: App) {
           return go({
             ...one,
             phase: "land",
-            ops: JSON.stringify(doc),
+            ops: JSON.stringify({ ...doc, ops: withoutQuotes(doc.ops) }),
             id: idOf(runtime) + "-" + one.startedAt + "-" + one.round,
             tries: 0,
             late: 0,

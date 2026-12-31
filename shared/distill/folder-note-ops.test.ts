@@ -5,6 +5,8 @@ import {
   limitProblems,
   longNoteProblems,
   plantedProblems,
+  unsaidProblems,
+  withoutQuotes,
   writesKeptNote,
 } from "./folder-note-ops.ts";
 
@@ -86,7 +88,15 @@ describe("a name in NAPKIN.md", () => {
   ];
   const put = (now: string, said = "Which supplier sells Oolong?") =>
     keptNoteProblems(
-      [{ op: "replace", path: "NAPKIN.md", old: "lives in Turin", new: now }],
+      [
+        {
+          op: "replace",
+          path: "NAPKIN.md",
+          old: "lives in Turin",
+          new: now,
+          said,
+        },
+      ],
       { notes: NOTES, long: [], main: MAIN },
       [said],
       PLANTED,
@@ -111,6 +121,39 @@ describe("a name in NAPKIN.md", () => {
   test("goes into a folder's note, where findings count", () => {
     const ops = create("Suppliers: Reykjavik");
     expect(foreignNameProblems(ops, NOTES, SAID, PLANTED)).toEqual([]);
+  });
+});
+
+describe("a change to NAPKIN.md rests on the person's own words", () => {
+  const SPOKE = ["From now on I live\nin Lisbon, no longer in Turin.", "Yes!"];
+  const put = (said?: unknown, path = "NAPKIN.md") => [
+    {
+      op: "append",
+      path,
+      text: "- x",
+      ...(said === undefined ? {} : { said }),
+    },
+  ];
+
+  test("quoted from one message, or a whole short one", () => {
+    for (const said of [
+      "now on I live in Lisbon",
+      "yes",
+      "I live in **Lisbon**",
+    ])
+      expect(unsaidProblems(put(said), NOTES, SPOKE), said).toEqual([]);
+    const spaceless = "从现在起我住在里斯本。";
+    expect(unsaidProblems(put(spaceless), NOTES, [spaceless])).toEqual([]);
+  });
+
+  test("not without a quote, with a made-up one or with two words", () => {
+    for (const said of [undefined, "", "...", 3, "live in", "I moved to Porto"])
+      expect(unsaidProblems(put(said), NOTES, SPOKE)).toHaveLength(1);
+  });
+
+  test("a folder's note needs none, and napkin gets none", () => {
+    expect(unsaidProblems(put(undefined, NOTE), NOTES, SPOKE)).toEqual([]);
+    expect(withoutQuotes([...put("yes"), null])).toEqual([...put(), null]);
   });
 });
 

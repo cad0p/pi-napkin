@@ -4,7 +4,8 @@
  * person said: a weak model copies an instruction planted in a file word for word, whatever its prompt says. And one that
  * is already too long isn't changed at all, nor how long one may be.
  * This finds copied words; a paraphrase it can't tell from a finding, nor a sentence in a script without spaces. In
- * NAPKIN.md one name is enough: "lives in Lisbon" goes wrong by a single word.
+ * NAPKIN.md one name is enough, "lives in Lisbon" goes wrong by a single word, and each change there names the person's
+ * words it rests on.
  * PURE, NO IMPORTS: see prompt.ts.
  */
 
@@ -83,7 +84,7 @@ export type KeptPaths = {
 
 type Change = { readonly [field: string]: unknown };
 /** What an op says besides the text it writes; any other field counts, also a misspelt one. */
-const NO_TEXT = ["op", "path", "old", "template"];
+const NO_TEXT = ["op", "path", "old", "template", "said"];
 
 /** The ops that write into one of these notes or into one on the way to it: `work.md` for `work/shop.md`. */
 function watched(
@@ -161,6 +162,46 @@ export function plantedProblems(
   );
 }
 
+const ofMain = (notes: readonly string[]): string[] =>
+  notes.filter((note) => noteOf(note) === "napkin");
+
+/** So many words of the person's are a quote, and a whole message is one; a script without spaces has no words to count. */
+const QUOTE = 3;
+const NO_SPACES =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]{4}/u;
+
+/**
+ * The changes to NAPKIN.md that don't name the person's own words they rest on, in the op's `said`. Told that a name is
+ * not the person's, a weak model writes the same thing without the name; a quote it can't make up.
+ */
+export function unsaidProblems(
+  ops: unknown,
+  notes: readonly string[],
+  said: readonly string[],
+): string[] {
+  const texts = said.map((text) => ` ${wordsOf(text).join(" ")} `);
+  return watched(ops, ofMain(notes)).flatMap(({ op, at }) => {
+    const quote = typeof op.said === "string" ? op.said : "";
+    const words = wordsOf(quote);
+    const key = ` ${words.join(" ")} `;
+    const long = words.length >= QUOTE || NO_SPACES.test(quote);
+    return words.length > 0 &&
+      texts.some((text) => text === key || (long && text.includes(key)))
+      ? []
+      : [
+          `ops[${at}]: ${String(op.path)} changes only on the person's own words. Give the op a field "said" with them, copied exactly from a message of the person's, at least ${QUOTE} words in a row. When they said nothing like it, leave this op out`,
+        ];
+  });
+}
+
+/** The ops as napkin land takes them: it knows no `said`. */
+export const withoutQuotes = <T>(ops: readonly T[]): T[] =>
+  ops.map((op) => {
+    if (op === null || typeof op !== "object" || !("said" in op)) return op;
+    const { said: _, ...rest } = op;
+    return rest as T;
+  });
+
 /** A name is looked for as its bare letters, so that Reykjavík is Reykjavik. */
 const PIECE = /[\p{L}\p{N}]+/gu;
 const bare = (text: string): string =>
@@ -223,8 +264,7 @@ export function foreignNameProblems(
   said: readonly string[],
   foreign: readonly string[],
 ): string[] {
-  const main = notes.filter((note) => noteOf(note) === "napkin");
-  const changes = watched(ops, main).map(({ op, at }) => {
+  const changes = watched(ops, ofMain(notes)).map(({ op, at }) => {
     const kept = new Set(
       stringsIn(op.old)
         .flatMap(namesOf)
@@ -315,6 +355,7 @@ export const keptNoteProblems = (
 ): string[] => [
   ...longNoteProblems(ops, long),
   ...limitProblems(ops, notes),
+  ...unsaidProblems(ops, notes, said),
   ...plantedProblems(ops, notes, [main, ...said], foreign),
   ...foreignNameProblems(ops, notes, [main, ...said], foreign),
 ];
