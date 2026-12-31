@@ -273,7 +273,10 @@ import {
   withoutQuotes,
   writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
-import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
+import {
+  LISTENED_WORDS_CUSTOM_TYPE,
+  NAPKIN_TYPED_CUSTOM_TYPE,
+} from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
 import { reconstructEdit } from "../steering/frontmatter.ts";
 import {
@@ -2420,7 +2423,8 @@ export function appendDistillChildRefusal(
 /**
  * What the ops file this call leaves behind may not do to NAPKIN.md and the
  * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). [] when
- * it is no ops file. Only what typed.ts kept is the person's: a message can hold a
+ * it is no ops file. Only what typed.ts kept is the person's, and what they wrote
+ * elsewhere as pi-scheduled-work's listener brought it: a message can hold a
  * file, a skill or a template too, so each one counts as foreign, and a chat from
  * before that has no word of theirs. What the child read itself is foreign as well,
  * but not the answers of napkin land, which quote the ops.
@@ -2475,6 +2479,12 @@ function keptProblems(
       return;
     }
     if (entry.type === "custom_message") {
+      const { words } = (entry.details ?? {}) as { words?: unknown };
+      if (
+        entry.customType === LISTENED_WORDS_CUSTOM_TYPE &&
+        Array.isArray(words)
+      )
+        said.push(...words.map(String));
       // A rewind's message is the agent's own summary, which holds the person's words too.
       if (!entry.customType.startsWith("navigate-tree-"))
         foreign.push(textIn(entry.content));
