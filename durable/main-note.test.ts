@@ -183,13 +183,13 @@ describe("after the owner's yes", () => {
     async (_, write) => {
       const now = NOTE.replace("at 9", "at 8");
       const it = app(NOTE);
-      await it.yes(LATER.replace("tea", "coffee"));
+      await it.yes(LATER.replace("by card", "in cash"));
       write(it, now);
       await it.run();
       expect(it.here.note).toBe(now);
       expect(it.here.lines[0].said).toContain("asked again");
       expect(it.here.asked).toEqual([
-        { now, to: now.replace("tea", "coffee") },
+        { now, to: now.replace("by card", "in cash") },
       ]);
     },
   );
