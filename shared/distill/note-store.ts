@@ -337,7 +337,8 @@ export function noteStore({
         // They lie here before there is a folder for them, and in a backup.
         keepText(
           id,
-          (shared ? shownOf(id, join(own, id, "NAPKIN.md")) : undefined) ?? text,
+          (shared ? shownOf(id, join(own, id, "NAPKIN.md")) : undefined) ??
+            text,
         );
     if (shared) rmSync(own, { recursive: true, force: true });
   });

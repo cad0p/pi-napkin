@@ -47,8 +47,12 @@ copy:
   checked, and pasted text counts as typed. What was typed comes from where it is kept as such, and all else in a message
   is foreign: `typed.ts` writes it down at pi's `input` event, before skills, templates and files are filled in, and
   `roam/distill/typed.ts` takes the said part of a Pi Roam message that its build marks as typed (`data.typed`, a slice's
-  own patch 0186); without the mark nothing counts. What the run read itself is foreign too. `main-note-news.ts` shows
-  each change of `NAPKIN.md` to the person, in pi's own screen only; in Pi Roam the line under the chat does. A host
+  own patch 0186); without the mark nothing counts. What the run read itself is foreign too. No op of `NAPKIN.md` reaches `napkin land`: `child-guard.ts`
+  takes it out of the ops file and proposes it to the person (`main-note-waits.ts`, `/napkin-changes`), whose yes lands it as
+  a commit of its own. The same for what a run makes of a conflict in one of these notes: both sides' lines are kept, and the
+  run's text is proposed (issue #351). `shared/distill/note-store.ts` keeps what waits, for the CLI and for Pi Roam alike, and
+  `waiting.ts` says what becomes of it when a second change comes or the note is written meanwhile. `main-note-news.ts` shows
+  each change of `NAPKIN.md` that landed, in pi's own screen only. A host
   that can't name these notes to the run gets no change to `NAPKIN.md` at all, nor does a run without `napkin land`
   (the worktree fallback, a vault without git): `child-guard.ts` refuses it there.
 - `durable/distill.ts` is the stored task: a fork of the chat on its own model

@@ -20,7 +20,7 @@ describe("one distill prompt for every host", () => {
     const text = promptFor(template, "cli");
     // Change this on purpose only: it is what the CLI's distill is told.
     expect(createHash("sha256").update(text).digest("hex")).toBe(
-      "75f0aedd23fb8c8822d29c96525582db1439460e4d8276a141d409aeba69f44b",
+      "a357e56bb7c738fe545df488780d8182ed72e5145744bb522c5afc1520ae859b",
     );
   });
 
