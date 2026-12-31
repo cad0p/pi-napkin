@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 - *(napkin-context)* A chat whose agents run as another user gets the notes of the person's folders (closes #322)
 - *(napkin-context)* A chat without a machine is tried once more, not for 81 minutes (closes #328)
+- *(distill)* Notes keep their dollar signs, napkin 0.14.0-20261231.0 (closes #352)
 
 ### 💼 Other
 
