@@ -65,15 +65,35 @@ export function notePaths(
   ];
 }
 
+/** An op's path as napkin land reads it. */
+const notePath = (spelled: unknown): string =>
+  `${path.posix
+    .normalize(String(spelled ?? ""))
+    .replace(/^(?:\.?\/)+/, "")
+    .replace(/\.md$/i, "")}.md`;
+
+/** Whether chats in some folder of the person's start with `file`: a note beside a folder that is only in the vault is an ordinary one. */
+function startsAChat(file: string, vaultRoot: string): boolean {
+  const dir = path.join(real(personHome()), file.slice(0, -".md".length));
+  try {
+    if (!fs.statSync(dir).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  return notePaths(dir, vaultRoot).at(-1) === file;
+}
+
 /** The notes a distill keeps, of those a chat starts with. */
 export interface KeptNotes {
   /** The vault they are in: its real path. */
   vault: string;
   /** NAPKIN.md, and the note of the chat's own folder when it has one; vault-relative, with "/". */
   notes: { path: string; exists: boolean }[];
-  /** Which of all the chat starts with are longer than such a note may be: a distill leaves them alone. */
+  /** Whose change the person is asked about, where an app can ask: all the chat starts with, there or not, and those of `also` that chats in another folder start with. */
+  asked: string[];
+  /** Which of all these are longer than such a note may be: where nobody can be asked, a distill leaves them alone. */
   long: string[];
-  /** What the others of `notes` say now, whole files by path: a name in one is no news from a tool. */
+  /** What those that exist say now, whole files by path: a name in one is no news from a tool. */
   texts: Record<string, string>;
 }
 
@@ -82,9 +102,13 @@ export interface KeptNotes {
  * the way to it. No folder's note in the home folder itself or outside it, in
  * a hidden folder, where a name would not fit into the sentence that tells a
  * distill about it, or where the note would be a file a distill may not write
- * (a folder called "agents").
+ * (a folder called "agents"). `also`: the paths of the ops it made, as it spelled them.
  */
-export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
+export function keptNotes(
+  cwd: string,
+  vaultRoot: string,
+  also: readonly unknown[] = [],
+): KeptNotes {
   const files = notePaths(cwd, vaultRoot);
   const own = files
     .slice(1)
@@ -95,9 +119,18 @@ export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
         !/(?:^|\/)\.|[`{}\\\p{Cc}\p{Zl}\p{Zp}]/u.test(file),
     );
   const kept = [MAIN_NOTE, ...own];
+  const asked = [...files];
+  for (const spelled of also) {
+    const file = notePath(spelled);
+    if (
+      !asked.some((one) => one.toLowerCase() === file.toLowerCase()) &&
+      startsAChat(file, vaultRoot)
+    )
+      asked.push(file);
+  }
   const texts: Record<string, string> = {};
   const long: string[] = [];
-  for (const file of files) {
+  for (const file of asked) {
     let text: string;
     try {
       text = fs.readFileSync(path.join(vaultRoot, file), "utf-8");
@@ -105,9 +138,8 @@ export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
       continue;
     }
     const { length, limit = NAPKIN_MAX_CHARS } = noteSize(file, text);
-    // One that is too long isn't changed: nobody needs its text.
     if (length > limit) long.push(file);
-    else if (kept.includes(file)) texts[file] = text;
+    texts[file] = text;
   }
   return {
     vault: real(vaultRoot),
@@ -115,6 +147,7 @@ export function keptNotes(cwd: string, vaultRoot: string): KeptNotes {
       path: file,
       exists: fs.existsSync(path.join(vaultRoot, file)),
     })),
+    asked,
     long,
     texts,
   };

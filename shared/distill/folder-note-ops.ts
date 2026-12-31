@@ -407,16 +407,17 @@ export const keptNoteProblems = (
   foreign: readonly string[],
 ): string[] => {
   const own = [textOf(texts, { path: "NAPKIN.md" }), ...said];
+  const all = [...new Set([...notes, ...asked])];
   return [
     ...longNoteProblems(
       ops,
       // Where the person is asked it may get shorter (waiting.ts, wantedOf).
       long.filter((note) => !asked.includes(note)),
     ),
-    ...limitProblems(ops, notes, texts),
-    ...unsaidProblems(ops, notes, said),
-    ...plantedProblems(ops, notes, own, foreign, texts),
-    ...foreignNameProblems(ops, notes, own, foreign),
+    ...limitProblems(ops, all, texts),
+    ...unsaidProblems(ops, all, said),
+    ...plantedProblems(ops, all, own, foreign, texts),
+    ...foreignNameProblems(ops, all, own, foreign),
   ];
 };
 

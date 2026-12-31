@@ -1,6 +1,6 @@
 /**
- * The pi CLI's half of a change of NAPKIN.md that waits for the person's yes (shared/distill/note-store.ts keeps it, one place
- * for this computer). A distill's child proposes (child-guard.ts); the person answers with /napkin-changes in any chat of that
+ * The pi CLI's half of the changes that wait for the person's yes, of the notes chats start with: NAPKIN.md and the folders'
+ * notes (shared/distill/note-store.ts keeps them, one place for this computer). A distill's child proposes (child-guard.ts); the person answers with /napkin-changes in any chat of that
  * vault; a yes is landed by this process, as a commit of its own, and stays written down until that is done.
  */
 import { execFile, spawnSync } from "node:child_process";
@@ -45,40 +45,51 @@ const placeOf = (vault: string) => ({
 });
 
 /** As it is in the file, line ends included. */
-function rawNote(vault: string): string {
+function rawNote(vault: string, note: string): string {
   try {
-    return fs.readFileSync(path.join(vault, MAIN_NOTE), "utf-8");
+    return fs.readFileSync(path.join(vault, note), "utf-8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw error;
   }
 }
 
-const readNote = (vault: string): string => plainEnds(rawNote(vault));
+const readNote = (vault: string, note: string): string =>
+  plainEnds(rawNote(vault, note));
 
 /** Asks for a change; the same `run` again asks nothing new. */
-export function askFor(vault: string, run: string, { was, to }: Change): void {
-  const now = readNote(vault);
+export function askFor(
+  vault: string,
+  run: string,
+  note: string,
+  { was, to }: Change,
+): void {
+  const now = readNote(vault, note);
   const wanted = bothOf(plainEnds(was), now, plainEnds(to));
   if (wanted !== now)
-    store().propose({ ...placeOf(vault), run, now, to: wanted });
+    store().propose({ ...placeOf(vault), note, run, now, to: wanted });
 }
 
 /** What waits for this vault, without making the store's folder for a person who never had one. */
-function held(vault: string): { waits?: Shown; approved: Approved[] } {
+function held(vault: string): { waits: Shown[]; approved: Approved[] } {
   if (!fs.existsSync(path.join(folder(), "main-note.json")))
-    return { approved: [] };
+    return { waits: [], approved: [] };
   const place = placeOf(vault);
   const { waiting, approved } = store().all();
   return {
-    waits: waiting.find((one) => one.vault === place.vault),
+    waits: waiting.filter((one) => one.vault === place.vault),
     approved: approved.filter((one) => one.vault === place.vault),
   };
 }
 
 const COMMAND = "napkin-changes";
-/** The question this process has told of last. */
-let told = "";
+/** The questions this process has told of. */
+const told = new Set<string>();
+/** "NAPKIN.md, work.md and work/shop.md" */
+const listed = (notes: readonly string[]): string =>
+  notes.length < 2
+    ? notes.join("")
+    : `${notes.slice(0, -1).join(", ")} and ${notes.at(-1)}`;
 
 /** Says once that a change waits. It takes the person's screen for nothing: they answer when they like. */
 export function tellWaiting(
@@ -87,10 +98,11 @@ export function tellWaiting(
 ): void {
   if (!ctx.hasUI) return;
   const { waits } = held(vault);
-  if (waits === undefined || waits.stamp === told) return;
-  told = waits.stamp;
+  if (waits.every(({ stamp }) => told.has(stamp))) return;
+  for (const { stamp } of waits) told.add(stamp);
+  const notes = waits.map(({ note = MAIN_NOTE }) => named(note));
   ctx.ui.notify(
-    `A change of ${MAIN_NOTE}, which every new chat follows, waits for your yes: /${COMMAND}`,
+    `${notes.length === 1 ? "A change" : "Changes"} of ${listed(notes)}, which new chats start with, ${notes.length === 1 ? "waits" : "wait"} for your yes: /${COMMAND}`,
     "info",
   );
 }
@@ -132,12 +144,13 @@ const napkin = (
 async function land(
   landing: Landing,
   run: string,
+  note: string,
   ops: readonly unknown[],
 ): Promise<boolean> {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-yes-"));
   try {
     const file = path.join(scratch, "ops.json");
-    const summary = `a change of ${MAIN_NOTE} its owner approved`;
+    const summary = `a change of ${note} its owner approved`;
     fs.writeFileSync(file, JSON.stringify({ version: 1, summary, ops }));
     const args = ["--ops", file, "--run", run, "--label", "napkin-changes"];
     let got = await napkin(landing, scratch, args);
@@ -194,7 +207,8 @@ const landedBefore = (vault: string, id: string): boolean =>
     "--",
   ]).stdout.trim() !== "";
 
-const MOVED = `${MAIN_NOTE} was written by somebody else after your yes, so nothing was written over it.`;
+const MOVED = (note: string): string =>
+  `${note} was written by somebody else after your yes, so nothing was written over it.`;
 const BEHIND = (vault: string): string =>
   `${vault} has commits that GitHub doesn't have, so what GitHub has can't get in. Run git pull there.`;
 /** One landing at a time in this process. */
@@ -212,25 +226,25 @@ export async function landApproved(
 ): Promise<void> {
   if (landingNow) return;
   landingNow = true;
-  let mine: string | undefined;
+  let mine: { id: string; note: string } | undefined;
   try {
     const { approved } = held(vault);
     if (approved.length === 0) return;
     const landing = how();
-    for (const { id, now, text } of approved) {
+    for (const { id, note = MAIN_NOTE, now, text } of approved) {
       // Another pi has it.
       if (!store().claim(id)) continue;
-      mine = id;
+      mine = { id, note };
       const at = Date.now().toString(36);
-      let is = readNote(vault);
+      let is = readNote(vault, note);
       // Saved by an earlier try, or somebody wrote the same.
       let done = is === text || landedBefore(vault, id);
       if (!done && is === now) {
-        const ops = landOps(rawNote(vault), text);
-        done = await land(landing, `yes-${id}-${at}`, ops);
+        const ops = landOps(rawNote(vault, note), text, note);
+        done = await land(landing, `yes-${id}-${at}`, note, ops);
         // GitHub's note says something else there: that one comes in first.
-        if (!done) await land(landing, `before-${id}-${at}`, []);
-        is = readNote(vault);
+        if (!done) await land(landing, `before-${id}-${at}`, note, []);
+        is = readNote(vault, note);
         if (!done && is === now) throw new Error(BEHIND(vault));
       }
       if (done) {
@@ -238,7 +252,7 @@ export async function landApproved(
         landed();
         if (is === now)
           ctx.ui.notify(
-            `Your change of ${MAIN_NOTE} is on GitHub, but not here yet: ${BEHIND(vault)}`,
+            `Your change of ${note} is on GitHub, but not here yet: ${BEHIND(vault)}`,
             "warning",
           );
         continue;
@@ -247,20 +261,21 @@ export async function landApproved(
       if (left !== undefined)
         store().propose({
           ...placeOf(vault),
+          note,
           run: `yes-${id}`,
           now: is,
           to: left.text,
         });
       store().taken(id);
       ctx.ui.notify(
-        `${MOVED} ${left === undefined ? "Nothing is left of the change." : `What is left of the change is asked again: /${COMMAND}`}`,
+        `${MOVED(note)} ${left === undefined ? "Nothing is left of the change." : `What is left of the change is asked again: /${COMMAND}`}`,
         "warning",
       );
     }
   } catch (error) {
-    if (mine !== undefined) store().free(mine);
+    if (mine !== undefined) store().free(mine.id);
     ctx.ui.notify(
-      `Your change of ${MAIN_NOTE} isn't saved yet. It is tried again when pi starts, or with /${COMMAND}. ${error instanceof Error ? error.message : String(error)}`,
+      `Your change of ${mine?.note ?? "a note"} isn't saved yet. It is tried again when pi starts, or with /${COMMAND}. ${error instanceof Error ? error.message : String(error)}`,
       "warning",
     );
   } finally {
@@ -281,24 +296,31 @@ export const changedLines = (now: string, text: string): string[] => {
   ]);
 };
 
-/** Shows what waits, and does what the person says. Escape leaves it waiting. */
+/** Shows what waits, one note after the other, and does what the person says. Escape leaves the rest waiting. */
 async function answer(
   ctx: ExtensionContext,
   vault: string,
   carry: () => Promise<void>,
 ): Promise<void> {
   if (held(vault).approved.length > 0) await carry();
-  for (;;) {
+  for (let asked = 0; ; ) {
     // Against the note as it is now: somebody may have written it since.
-    if (held(vault).waits !== undefined) {
-      const now = readNote(vault);
-      store().propose({ ...placeOf(vault), run: "look", now, to: now });
+    for (const { note = MAIN_NOTE } of held(vault).waits) {
+      const now = readNote(vault, note);
+      store().propose({ ...placeOf(vault), note, run: "look", now, to: now });
     }
-    const { waits } = held(vault);
-    if (waits === undefined)
-      return ctx.ui.notify(`No change of ${MAIN_NOTE} waits.`, "info");
-    const { id, stamp } = waits;
-    told = stamp;
+    const [waits, ...more] = held(vault).waits;
+    if (waits === undefined) {
+      if (asked === 0)
+        ctx.ui.notify(
+          "No change of a note that chats start with waits.",
+          "info",
+        );
+      return;
+    }
+    const { id, stamp, note: path = MAIN_NOTE } = waits;
+    const note = named(path);
+    told.add(stamp);
     const text = waits.draft ?? waits.text;
     const paint = (line: string): string =>
       ctx.mode !== "tui"
@@ -309,9 +331,17 @@ async function answer(
           );
     const said = await ctx.ui.select(
       [
-        `Every new chat follows ${MAIN_NOTE}. After your yes these lines change:`,
+        `Every new chat${path === MAIN_NOTE ? "" : ` in ${note.replace(/\.md$/, "")}`} follows ${note}. After your yes these lines change:`,
         "",
         ...changedLines(waits.now, text).map(paint),
+        ...(more.length === 0
+          ? []
+          : [
+              "",
+              more.length === 1
+                ? "One more note waits after this one."
+                : `${more.length} more notes wait after this one.`,
+            ]),
       ].join("\n"),
       // An Enter too many decides nothing.
       [EDIT, YES, NO],
@@ -319,7 +349,7 @@ async function answer(
     if (said === undefined) return;
     if (said === EDIT) {
       const typed = await ctx.ui.editor(
-        `${MAIN_NOTE} after your yes`,
+        `${note} after your yes`,
         // Signs that would steer the terminal, and that nobody wants in a note.
         // biome-ignore lint/suspicious/noControlCharactersInRegex: they are what is taken out
         text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""),
@@ -337,11 +367,14 @@ async function answer(
       ctx.ui.notify(got.text, "warning");
       continue;
     }
-    if (said === YES) {
-      ctx.ui.notify(`Saving the change of ${MAIN_NOTE}.`, "info");
-      return carry();
-    }
-    return ctx.ui.notify("Nothing changed, and it isn't asked again.", "info");
+    asked++;
+    ctx.ui.notify(
+      said === YES
+        ? `Saving the change of ${note}.`
+        : `${note} stays as it is, and it isn't asked again.`,
+      "info",
+    );
+    if (said === YES) await carry();
   }
 }
 
@@ -351,7 +384,8 @@ export function registerNapkinChanges(
   carry: (ctx: ExtensionContext, vault: string) => Promise<void>,
 ): void {
   pi.registerCommand(COMMAND, {
-    description: `Look at the change of ${MAIN_NOTE} that waits for your yes`,
+    description:
+      "Look at the changes that wait for your yes, of the notes chats start with",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) return;
       const vault = vaultOf(ctx.cwd);

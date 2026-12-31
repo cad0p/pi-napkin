@@ -32,12 +32,7 @@ import {
   paragraph,
   promptFor,
 } from "../shared/distill/prompt.ts";
-import {
-  afterOps,
-  mainOps,
-  sizeOf,
-  tooLong,
-} from "../shared/distill/waiting.ts";
+import { askedOps, wantedOf } from "../shared/distill/waiting.ts";
 import {
   type DistillWait,
   distillWait,
@@ -103,7 +98,7 @@ export type App = {
   readonly fork?: Any;
   /** Whether this person is the one the notes belong to: only they can allow a vault nobody allowed yet. */
   owner?(person: string, context: Any): Promise<boolean>;
-  /** Has a change of NAPKIN.md asked, which then waits for the owner's yes. Without it such a change is saved as any other. */
+  /** Has a change of a note that chats start with asked, which then waits for the owner's yes. Without it such a change is saved as any other. */
   readonly asks?: Asks;
   /** Said to the person who asks for a run in a chat whose machine doesn't have the landing step. */
   readonly elsewhere?: string;
@@ -155,9 +150,9 @@ type Run = {
   vault?: string;
   /** The notes chats start with that this run keeps, when the fork was told about them, and which were too long then. */
   kept?: KeptPaths;
-  /** Where the vault is, and what NAPKIN.md would say after the yes this waits for. */
+  /** Where the vault is, and what these notes would say after the yes each waits for. */
   home?: string;
-  waits?: { was: string; to: string };
+  waits?: { note: string; was: string; to: string }[];
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
 };
@@ -316,16 +311,22 @@ async function keptOf(
   command: readonly string[] | undefined,
   vault: string,
   context: Any,
+  also: readonly string[] = [],
 ): Promise<
   | {
       notes: { path: string; exists: boolean }[];
+      asked: string[];
       long: string[];
       texts: Record<string, string>;
     }
   | undefined
 > {
   if (command === undefined) return undefined;
-  const { out } = await run(env, [...command, '{"op":"notes"}'], context);
+  const { out } = await run(
+    env,
+    [...command, JSON.stringify({ op: "notes", also })],
+    context,
+  );
   try {
     const { kept } = JSON.parse(out.trim().split("\n").at(-1) ?? "");
     return kept?.vault === vault
@@ -334,6 +335,7 @@ async function keptOf(
             path: String(one.path),
             exists: one.exists === true,
           })),
+          asked: (kept.asked ?? [MAIN_NOTE]).map(String),
           long: kept.long.map(String),
           texts: kept.texts ?? {},
         }
@@ -495,15 +497,36 @@ const isOneOf = (notes: readonly string[], path: string): boolean =>
     `/${path}`.toLowerCase().endsWith(`/${note}`.toLowerCase()),
   );
 
-/** Whether a landing stopped at a conflict in one of these notes. A note's own line can look like a note's name there: then it counts as one. */
+/** The notes chats start with, as far as this run knows them. */
+const keptBy = (kept: KeptPaths | undefined): readonly string[] =>
+  kept === undefined
+    ? [MAIN_NOTE]
+    : [...new Set([...kept.notes, ...(kept.asked ?? [])])];
+
+const keptMore = (
+  kept: KeptPaths,
+  now: Pick<Required<KeptPaths>, "asked" | "long" | "texts">,
+): KeptPaths => ({
+  ...kept,
+  asked: [...new Set([...(kept.asked ?? []), ...now.asked])],
+  long: [...new Set([...kept.long, ...now.long])],
+  // What the fork read counts for those it was told about.
+  texts: { ...now.texts, ...kept.texts },
+});
+
+/** The notes a landing stopped at, as their repository names them. A note's own line can look like such a name: then it counts as one. */
+const conflictsOf = (got: { readonly [field: string]: string }): string[] =>
+  got.outcome === "merge"
+    ? text64(String(got.conflicts ?? ""))
+        .split("\n")
+        .flatMap((line) => (line.startsWith("=== ") ? [line.slice(4)] : []))
+    : [];
+
+/** Whether a landing stopped at a conflict in one of these notes. */
 export const inConflict = (
   got: { readonly [field: string]: string },
   notes: readonly string[],
-): boolean =>
-  got.outcome === "merge" &&
-  text64(String(got.conflicts ?? ""))
-    .split("\n")
-    .some((line) => line.startsWith("=== ") && isOneOf(notes, line.slice(4)));
+): boolean => conflictsOf(got).some((path) => isOneOf(notes, path));
 
 /** Asked again, once per round, with what was wrong and never the secret itself. */
 export function againPrompt(problems: readonly string[]): string {
@@ -1004,7 +1027,11 @@ export function distillExtension(app: App) {
           check.root === undefined
             ? (vaultOf(look.out) ?? app.vaultPath)
             : text64(check.root);
-        const notes = await keptOf(env, app.notes?.(), vaultPath, context);
+        const found = await keptOf(env, app.notes?.(), vaultPath, context);
+        const notes =
+          found === undefined || app.asks !== undefined
+            ? found
+            : { ...found, asked: [] };
         const prompt = fill(promptFor(app.template, "chat"), [
           [
             "{{previousBoundary}}",
@@ -1044,6 +1071,7 @@ export function distillExtension(app: App) {
               : {
                   kept: {
                     notes: notes.notes.map(({ path }) => path),
+                    asked: notes.asked,
                     long: notes.long,
                     texts: notes.texts,
                   },
@@ -1087,7 +1115,7 @@ export function distillExtension(app: App) {
         );
       },
       answer: async (task: Any, runtime: Any, context: Any) => {
-        const { asked, merge, ...before } = task.state.checkpoint;
+        const { asked, merge, looks = 0, ...before } = task.state.checkpoint;
         const outcome = (await runtime.outcomes([asked], context))[0];
         const said =
           outcome?.status === "completed"
@@ -1104,35 +1132,78 @@ export function distillExtension(app: App) {
           leftMs: Math.max(1, before.leftMs - Number(said.tookMs ?? 0)),
           ...(said.miss === undefined ? {} : { miss: said.miss }),
         };
+        const made =
+          merge === undefined ? parseAnswer(String(said.text)) : null;
+        // Chats elsewhere start with other notes: which of those this answer writes the vault's machine says.
+        const known = one.kept?.asked ?? [];
+        const more = (Array.isArray(made?.ops) ? (made.ops as Any[]) : [])
+          .map((op) => op?.path)
+          .filter((path) => typeof path === "string" && !known.includes(path));
+        if (
+          app.asks !== undefined &&
+          one.kept !== undefined &&
+          more.length > 0
+        ) {
+          const env = await runtime.env(context);
+          const now =
+            env === undefined
+              ? undefined
+              : await keptOf(
+                  env,
+                  app.notes?.(),
+                  one.home ?? app.vaultPath,
+                  context,
+                  more,
+                );
+          // Nothing is written into a note that may need a yes: the answer waits, and in the end the run is made again.
+          if (now === undefined)
+            return runtime.commit(
+              () =>
+                looks < BUSY_TRIES
+                  ? {
+                      status: "sleeping",
+                      until: runtime.now() + BUSY_MS,
+                      checkpoint: {
+                        ...task.state.checkpoint,
+                        looks: looks + 1,
+                      },
+                    }
+                  : go({
+                      ...one,
+                      phase: "end",
+                      saved: null,
+                      keep: false,
+                      failed: "which notes new chats start with can't be told",
+                    }),
+              context,
+            );
+          one.kept = keptMore(one.kept, now);
+        }
         const { kept } = one;
+        const starting = keptBy(kept);
         const { said: wrote, foreign } =
-          kept !== undefined &&
-          merge === undefined &&
-          writesKeptNote(parseAnswer(String(said.text))?.ops, kept.notes)
+          kept !== undefined && writesKeptNote(made?.ops, starting)
             ? await whoSaid(runtime, Number(one.fork), one.at, context)
             : { said: [], foreign: [] };
-        /** NAPKIN.md as this run read it, and its ops in it. */
-        const was = kept?.texts?.[MAIN_NOTE] ?? "";
-        const mainAfter = (ops: unknown[]) => {
-          const [main] = mainOps(ops as Any[]);
-          return app.asks === undefined || main.length === 0
-            ? undefined
-            : afterOps(was, main);
-        };
-        const mainProblems = (ops: unknown[]): string[] => {
-          const after = mainAfter(ops);
-          if (after === undefined) return [];
-          if ("problem" in after) return [`${MAIN_NOTE}: ${after.problem}`];
-          const { length, limit } = sizeOf(after.text);
-          return tooLong(was, after.text)
-            ? [
-                `${MAIN_NOTE} would be ${length} characters and may have ${limit}: say less`,
-              ]
-            : [];
+        /** The ops of each note whose change is asked, with what it would say after them, and the others. */
+        const parted = (ops: unknown[]) => {
+          const { by, others } = askedOps(
+            ops as Any[],
+            app.asks === undefined ? [] : (kept?.asked ?? [MAIN_NOTE]),
+          );
+          return {
+            others,
+            wanted: by.map(({ note, ops }) => {
+              const was = kept?.texts?.[note] ?? "";
+              return { note, was, after: wantedOf(was, ops, note) };
+            }),
+          };
         };
         const problemsOf = (doc: { ops: unknown[]; summary?: unknown }) => [
           ...opsProblems(doc),
-          ...mainProblems(doc.ops),
+          ...parted(doc.ops).wanted.flatMap(({ after }) =>
+            "problem" in after ? [after.problem] : [],
+          ),
           ...(kept !== undefined
             ? keptNoteProblems(doc.ops, kept, wrote, foreign)
             : writesKeptNote(doc.ops, [MAIN_NOTE])
@@ -1157,7 +1228,7 @@ export function distillExtension(app: App) {
               // Never one that chats start with (issue #351): it wasn't asked about any (inConflict).
               resolved: JSON.stringify(
                 parseResolved(said.text).filter(
-                  ({ path }) => !isOneOf(kept?.notes ?? [MAIN_NOTE], path),
+                  ({ path }) => !isOneOf(starting, path),
                 ),
               ),
               tries: 0,
@@ -1206,13 +1277,17 @@ export function distillExtension(app: App) {
               doc.summary = "notes from a chat";
           }
           // Without a note of its own too, as the CLI's wrapper does: the land carries what else changed in the vault.
-          const after = mainAfter(doc.ops);
-          if (after !== undefined) [, doc.ops] = mainOps(doc.ops);
+          const { others, wanted } = parted(doc.ops);
+          doc.ops = others;
+          const waits = new Map(
+            (one.waits ?? []).map((wait) => [wait.note, wait]),
+          );
+          for (const { note, was, after } of wanted)
+            if ("text" in after && after.text !== was)
+              waits.set(note, { note, was, to: after.text });
           return go({
             ...one,
-            ...(after !== undefined && "text" in after && after.text !== was
-              ? { waits: { was, to: after.text } }
-              : {}),
+            waits: [...waits.values()],
             phase: "land",
             ops: JSON.stringify({ ...doc, ops: withoutQuotes(doc.ops) }),
             id: idOf(runtime) + "-" + one.startedAt + "-" + one.round,
@@ -1249,7 +1324,6 @@ export function distillExtension(app: App) {
         const about = app.chat(id);
         const env = await runtime.env(context);
         const none = JSON.parse(ops).ops.length === 0;
-        const kepts: readonly string[] = one.kept?.notes ?? [MAIN_NOTE];
         const save = (alone: boolean) =>
           landWith(
             env,
@@ -1269,6 +1343,30 @@ export function distillExtension(app: App) {
             ? { outcome: "failed", say: "the machine is not there" }
             : await save(none);
         // A note chats start with is never settled by the fork, whose answer nobody reads first (issue #351): both texts stay.
+        const open = conflictsOf(got);
+        if (
+          app.asks !== undefined &&
+          env !== undefined &&
+          one.kept !== undefined &&
+          open.length > 0
+        ) {
+          // The vault can be a folder of the repository: a note's name there is the end of its path.
+          const now = await keptOf(
+            env,
+            app.notes?.(),
+            one.home ?? app.vaultPath,
+            context,
+            open.flatMap((path) =>
+              path.split("/").map((_, at, all) => all.slice(at).join("/")),
+            ),
+          );
+          // Nobody can tell: then both texts stay in each of them.
+          one.kept = keptMore(
+            one.kept,
+            now ?? { asked: open, long: [], texts: {} },
+          );
+        }
+        const kepts = keptBy(one.kept);
         if (inConflict(got, kepts)) {
           await save(true);
           got = await save(false);
@@ -1439,9 +1537,9 @@ export function distillExtension(app: App) {
         const { fork, at, heard, startedAt, miss, saved, keep, failed, vault } =
           task.state.checkpoint;
         // One that failed is run again as a whole, and finds this again.
-        const waits: Run["waits"] = keep
-          ? task.state.checkpoint.waits
-          : undefined;
+        const waits: NonNullable<Run["waits"]> = keep
+          ? (task.state.checkpoint.waits ?? [])
+          : [];
         const id = runtime.conversationId;
         const env = await runtime.env(context);
         // Its place goes to the next run; one that is never given back ends by its age.
@@ -1490,7 +1588,7 @@ export function distillExtension(app: App) {
             );
           else if (
             failed === undefined &&
-            waits === undefined &&
+            waits.length === 0 &&
             task.input?.now === true
           )
             await say(tx, chat, "Distill found nothing to save.");
@@ -1514,11 +1612,11 @@ export function distillExtension(app: App) {
             delete kept.failures;
           }
           kept.doneAt = runtime.now();
-          if (waits !== undefined)
+          for (const wait of waits)
             await main?.propose(tx, id, {
               vault: task.state.checkpoint.home ?? app.vaultPath,
               run: `${idOf(runtime)}-${startedAt}`,
-              ...waits,
+              ...wait,
             });
           // Put away, so the list of subagents keeps what is running apart; its name is free for the next run.
           if (fork !== "")

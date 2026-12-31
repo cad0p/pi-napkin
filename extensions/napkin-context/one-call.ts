@@ -7,7 +7,7 @@
  *
  *   node context-tool.mjs '{"op":"tools"}'                                   {"tools": [...]}   its declarations
  *   node context-tool.mjs '{"op":"prompt"}'                                  {"section": "..."} for the system prompt
- *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes; "notes" has them one by one, when there is a vault, and "kept" says which of them a distill keeps, also before they exist
+ *   node context-tool.mjs '{"op":"notes"}'                                   {"messages": ["..."]} what a session starts with at once: its folders' notes; "notes" has them one by one, when there is a vault, and "kept" says which of them a distill keeps, also before they exist; "also": ["work/shop.md"] asks whether chats elsewhere start with that one
  *   node context-tool.mjs '{"op":"message"}'                                 {"messages": ["..."]} and once it is built: the overview, or {"error": "..."}; "warnings" beside it when its database failed;
  *                                                                            without a vault none, and "person": "..." when one is set that can't be opened
  *   node context-tool.mjs '{"op":"call","tool":"kb_read","params":{...}}'    {"content": [...]} or {"error": "..."}
@@ -72,7 +72,7 @@ function unusable(error: unknown): { person?: string } {
 }
 
 export async function answer(
-  request: { op?: string; tool?: string; params?: unknown },
+  request: { op?: string; tool?: string; params?: unknown; also?: unknown[] },
   cwd: string,
 ): Promise<Record<string, unknown>> {
   if (request.op === "notes") {
@@ -87,7 +87,7 @@ export async function answer(
     return {
       messages: text === "" ? [] : [text],
       notes,
-      kept: keptNotes(cwd, vault),
+      kept: keptNotes(cwd, vault, request.also),
     };
   }
   const tools: Tool[] = [];

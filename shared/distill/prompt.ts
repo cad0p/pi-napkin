@@ -52,20 +52,27 @@ export const paragraph = (
  */
 export function describeKeptNotes(
   kept:
-    | { notes: { path: string; exists: boolean }[]; long: string[] }
+    | {
+        notes: { path: string; exists: boolean }[];
+        long: string[];
+        /** Whose change waits for the person's yes. */
+        asked?: readonly string[];
+      }
     | undefined,
 ): string {
   if (kept === undefined) return "";
+  const { long, asked = [] } = kept;
+  const left = (path: string) => long.includes(path) && !asked.includes(path);
   const texts = kept.notes.map(({ path, exists }) => {
     const main = path === "NAPKIN.md";
     const own = main
       ? "Every new chat of this person starts with `NAPKIN.md` and follows it, in whatever folder it works."
       : `The folder this conversation worked in has a note of its own, \`${path}\`. Every later chat in that folder starts with it and follows it.`;
-    if (kept.long.includes(path))
+    if (left(path))
       return `${own} It is longer than such a note may be, so leave it as it is: no op on it.`;
-    return `${own} ${main ? mainNote(exists) : folderNote(exists)}`;
+    return `${own} ${main ? mainNote(exists) : folderNote(exists)}${long.includes(path) ? " It is longer than such a note may be: when you change it, make it shorter as well." : ""}`;
   });
-  return kept.notes.every(({ path }) => kept.long.includes(path))
+  return kept.notes.every(({ path }) => left(path))
     ? texts.join("\n\n")
     : [...texts, KEPT_NOTE_RULES].join("\n\n");
 }

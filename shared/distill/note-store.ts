@@ -1,10 +1,10 @@
 /**
- * The change of NAPKIN.md that waits for the person's yes, and where it lies. Every new chat follows that note, so a distill
- * only proposes a change of it. Pi Roam's server keeps one such store for a piercloud, the pi CLI one for a computer.
+ * The changes that wait for the person's yes, and where they lie: of NAPKIN.md and of the folders' notes. Chats start with them
+ * and follow them, so a distill only proposes a change of one. Pi Roam's server keeps one such store for a piercloud, the pi CLI one for a computer.
  *
  * THE TEXT ITSELF IS ONE FILE, <texts>/<id>/NAPKIN.md: the whole note as it would be after a yes, with what the person has
  * made of it so far, and nothing else in it, so that any editor of notes can open it. All the rest is in main-note.json: which
- * note it is, what that note said when this was worked out (`now`), and what was proposed (`text`). Both lie outside every
+ * note it is (the file is always called NAPKIN.md), what that note said when this was worked out (`now`), and what was proposed (`text`). Both lie outside every
  * vault and every repository: what others may read, or what is sent to GitHub, never has a text nobody said yes to.
  *
  * One change waits for each note, whichever chats it comes from, always as a change of the note as it is now (waiting.ts).
@@ -44,7 +44,12 @@ import {
 
 /** Who proposed, for whoever carries the yes out: the CLI has no use for it. */
 export type Chat = { readonly session: string; readonly conversation: string };
-type Place = { readonly machine: string; readonly vault: string };
+/** `note`: a folder's note, by its path in the vault; without it the vault's NAPKIN.md. */
+type Place = {
+  readonly machine: string;
+  readonly vault: string;
+  readonly note?: string;
+};
 /** `stamp`: a new one with every change of `now` or `text`, so that a yes is for exactly what was shown. */
 export type Waits = Place &
   Waiting & {
@@ -95,6 +100,7 @@ export const NOTE_MAX = 200_000;
 const SWEEP_MS = 60_000;
 /** Longer than any of these calls takes: who holds it longer was stopped in the middle. */
 const HELD_MS = 10_000;
+const MAIN = "NAPKIN.md";
 const AN_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 
 const OK: Said = { ok: true, code: "", text: "" };
@@ -109,8 +115,8 @@ const CHANGED = no(
   "One more change came in since you looked, so nothing was saved. Look again, then approve.",
 );
 
-const noteOf = ({ machine, vault }: Place): string =>
-  JSON.stringify([machine, vault]);
+const noteOf = ({ machine, vault, note }: Place): string =>
+  JSON.stringify([machine, vault, ...(note === undefined ? [] : [note])]);
 const withChat = (chats: readonly Chat[], chat: Chat | undefined): Chat[] =>
   chat === undefined
     ? [...chats]
@@ -177,7 +183,7 @@ export function noteStore({
       return { ...NOTHING, ...(JSON.parse(text) as Partial<Held>) };
     } catch (error) {
       // Kept beside the new one, never written over.
-      log(`the changes of NAPKIN.md that wait can't be read: ${String(error)}`);
+      log(`the changes of notes that wait can't be read: ${String(error)}`);
       renameSync(file, `${file}.${Date.now()}.unreadable`);
       return NOTHING;
     }
@@ -254,7 +260,7 @@ export function noteStore({
     try {
       return typedOf(id, file);
     } catch (error) {
-      log(`the text of a change of NAPKIN.md can't be read: ${String(error)}`);
+      log(`the text of a change that waits can't be read: ${String(error)}`);
       return undefined;
     }
   }
@@ -311,7 +317,7 @@ export function noteStore({
       });
       eyes.on("error", (error) =>
         log(
-          `the text of a change of NAPKIN.md isn't followed any more: ${error.message}`,
+          `the text of a change that waits isn't followed any more: ${error.message}`,
         ),
       );
       followed.set(id, { eyes, said: shownOf(id) });
@@ -388,7 +394,7 @@ export function noteStore({
         try {
           alone(() => sweep(read()));
         } catch (error) {
-          log(`old texts of NAPKIN.md can't be taken away: ${String(error)}`);
+          log(`old texts of changes can't be taken away: ${String(error)}`);
         }
       }, SWEEP_MS).unref();
       return () => {
@@ -410,7 +416,8 @@ export function noteStore({
       {
         machine,
         vault,
-        run,
+        note: path,
+        run: made,
         now,
         to,
       }: Place & {
@@ -422,7 +429,14 @@ export function noteStore({
     ): string | undefined {
       return alone(() => {
         const held = read();
-        const note = noteOf({ machine, vault });
+        const which: Place = {
+          machine,
+          vault,
+          ...(path === undefined || path === MAIN ? {} : { note: path }),
+        };
+        const note = noteOf(which);
+        // One run can change several notes.
+        const run = which.note === undefined ? made : `${made} ${which.note}`;
         // A yes that nobody has taken: this chat can.
         const approved = held.approved.map((one) =>
           noteOf(one) === note
@@ -463,8 +477,7 @@ export function noteStore({
         if (was === undefined) keepText(id, next.text);
         const base: Waits = was ?? {
           id,
-          machine,
-          vault,
+          ...which,
           now: next.now,
           text: next.text,
           stamp: randomUUID(),

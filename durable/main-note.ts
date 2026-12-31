@@ -1,9 +1,10 @@
-// A change of NAPKIN.md waits for the owner's yes (shared/distill/waiting.ts says what becomes of it). Every new chat follows
-// that note, so a distill proposes and the owner decides; the other notes are saved as before.
+// A change of a note that chats start with waits for the owner's yes (shared/distill/waiting.ts says what becomes of it): of
+// NAPKIN.md and of the folders' notes. Later chats follow them, so a distill proposes and the owner decides; the other notes are
+// saved as before.
 //
 // Two stored tasks, so nothing is lost or done twice through a restart:
 //   propose   made in the commit that ends the distill's run. It reads the note as it is now and hands the change to the app,
-//             which keeps the one waiting change of this piercloud and has it asked.
+//             which keeps the one waiting change of each note and has it asked.
 //   write     made by the app after the yes, once per question. It lands exactly the text that was approved, on exactly the note
 //             that text was a change of; when that note was written meanwhile, it writes nothing and proposes anew.
 import { MAIN_NOTE } from "../extensions/steering/note-rules.ts";
@@ -16,21 +17,27 @@ import {
 
 type Any = any;
 
-/** `to`: what a run made out of the note that said `was`. */
+/** `to`: what a run made out of the note that said `was`. `note`: its path in the vault; without it NAPKIN.md. */
 export type Proposal = {
   readonly vault: string;
+  readonly note?: string;
   readonly run: string;
   readonly was: string;
   readonly to: string;
 };
 /** Nothing new: the app only hears what the note says now, so that its card shows the change against that. */
-export type Look = { readonly vault: string; readonly look: true };
+export type Look = {
+  readonly vault: string;
+  readonly note?: string;
+  readonly look: true;
+};
 /** `id`: the question's. `text`: what the owner approved, a change of the note that says `now`. */
 export type Approved = {
   readonly id: string;
   /** The one `vault` is on. */
   readonly machine: string;
   readonly vault: string;
+  readonly note?: string;
   readonly now: string;
   readonly text: string;
 };
@@ -43,6 +50,7 @@ export type Asks = {
     change: {
       readonly machine: string;
       readonly vault: string;
+      readonly note: string;
       readonly run: string;
       readonly now: string;
       readonly to: string;
@@ -85,7 +93,8 @@ const said = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 export function mainNoteTasks(host: Host) {
-  const noteOf = (vault: string): string => vault + "/" + MAIN_NOTE;
+  const noteOf = ({ note = MAIN_NOTE }: { readonly note?: string }): string =>
+    note;
   const abort = (_task: Any, runtime: Any, context: Any) =>
     runtime.commit(
       () => ({ status: "terminal", outcome: { status: "aborted" } }),
@@ -105,7 +114,7 @@ export function mainNoteTasks(host: Host) {
             "notes: chat " +
               String(runtime.conversationId) +
               ": " +
-              MAIN_NOTE +
+              noteOf(task.input) +
               " " +
               what +
               ": " +
@@ -135,13 +144,16 @@ export function mainNoteTasks(host: Host) {
       phases: {
         propose: trying("not asked for yet", async (task, runtime, context) => {
           const { vault } = task.input as Proposal | Look;
+          const note = noteOf(task.input);
           const env = await machine(runtime, context);
-          const now = plainEnds(await host.read(env, noteOf(vault), context));
+          const now = plainEnds(
+            await host.read(env, vault + "/" + note, context),
+          );
           const id = runtime.conversationId;
           if ("look" in task.input) {
             const run = "look-" + String(runtime.taskId);
             await host.asks.propose(
-              { machine: idOf(env), vault, run, now, to: now },
+              { machine: idOf(env), vault, note, run, now, to: now },
               id,
               context,
             );
@@ -151,7 +163,7 @@ export function mainNoteTasks(host: Host) {
           const wanted = bothOf(plainEnds(was), now, plainEnds(to));
           if (wanted !== now)
             await host.asks.propose(
-              { machine: idOf(env), vault, run, now, to: wanted },
+              { machine: idOf(env), vault, note, run, now, to: wanted },
               id,
               context,
             );
@@ -182,6 +194,8 @@ export function mainNoteTasks(host: Host) {
             now,
             text,
           } = task.input as Approved;
+          const note = noteOf(task.input);
+          const file = vault + "/" + note;
           const env = await machine(runtime, context);
           // The chat was moved to another machine since: the note is on that one, and may be only there.
           if (idOf(env) !== where)
@@ -195,8 +209,8 @@ export function mainNoteTasks(host: Host) {
           const saved = (got: { readonly [field: string]: string }) =>
             runtime.commit(async (tx: Any) => {
               await host.tell(tx, chat, runtime, "saved", {
-                paths: [MAIN_NOTE],
-                starts: [MAIN_NOTE],
+                paths: [note],
+                starts: [note],
                 sha: String(got.sha ?? ""),
                 where: String(got.where ?? "github"),
                 root: String(got.root ?? ""),
@@ -204,15 +218,15 @@ export function mainNoteTasks(host: Host) {
               });
               return DONE;
             }, context);
-          const raw = await host.read(env, noteOf(vault), context);
+          const raw = await host.read(env, file, context);
           let is = plainEnds(raw);
           // A landing of this task whose answer was lost, or somebody wrote the same.
           if (is === text) return saved({});
           if (is === now) {
             const ops = JSON.stringify({
               version: 1,
-              summary: "a change of " + MAIN_NOTE + " its owner approved",
-              ops: landOps(raw, text),
+              summary: "a change of " + note + " its owner approved",
+              ops: landOps(raw, text, note),
             });
             let got = await land({ run, ops });
             // Some note has other lines on GitHub in the same place: they are the owner's as well, so both stay.
@@ -225,7 +239,7 @@ export function mainNoteTasks(host: Host) {
               throw new Error(String(got.say ?? got.outcome));
             // It doesn't fit the note as GitHub has it: that one comes in first.
             await land();
-            is = plainEnds(await host.read(env, noteOf(vault), context));
+            is = plainEnds(await host.read(env, file, context));
             if (is === now) throw new Error(String(got.say));
           }
           // Written by somebody meanwhile: what the owner approved was a change of another text.
@@ -233,14 +247,20 @@ export function mainNoteTasks(host: Host) {
           await runtime.commit(async (tx: Any) => {
             await host.tell(tx, chat, runtime, "moved", {
               said:
-                MAIN_NOTE +
+                note +
                 " was written by somebody else after your yes, so nothing was written over it. " +
                 (left === undefined
                   ? "Nothing is left of the change."
                   : "What is left of the change is asked again."),
             });
             if (left !== undefined)
-              await propose(tx, id, { vault, run, was: is, to: left.text });
+              await propose(tx, id, {
+                vault,
+                note,
+                run,
+                was: is,
+                to: left.text,
+              });
             return DONE;
           }, context);
         }),
@@ -271,8 +291,13 @@ export function mainNoteTasks(host: Host) {
     });
     return true;
   };
-  /** Asked for by a card that is opened; one look at a time. */
-  const look = async (tx: Any, id: unknown, vault: string) => {
+  /** Asked for by a card that is opened; one look at a note at a time. */
+  const look = async (
+    tx: Any,
+    id: unknown,
+    vault: string,
+    note: string = MAIN_NOTE,
+  ) => {
     for (const status of ["pending", "running"])
       for (const one of (
         await tx.scanTasks(
@@ -280,8 +305,8 @@ export function mainNoteTasks(host: Host) {
           20,
         )
       ).items)
-        if (one.input?.look === true) return;
-    await propose(tx, id, { vault, look: true });
+        if (one.input?.look === true && noteOf(one.input) === note) return;
+    await propose(tx, id, { vault, note, look: true });
   };
   return { Propose, Write, propose, approved, look };
 }

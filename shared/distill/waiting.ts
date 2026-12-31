@@ -227,9 +227,9 @@ function headingsOf(lines: readonly string[]) {
 
 /** What `note` says after its ops, as napkin land would write it, or why one doesn't fit. `now`: "" for no note. */
 export function afterOps(
-  note: string,
   now: string,
   ops: readonly Op[],
+  note = "NAPKIN.md",
 ): { text: string } | { problem: string } {
   let text = now;
   for (const op of ops) {
@@ -250,7 +250,11 @@ export function afterOps(
       "",
     );
     // Only a note that isn't there yet gets the frontmatter an op brings.
-    if (op.op === "create" && text.trim() === "" && Object(op.frontmatter) === op.frontmatter) {
+    if (
+      op.op === "create" &&
+      text.trim() === "" &&
+      Object(op.frontmatter) === op.frontmatter
+    ) {
       const head = Object.entries(op.frontmatter as Op).map(
         ([key, value]) => `${key}: ${JSON.stringify(value)}`,
       );
@@ -296,11 +300,11 @@ export function afterOps(
  * already may only get shorter, and doesn't have to fit at once.
  */
 export function wantedOf(
-  note: string,
   now: string,
   ops: readonly Op[],
+  note: string,
 ): { text: string } | { problem: string } {
-  const after = afterOps(note, now, ops);
+  const after = afterOps(now, ops, note);
   if ("problem" in after) return { problem: `${note}: ${after.problem}` };
   const [is, was] = [sizeOf(after.text), sizeOf(now)];
   return is.length <= is.limit || is.length < was.length
@@ -315,11 +319,7 @@ export function wantedOf(
  * between the first and the last changed line, with as many lines around it as make it stand there once. WHOLE LINES, their
  * ends included: GitHub's note can have more words in one of them, and those are its owner's too.
  */
-export function landOps(
-  path: string,
-  raw: string,
-  text: string,
-): Op[] {
+export function landOps(raw: string, text: string, path = "NAPKIN.md"): Op[] {
   const now = plainEnds(raw);
   if (now === text) return [];
   if (now.trim() === "") return [{ op: "create", path, body: text }];

@@ -273,17 +273,11 @@ import {
   withoutQuotes,
   writesKeptNote,
 } from "../../shared/distill/folder-note-ops.ts";
-import {
-  afterOps,
-  mainOps,
-  sizeOf,
-  tooLong,
-} from "../../shared/distill/waiting.ts";
+import { askedOps, wantedOf } from "../../shared/distill/waiting.ts";
 import { NAPKIN_TYPED_CUSTOM_TYPE } from "../shared/custom-types.ts";
 import { keptNotes } from "../shared/folder-notes.ts";
 import {
   isAgentFile,
-  MAIN_NOTE,
   TITLE_REASON,
   titleHoldsSecret,
 } from "../steering/note-rules.ts";
@@ -2423,8 +2417,8 @@ export function appendDistillChildRefusal(
   }
 }
 
-/** What this run would change in NAPKIN.md: the person is asked, whatever becomes of the rest of the run. */
-type Proposal = { change?: Change };
+/** What this run would change in the notes chats start with, by note: the person is asked, whatever becomes of the rest of the run. */
+type Proposals = Map<string, Change>;
 
 /**
  * How a run settles a conflict in a note chats start with (issue #351): both sides' lines stay, and no word of the run's gets
@@ -2447,9 +2441,13 @@ function settleKept(
   const note = file.replace(/\.resolved$/i, "");
   if (
     note === file ||
-    !keptNotes(ctx.cwd, vaultRoot).notes.some((one) =>
+    !keptNotes(
+      ctx.cwd,
+      vaultRoot,
       // napkin names it from the top of the repository, which the vault can be a folder of.
-      `/${note}`.toLowerCase().endsWith(`/${one.path}`.toLowerCase()),
+      note.split("/").map((_, at, all) => all.slice(at).join("/")),
+    ).asked.some((one) =>
+      `/${note}`.toLowerCase().endsWith(`/${one}`.toLowerCase()),
     )
   )
     return undefined;
@@ -2460,19 +2458,11 @@ function settleKept(
   return undefined;
 }
 
-/** A change of NAPKIN.md can't be asked for: why, or undefined. */
-function mainProblem(was: string, ops: readonly Op[]): string | undefined {
-  const after = afterOps(was, ops);
-  if ("problem" in after) return `${MAIN_NOTE}: ${after.problem}`;
-  if (!tooLong(was, after.text)) return undefined;
-  const { length, limit } = sizeOf(after.text);
-  return `${MAIN_NOTE} would be ${length} characters and may have ${limit}: say less`;
-}
 type Op = { readonly [field: string]: unknown };
 
 /**
- * What the ops file this call leaves behind may not do to NAPKIN.md and the
- * note of the folder the chat worked in (shared/distill/folder-note-ops.ts). [] when
+ * What the ops file this call leaves behind may not do to the notes that chats
+ * start with (shared/distill/folder-note-ops.ts). [] when
  * it is no ops file. Only what typed.ts kept is the person's: a message can hold a
  * file, a skill or a template too, so each one counts as foreign, and a chat from
  * before that has no word of theirs. What the child read itself is foreign as well,
@@ -2482,7 +2472,7 @@ function keptProblems(
   event: Pick<ToolCallEvent, "toolName" | "input">,
   ctx: ExtensionContext | undefined,
   fence: DistillChildFence,
-  proposal: Proposal,
+  proposals: Proposals,
 ): string[] {
   if (ctx?.sessionManager === undefined || fence.vaultRoot === undefined)
     return [];
@@ -2498,10 +2488,14 @@ function keptProblems(
     // No JSON: napkin land refuses such a file.
     return [];
   }
-  const { notes, long, texts } = keptNotes(ctx.cwd, fence.vaultRoot);
-  const kept = { notes: notes.map(({ path }) => path), long, texts };
   const ops = doc?.ops;
-  if (!writesKeptNote(ops, kept.notes)) return [];
+  const { notes, ...rest } = keptNotes(
+    ctx.cwd,
+    fence.vaultRoot,
+    Array.isArray(ops) ? ops.map((op) => op?.path) : [],
+  );
+  const kept = { notes: notes.map(({ path }) => path), ...rest };
+  if (!writesKeptNote(ops, [...kept.notes, ...kept.asked])) return [];
   const entries = ctx.sessionManager.getBranch();
   const prompt = entries.findLastIndex(
     (one) => one.type === "message" && one.message.role === "user",
@@ -2539,15 +2533,18 @@ function keptProblems(
   });
   const problems = keptNoteProblems(ops, kept, said, foreign);
   if (problems.length > 0 || !Array.isArray(ops)) return problems;
-  // napkin land gets no op of NAPKIN.md: the person is asked first.
-  const [main, others] = mainOps(ops as Op[]);
-  if (main.length > 0) {
-    const was = texts[MAIN_NOTE] ?? "";
-    const problem = mainProblem(was, main);
-    if (problem !== undefined) return [problem];
-    const after = afterOps(was, main);
-    if ("text" in after) proposal.change = { was, to: after.text };
-  }
+  // napkin land gets no op of such a note: the person is asked first.
+  const { by, others } = askedOps(ops as Op[], kept.asked);
+  const wanted = by.map(({ note, ops }) => {
+    const was = kept.texts[note] ?? "";
+    return { note, was, after: wantedOf(was, ops, note) };
+  });
+  const unfit = wanted.flatMap(({ after }) =>
+    "problem" in after ? [after.problem] : [],
+  );
+  if (unfit.length > 0) return unfit;
+  for (const { note, was, after } of wanted)
+    if ("text" in after) proposals.set(note, { was, to: after.text });
   // Nor does it know the quotes: they have done their work here.
   input.content = JSON.stringify(
     { ...doc, ops: withoutQuotes(others) },
@@ -2576,18 +2573,19 @@ export function registerDistillChildGuard(
 ): void {
   const snapshot = snapshotDistillChildEnv(options.env ?? process.env);
   const { vaultRoot, runId = "" } = snapshot.fence;
-  const proposal: Proposal = {};
+  const proposals: Proposals = new Map();
   const ask = (): void => {
-    if (proposal.change === undefined || vaultRoot === undefined) return;
-    try {
-      askFor(vaultRoot, runId, proposal.change);
-      delete proposal.change;
-    } catch (error) {
-      appendDistillChildRefusal(snapshot.errorDir, {
-        toolName: "ask",
-        rule: `the change of ${MAIN_NOTE} can't be asked for: ${String(error)}`,
-      });
-    }
+    if (vaultRoot === undefined) return;
+    for (const [note, change] of proposals)
+      try {
+        askFor(vaultRoot, runId, note, change);
+        proposals.delete(note);
+      } catch (error) {
+        appendDistillChildRefusal(snapshot.errorDir, {
+          toolName: "ask",
+          rule: `the change of ${note} can't be asked for: ${String(error)}`,
+        });
+      }
   };
   pi.on("agent_end", ask);
   pi.on("tool_call", (event, ctx) => {
@@ -2601,7 +2599,7 @@ export function registerDistillChildGuard(
       const unsettled = settleKept(event, ctx, snapshot.fence);
       const problems =
         unsettled === undefined
-          ? keptProblems(event, ctx, snapshot.fence, proposal)
+          ? keptProblems(event, ctx, snapshot.fence, proposals)
           : [unsettled];
       if (problems.length === 0) {
         // Before the run lands: it may be stopped right after.
