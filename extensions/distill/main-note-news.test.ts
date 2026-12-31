@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test } from "vitest";
 import { mainNoteNews } from "./main-note-news";
 
 let top: string;
@@ -24,11 +24,9 @@ beforeEach(() => {
   top = fs.mkdtempSync(path.join(os.tmpdir(), "main-news-"));
   vault = path.join(top, "vault");
   fs.mkdirSync(vault);
-  vi.stubEnv("XDG_CACHE_HOME", path.join(top, "cache"));
   git("init", "-q");
 });
 afterEach(() => {
-  vi.unstubAllEnvs();
   fs.rmSync(top, { recursive: true, force: true });
 });
 
@@ -39,6 +37,7 @@ test("a chat is told once what distills changed, and nothing changed by hand", (
   save("b\n", "1");
   save("by hand\n");
   save("c\n", "2");
+  expect(git("status", "--short")).toBe("");
   expect(mainNoteNews(vault)).toEqual(["- a", "+ b", "- by hand", "+ c"]);
   expect(mainNoteNews(vault)).toEqual([]);
 });

@@ -118,7 +118,7 @@ describe("a name in NAPKIN.md", () => {
   });
 
   test("written small stays out too, a plain word doesn't", () => {
-    const shown = ["Ana moved to Reykjavik. Prices changed, see Prices."];
+    const shown = ["Ana moved to Reykjavik. Prices changed, and prices rose."];
     expect(put("lives in reykjavik", undefined, shown)).toHaveLength(1);
     expect(put("lives in lisbon and moved prices", undefined, shown)).toEqual(
       [],

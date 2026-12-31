@@ -334,6 +334,7 @@ describe("a change to NAPKIN.md rests on what the owner typed", () => {
           entry.model[0].content[0].text.slice(entry.data.typed.length),
         ),
       }),
+      chat: (id: unknown) => ({ name: "a chat", id: String(id) }),
       log: () => {},
       ...app,
     } as never);
