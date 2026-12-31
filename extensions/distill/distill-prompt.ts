@@ -27,9 +27,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  describeFolderNote,
   describePreviousBoundary,
   fill,
   type PreviousDistill,
+  paragraph,
   promptFor,
 } from "../../shared/distill/prompt.ts";
 
@@ -244,10 +246,13 @@ export interface DistillOpsPromptInputs {
    * context, so the id alone names a point the model cannot locate.
    */
   previous?: PreviousDistill;
+  /** The note of the folder the session worked in (ownNote), when it has one to keep. */
+  folderNote?: { path: string; exists: boolean };
 }
 
 const REQUIRED_OPS_PLACEHOLDERS = [
   "{{vaultPath}}",
+  "{{folderNote}}",
   "{{throughEntryId}}",
   "{{previousBoundary}}",
   "{{scratchPath}}",
@@ -296,8 +301,9 @@ export function buildDistillOpsPromptFromFile(
   }
   // {{previousBoundary}} first: its text is generated here and holds no
   // placeholder, so substituting it before the rest cannot re-expand.
-  const substitutions: Array<[string, string]> = [
+  const substitutions: Array<readonly [string, string]> = [
     ["{{previousBoundary}}", describePreviousBoundary(inputs.previous)],
+    paragraph("{{folderNote}}", describeFolderNote(inputs.folderNote)),
     ["{{scratchPath}}", inputs.scratchPath],
     ["{{vaultPath}}", inputs.vaultPath],
     ["{{runId}}", inputs.runId],

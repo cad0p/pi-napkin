@@ -163,6 +163,13 @@ export default defineFacet((host, worker) => {
         "--docs",
         docs,
       ],
+      // What tells a chat its notes (roam/context/worker.ts): it knows which one is the chat's own folder's.
+      notes: () => [
+        env("PC_NAPKIN_CONTEXT") ||
+          "/usr/local/lib/pc-distill/pc-napkin-context",
+        "--docs",
+        docs,
+      ],
       quietMs: Number(env("PC_NOTES_QUIET_MS")) || undefined,
       person: (entry: any) => entry?.data?.author?.kind === "person",
       others: notTheirs,

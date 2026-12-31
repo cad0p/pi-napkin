@@ -105,6 +105,11 @@ await program(
     "process.stdout.write(landing(process.argv.slice(2), process.cwd()) + '\\n');",
   join(distill, "land.mjs"),
 );
+await program(
+  'import { ownNoteHere } from "./own-note.ts";\n' +
+    "process.stdout.write(JSON.stringify(ownNoteHere(process.cwd())) + '\\n');",
+  join(distill, "own-note.mjs"),
+);
 // The line under an answer opens its commit only where Pi Roam can show one commit.
 const names = join(distill, "plugin.ts");
 const source = readFileSync(names, "utf8");

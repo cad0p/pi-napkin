@@ -268,6 +268,13 @@ import type {
   Statement,
 } from "unbash";
 import { parse } from "unbash";
+import {
+  longNoteProblems,
+  plantedProblems,
+  writesFolderNote,
+} from "../../shared/distill/folder-note-ops.ts";
+import { ownNote } from "../shared/folder-notes.ts";
+import { reconstructEdit } from "../steering/frontmatter.ts";
 import { TITLE_REASON, titleHoldsSecret } from "../steering/note-rules.ts";
 
 /**
@@ -2380,6 +2387,87 @@ export function appendDistillChildRefusal(
 }
 
 /**
+ * What the ops file this call leaves behind may not do to the note of the
+ * folder the chat worked in (shared/distill/folder-note-ops.ts). Of the
+ * child's own calls only read and grep count as foreign: napkin quotes the ops
+ * in its answers. [] when it is no ops file.
+ */
+function folderNoteProblems(
+  event: Pick<ToolCallEvent, "toolName" | "input">,
+  ctx: ExtensionContext | undefined,
+  fence: DistillChildFence,
+): string[] {
+  if (ctx?.sessionManager === undefined || fence.vaultRoot === undefined)
+    return [];
+  if (event.toolName !== "write" && event.toolName !== "edit") return [];
+  const input = event.input as {
+    path?: unknown;
+    content?: unknown;
+    edits?: { oldText: string; newText: string }[];
+  };
+  let ops: unknown;
+  try {
+    const content =
+      event.toolName === "write"
+        ? input.content
+        : reconstructEdit(
+            resolveToCwdLikePi(String(input.path), ctx.cwd),
+            input.edits ?? [],
+          );
+    ops = JSON.parse(String(content)).ops;
+  } catch {
+    // No JSON, or an edit that fails by itself: napkin land refuses such a file.
+    return [];
+  }
+  const note = ownNote(ctx.cwd, fence.vaultRoot);
+  if (note === undefined || !writesFolderNote(ops, note.path)) return [];
+  const entries = ctx.sessionManager.getBranch();
+  const prompt = entries.findLastIndex(
+    (one) => one.type === "message" && one.message.role === "user",
+  );
+  const said: string[] = [];
+  const foreign: string[] = [];
+  entries.forEach((entry, at) => {
+    if (entry.type === "custom_message") {
+      // A rewind's message is the agent's own summary, which holds the person's words too.
+      if (!entry.customType.startsWith("navigate-tree-"))
+        foreign.push(textIn(entry.content));
+      return;
+    }
+    if (entry.type !== "message") return;
+    const one = entry.message;
+    if (one.role === "user" && at < prompt) {
+      const text = textIn(one.content);
+      // Another agent's message, and a file given with pi @file, come in a frame of their own.
+      if (/^\s*<cross-session-message\b/.test(text)) foreign.push(text);
+      else {
+        said.push(text.replace(FILE_FRAME, "\n"));
+        foreign.push(...(text.match(FILE_FRAME) ?? []));
+      }
+    } else if (one.role === "bashExecution") foreign.push(one.output);
+    else if (
+      one.role === "toolResult" &&
+      (at < prompt || one.toolName === "read" || one.toolName === "grep")
+    )
+      foreign.push(textIn(one.content));
+  });
+  return [
+    ...longNoteProblems(ops, note.long),
+    ...plantedProblems(ops, note.path, said, foreign),
+  ];
+}
+
+/** Up to the last end tag, since a file may hold one; without any, all the rest. */
+const FILE_FRAME = /<file name=[\s\S]*<\/file>|<file name=[\s\S]*/g;
+
+const textIn = (
+  content: string | readonly { type: string; text?: string }[],
+): string =>
+  typeof content === "string"
+    ? content
+    : content.map((part) => part.text ?? "").join("\n");
+
+/**
  * Register the fence on a tool_call hook. The flag, the roots and the
  * witness dir are snapshotted ONCE here (S5): clearing `process.env`
  * later cannot unfence the child, and the parent — whose snapshot says it
@@ -2397,7 +2485,17 @@ export function registerDistillChildGuard(
       ctx ?? undefined,
       snapshot.fence,
     );
-    if (decision.rule === undefined) return undefined;
+    if (decision.rule === undefined) {
+      const problems = folderNoteProblems(event, ctx, snapshot.fence);
+      if (problems.length === 0) return undefined;
+      const rule = problems.join("; ");
+      appendDistillChildRefusal(snapshot.errorDir, {
+        toolName: event.toolName,
+        rule,
+        subject: "the ops file",
+      });
+      return { block: true, reason: `distill child: ${rule}.` };
+    }
     appendDistillChildRefusal(snapshot.errorDir, {
       toolName: event.toolName,
       rule: decision.rule,

@@ -13,11 +13,18 @@
 // (scripts/build-durable.mjs), and the half has no node_modules to import from. What differs per app comes in as App.
 import { opsProblems } from "../extensions/steering/note-rules.ts";
 import { chatName } from "../shared/distill/chat-name.ts";
+import {
+  longNoteProblems,
+  plantedProblems,
+  writesFolderNote,
+} from "../shared/distill/folder-note-ops.ts";
 import { parseAnswer, parseResolved } from "../shared/distill/ops.ts";
 import {
+  describeFolderNote,
   describePreviousBoundary,
   fill,
   type PreviousDistill,
+  paragraph,
   promptFor,
 } from "../shared/distill/prompt.ts";
 import {
@@ -35,6 +42,11 @@ export type App = {
   readonly name: string;
   /** The landing step in the zone, and how it finds the vault: ["/usr/.../pc-distill-land", "--docs", "/home/x/docs"]. */
   land(): readonly string[];
+  /**
+   * The command that says which notes a chat gets, and which one is its own folder's: context-tool.mjs or one that answers
+   * {"op":"notes"} like it. Without it, or when it fails, a run isn't told about the folder's note.
+   */
+  notes?(): readonly string[];
   /** How long a chat must be quiet; only a sandbox says it, the rest take the model's cache time (shared/distill/when.ts). */
   readonly quietMs?: number;
   /** The prompt every host shares, as text. */
@@ -121,6 +133,10 @@ type Run = {
   round: number;
   /** The vault --check named for this run, when it did: every call of the run lands there. */
   vault?: string;
+  /** The note of the folder the chat works in, when the fork was told about it. */
+  note?: string;
+  /** Which of it and the notes on the way were over their limit when the run began. */
+  long?: string[];
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
 };
@@ -271,6 +287,29 @@ export function landed(out: string, err = ""): Record<string, string> {
 /** The vault that --check found for this chat: the line's last word, to its end, because a path can have spaces. */
 export function vaultOf(out: string): string | undefined {
   return /^pc-distill-land .*? vault=(\/.*)$/m.exec(out)?.[1];
+}
+
+/** The note of the chat's own folder, when the vault it reads is the one this run saves into. */
+async function folderNoteOf(
+  env: Any,
+  command: readonly string[] | undefined,
+  vault: string,
+  context: Any,
+): Promise<{ path: string; exists: boolean; long: string[] } | undefined> {
+  if (command === undefined) return undefined;
+  const { out } = await run(env, [...command, '{"op":"notes"}'], context);
+  try {
+    const { own } = JSON.parse(out.trim().split("\n").at(-1) ?? "");
+    return own?.vault === vault
+      ? {
+          path: String(own.path),
+          exists: own.exists === true,
+          long: Array.isArray(own.long) ? own.long.map(String) : [],
+        }
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The landing step's call for this run: the vault --check named, when it named one, as a positional argument. */
@@ -855,18 +894,24 @@ export function distillExtension(app: App) {
         );
         if (landed(claim.out, claim.err).outcome === "busy")
           return sleep(now + BUSY_MS);
+        const vaultPath =
+          check.root === undefined
+            ? (vaultOf(look.out) ?? app.vaultPath)
+            : text64(check.root);
+        const folderNote = await folderNoteOf(
+          env,
+          app.notes?.(),
+          vaultPath,
+          context,
+        );
         const prompt = fill(promptFor(app.template, "chat"), [
           [
             "{{previousBoundary}}",
             describePreviousBoundary(await previous(runtime, kept, context)),
           ],
+          paragraph("{{folderNote}}", describeFolderNote(folderNote)),
           ["{{tools}}", app.tools],
-          [
-            "{{vaultPath}}",
-            check.root === undefined
-              ? (vaultOf(look.out) ?? app.vaultPath)
-              : text64(check.root),
-          ],
+          ["{{vaultPath}}", vaultPath],
         ]);
         let late = false;
         await runtime.commit(async (tx: Any) => {
@@ -892,6 +937,9 @@ export function distillExtension(app: App) {
             leftMs: Number(check.max ?? 10) * 60_000,
             round: 1,
             ...(vault === undefined ? {} : { vault }),
+            ...(folderNote === undefined
+              ? {}
+              : { note: folderNote.path, long: folderNote.long }),
           });
         }, context);
         if (!late) return;
@@ -948,6 +996,20 @@ export function distillExtension(app: App) {
           leftMs: Math.max(1, before.leftMs - Number(said.tookMs ?? 0)),
           ...(said.miss === undefined ? {} : { miss: said.miss }),
         };
+        const { note } = one;
+        const { said: wrote, foreign } =
+          note !== undefined &&
+          merge === undefined &&
+          writesFolderNote(parseAnswer(String(said.text))?.ops, note)
+            ? await whoSaid(runtime, context)
+            : { said: [], foreign: [] };
+        const problemsOf = (doc: { ops: unknown[]; summary?: unknown }) => [
+          ...opsProblems(doc),
+          ...longNoteProblems(doc.ops, one.long ?? []),
+          ...(note === undefined
+            ? []
+            : plantedProblems(doc.ops, note, wrote, foreign)),
+        ];
         await runtime.commit(() => {
           if (said.state !== "answered")
             return go({
@@ -984,7 +1046,7 @@ export function distillExtension(app: App) {
                   failed: "the agent that writes them gave no usable answer",
                 });
           // The rules a distill's ops meet in the pi CLI as steering rules on its write (extensions/steering).
-          const problems = opsProblems(doc);
+          const problems = problemsOf(doc);
           if (problems.length > 0) {
             app.log(
               "notes: chat " +
@@ -1003,7 +1065,7 @@ export function distillExtension(app: App) {
               });
             // What is still wrong after the last round is left out; the rest is saved.
             doc.ops = doc.ops.filter(
-              (op) => opsProblems({ ops: [op] }).length === 0,
+              (op) => problemsOf({ ops: [op] }).length === 0,
             );
             if (opsProblems({ ops: [], summary: doc.summary }).length > 0)
               doc.summary = "notes from a chat";
@@ -1157,6 +1219,27 @@ export function distillExtension(app: App) {
             return again({ tries: tries + 1 }, BUSY_MS);
           if (got.outcome === "ops" || got.outcome === "merge") {
             const round = one.round + 1;
+            // The folder's note has a limit and a change to it may never fit: then it alone is left out.
+            const doc = JSON.parse(ops);
+            const rest = doc.ops.filter(
+              (op: Any) => !writesFolderNote([op], one.note ?? ""),
+            );
+            if (
+              round > ROUNDS &&
+              got.outcome === "ops" &&
+              rest.length > 0 &&
+              rest.length < doc.ops.length
+            ) {
+              app.log("notes: chat " + String(id) + ": left out: " + one.note);
+              return go({
+                ...one,
+                phase: "land",
+                ops: JSON.stringify({ ...doc, ops: rest }),
+                id: land + "-rest",
+                tries: 0,
+                late: 0,
+              });
+            }
             if (round > ROUNDS)
               return go({
                 ...one,
@@ -1398,6 +1481,40 @@ export function distillExtension(app: App) {
         ...(at > 0 ? { at: new Date(at).toISOString() } : {}),
       },
     };
+  }
+
+  /**
+   * What the owner of the notes wrote in this chat, and what anything or anybody else put into it: tools, other agents,
+   * guests. The agent's own words are neither, nor is a summary, which holds words of both.
+   */
+  async function whoSaid(
+    runtime: Any,
+    context: Any,
+  ): Promise<{ said: string[]; foreign: string[] }> {
+    const owners = new Map<string, boolean>();
+    const byOwner = async (entry: Any): Promise<boolean> => {
+      if (!app.person(entry)) return false;
+      const person = String(entry.data?.author?.person ?? "");
+      if (!owners.has(person))
+        owners.set(
+          person,
+          app.owner === undefined ||
+            (await app.owner(person, context).catch(() => false)),
+        );
+      return owners.get(person) === true;
+    };
+    const said: string[] = [];
+    const foreign: string[] = [];
+    for (const entry of await read(runtime, 0, context)) {
+      if (/compact|rewind|rewound|summary/i.test(String(entry.kind))) continue;
+      const own = await byOwner(entry);
+      for (const message of entry.model ?? [])
+        if (message?.role !== "assistant")
+          (own && message?.role === "user" ? said : foreign).push(
+            wordsOf(message),
+          );
+    }
+    return { said, foreign };
   }
 
   /** What the fork cost, as the provider counted it: its first request, and all of them. */
