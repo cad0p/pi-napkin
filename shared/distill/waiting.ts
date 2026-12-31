@@ -2,7 +2,8 @@
  * A change of NAPKIN.md that waits for the person's yes: every new chat follows that note, so nothing gets into it unasked.
  * There is one waiting change, whichever chats it comes from, and always as a change of the note as it is now. This says
  * what becomes of it; where it is kept and who is asked is the app's.
- * Lines are the unit: where two changes touch the same lines or lines side by side, one of them goes, never half of each.
+ * Lines are the unit: where two changes touch the same lines, one of them goes, never half of each. Changes side by side, and
+ * lines added in the same place, all stay: the person sees the text before it counts.
  * PURE, NO IMPORTS: see prompt.ts.
  */
 
@@ -79,8 +80,9 @@ export function withHunks(text: string, hunks: readonly Hunk[]): string {
   const lines = linesOf(text);
   const out: string[] = [];
   let at = 0;
+  // Lines added in front of one that changes come first.
   for (const { from, to, lines: put } of [...hunks].sort(
-    (a, b) => a.from - b.from,
+    (a, b) => a.from - b.from || a.to - b.to,
   )) {
     out.push(...lines.slice(at, from), ...put);
     at = to;
@@ -88,14 +90,30 @@ export function withHunks(text: string, hunks: readonly Hunk[]): string {
   return [...out, ...lines.slice(at)].join("\n");
 }
 
-const touch = (a: Hunk, b: Hunk): boolean => a.from <= b.to && b.from <= a.to;
+const adds = ({ from, to }: Hunk): boolean => from === to;
+/** Lines added between two others touch neither. */
+const touch = (a: Hunk, b: Hunk): boolean => a.from < b.to && b.from < a.to;
+
+/** `one` without the lines that `others` add in the same place already; undefined when nothing is left. */
+function without(one: Hunk, others: readonly Hunk[]): Hunk | undefined {
+  const there = others
+    .filter((other) => adds(other) && other.from === one.from)
+    .flatMap((other) => other.lines);
+  if (!adds(one) || there.length === 0) return one;
+  const lines = one.lines.filter(
+    (line) => line.trim() === "" || !there.includes(line),
+  );
+  return lines.every((line) => line.trim() === "")
+    ? undefined
+    : { ...one, lines };
+}
 
 /** Both changes of `base` in one text. Where they touch, `first` counts and that part of `second` is gone. */
 export function bothOf(base: string, first: string, second: string): string {
   const mine = hunksOf(base, first);
-  const rest = hunksOf(base, second).filter(
-    (one) => !mine.some((other) => touch(one, other)),
-  );
+  const rest = hunksOf(base, second)
+    .filter((one) => !mine.some((other) => touch(one, other)))
+    .flatMap((one) => without(one, mine) ?? []);
   return withHunks(base, [...mine, ...rest]);
 }
 

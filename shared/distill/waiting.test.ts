@@ -32,6 +32,20 @@ describe("the one waiting change", () => {
     );
   });
 
+  it("keeps lines that two chats add in the same place, and changes side by side", () => {
+    const two = NOTE.replace("- code", "- code\n- chess\n- maps");
+    const one = NOTE.replace("- code", "- code\n- jazz");
+    const waits = proposed(proposed(undefined, NOTE, one), NOTE, two);
+    expect(waits?.text).toBe(
+      NOTE.replace("- code", "- code\n- chess\n- maps\n- jazz"),
+    );
+    expect(proposed(waits, NOTE, one)?.text.match(/jazz/g)).toHaveLength(1);
+    const beside = proposed(undefined, NOTE, NOTE.replace("- tea", "- milk"));
+    expect(proposed(beside, NOTE, NOTE.replace("- code", "- maps"))?.text).toBe(
+      NOTE.replace("- tea\n- code", "- milk\n- maps"),
+    );
+  });
+
   it("never writes over what they changed by hand meanwhile", () => {
     expect(moved(both, NOTE.replace("Rome", "Oslo"))?.text).toBe(
       CHESS.replace("Rome", "Oslo"),
