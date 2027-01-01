@@ -1163,7 +1163,9 @@ export function distillExtension(app: App) {
                 conversation: "",
                 state: "failed",
                 text: String(
-                  outcome?.error?.message ?? outcome?.status ?? "it was stopped",
+                  outcome?.error?.message ??
+                    outcome?.status ??
+                    "it was stopped",
                 ),
               };
         // A copy stopped here has no result to say where it worked: both engines keep the copy's conversation in the
