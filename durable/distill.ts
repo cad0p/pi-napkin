@@ -818,17 +818,24 @@ export function distillExtension(app: App) {
    */
   const OWED = { owed: true } as const;
   /**
-   * What an ended run says in its chat, when it had work in hand: it never wrote those notes, and nobody is going to.
-   * The words are the run's, not the harness's, so the harness names no plugin.
+   * What an ended run says in its chat, when it had work in hand: those notes were never written, and nobody is going
+   * to. The words are the run's, not the harness's, so the harness names no plugin.
    */
-  const ENDED_WORDS = "writing them was stopped before they were saved";
-  /** A run a harness ends says its line, then ends; one with nothing in hand (still waiting for its turn) says nothing. */
+  const ENDED_WORDS = "writing them did not finish";
+  /**
+   * A run a harness ends says its line, then ends. It says nothing when it has nothing in hand: still waiting for its
+   * turn (`wait`), or already written — the notes are landed by the end phase's own command BEFORE it commits `saved`,
+   * so this checkpoint can carry notes that are in the vault, and those are never called unsaved. The line is false in no
+   * case the handler can reach; that is what lets it be written without knowing whether the chat was archived.
+   */
   const endRun = async (
     task: Any,
     runtime: Any,
     context: Any,
   ): Promise<void> => {
-    const busy = task.state?.checkpoint?.phase !== "wait";
+    const busy =
+      task.state?.checkpoint?.phase !== "wait" &&
+      task.state?.checkpoint?.saved == null;
     const chat = busy
       ? await runtime.conversation(runtime.conversationId, context)
       : undefined;
