@@ -84,17 +84,6 @@ const GENERATION = "pi.generation";
 const OVERVIEW_WAIT_MS = 2000;
 /** So many chats' first messages are kept until the chat holds them in front of its first words. */
 const FIRST_KEPT = 500;
-/** How long a kept overview is looked at again. Napkin answers from its cache at once when the vault did not change in
- * between; a vault that did change is rebuilt on this ask, which is 6 to 15 s of CPU on a vault of 64,000 files (pier,
- * 2027-01-01: 14.8 s, 14.5 s, 8.5 s, 5.8 s from the entries of its own chats). Ten minutes is therefore long enough not
- * to rebuild a big vault all day, and short enough that a chat opened after a change rarely waits for one. */
-const KEEP_MS = 10 * 60_000;
-/** A chat the keeper of a vault still works for: one that asked for something within this long. */
-const USED_MS = 60 * 60_000;
-/** When each chat last asked for its notes, the overview, or a tool: a keeper stops for a chat nobody uses. */
-const used = new Map<string, number>();
-/** The vaults this process keeps the overview of ready, one keeper each. */
-const keeping = new Set<string>();
 /** After so many entries of a chat's own, what its first request took along is in it, or never comes. */
 const OWN_LOOKED_AT = 300;
 /** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
@@ -369,7 +358,6 @@ export function contextExtension(app: App) {
   /** One of the two texts: asked for, written into the chat, and tried again when it fails. */
   const phase = (op: Op) => async (task: Any, runtime: Any, context: Any) => {
     const id = runtime.conversationId;
-    used.set(String(id), Date.now());
     let got: Record<string, Any> = {};
     let none = false;
     const { holds, answered } = await look(op, runtime, context);
@@ -510,69 +498,6 @@ export function contextExtension(app: App) {
     if (gone) asked.delete(String(id));
     if (say !== "" || tell !== "") app.told?.(id, say || tell);
   };
-  /**
-   * The overview of a vault, kept ready: the same request the chat's first one waits 2 s for, asked again every KEEP_MS
-   * so that napkin's own cache beside the vault is fresh when a new chat opens. That cache is the whole of the memory here:
-   * the answer is thrown away, never held (a vault of 54,000 notes keeps a text of ~9 kB, and this process only spawns the
-   * tool). One keeper per vault per process, and it ends with its chat.
-   */
-  const Keep: Any = {
-    definition: {
-      name: app.name + ":keep",
-      version: 1,
-      initial: () => ({ phase: "keep" }),
-      phases: {
-        keep: async (task: Any, runtime: Any, context: Any) => {
-          const known = String(task.state.checkpoint.vault ?? "");
-          const chat = await app.chat?.(runtime.conversationId, context);
-          const vault = String(chat?.env?.cwd ?? "");
-          // Another folder, or no chat any more: this keeper is done. (A chat that moves is kept by its new self.)
-          const end =
-            chat === undefined ||
-            (known !== "" && vault !== known) ||
-            Date.now() - (used.get(String(runtime.conversationId)) ?? 0) >
-              USED_MS;
-          if (!end && vault !== "") {
-            const got = await ask(
-              chat?.env,
-              app.command(),
-              { op: "message" },
-              OVERVIEW_S,
-              context,
-              app.elsewhere,
-            );
-            if (got.error !== undefined)
-              app.log(
-                "kept overview of chat " +
-                  String(runtime.conversationId) +
-                  ": " +
-                  got.error,
-              );
-          }
-          await runtime.commit(
-            () =>
-              end
-                ? {
-                    status: "terminal",
-                    outcome: { status: "completed", result: null },
-                  }
-                : {
-                    status: "sleeping",
-                    until: runtime.now() + KEEP_MS,
-                    checkpoint: { phase: "keep", vault },
-                  },
-            context,
-          );
-          if (end) keeping.delete(known === "" ? vault : known);
-        },
-      },
-      abort: (_task: Any, runtime: Any, context: Any) =>
-        runtime.commit(
-          () => ({ status: "terminal", outcome: { status: "aborted" } }),
-          context,
-        ),
-    },
-  };
   const Bring: Any = {
     definition: {
       name: app.name + ":overview",
@@ -693,33 +618,6 @@ export function contextExtension(app: App) {
     expectFirst(id).ready = done.catch(() => {});
     asked.add(key);
     await done;
-    // From here on this vault is kept warm, so the next chat of it waits for nothing.
-    keep(id, context).catch((error) =>
-      app.log("kept overview of chat " + key + ": " + String(error)),
-    );
-  };
-  /** Arms the keeper of this chat's vault, once per vault in this process. */
-  const keep = async (id: unknown, context: Any): Promise<void> => {
-    if (app.chat === undefined) return;
-    const chat = await app.chat(id, context);
-    const vault = String(chat?.env?.cwd ?? "");
-    if (vault === "" || keeping.has(vault)) return;
-    keeping.add(vault);
-    const done = app.commit(
-      async (tx: Any) =>
-        tx.createTask(
-          Keep,
-          {},
-          {
-            ownership: { kind: "conversation" },
-            conversationId: id,
-            background: true,
-          },
-        ),
-      context,
-    );
-    if (done === undefined) keeping.delete(vault);
-    else void (done as Promise<unknown>).catch(() => keeping.delete(vault));
   };
   /**
    * The same read from the entries, for a chat whose first request this process didn't see: taken along, not moved yet.
@@ -845,7 +743,7 @@ export function contextExtension(app: App) {
     bring,
     start,
     rewound,
-    tasks: [Bring, Keep],
+    tasks: [Bring],
     hooks: [
       {
         task: GENERATION,
@@ -923,7 +821,6 @@ export function contextExtension(app: App) {
         key: "napkin",
         async render(input: Any, context: Any): Promise<string | undefined> {
           const id = input.conversationId;
-          used.set(String(id), Date.now());
           void bring(id, context).catch((error) =>
             app.log("overview of chat " + String(id) + ": " + String(error)),
           );
