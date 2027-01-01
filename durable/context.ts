@@ -405,7 +405,12 @@ export function contextExtension(app: App) {
     }));
     // Nothing listed is nothing to say in the chat: a person whose vault is new and empty would read that line in every
     // chat, and a chat with no vault at all says it through its tools. The log keeps it findable.
-    if (op === "message" && got.error === undefined && model.length === 0 && !holds)
+    if (
+      op === "message" &&
+      got.error === undefined &&
+      model.length === 0 &&
+      !holds
+    )
       app.log(
         "message of chat " +
           String(id) +
@@ -536,7 +541,10 @@ export function contextExtension(app: App) {
           await runtime.commit(
             () =>
               end
-                ? { status: "terminal", outcome: { status: "completed", result: null } }
+                ? {
+                    status: "terminal",
+                    outcome: { status: "completed", result: null },
+                  }
                 : {
                     status: "sleeping",
                     until: runtime.now() + KEEP_MS,
