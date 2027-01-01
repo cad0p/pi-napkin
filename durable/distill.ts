@@ -810,6 +810,46 @@ export function distillExtension(app: App) {
           },
         });
 
+  /**
+   * A RUN THIS CHAT STILL OWES: its notes were promised and not written yet. The marker is in the task's own INPUT, the
+   * durable record a harness reads, so a harness that ends a session can end this run through its own abort handler
+   * instead of leaving it parked, and it names no plugin of its own. A job that ends, or has nothing in hand, ends
+   * silently: only a run under way has words to say.
+   */
+  const OWED = { owed: true } as const;
+  /**
+   * What an ended run says in its chat, when it had work in hand: those notes were never written, and nobody is going
+   * to. The words are the run's, not the harness's, so the harness names no plugin.
+   */
+  const ENDED_WORDS = "writing them did not finish";
+  /**
+   * A run a harness ends says its line, then ends. It says nothing when it has nothing in hand: still waiting for its
+   * turn (`wait`), or already written — the notes are landed by the end phase's own command BEFORE it commits `saved`,
+   * so this checkpoint can carry notes that are in the vault, and those are never called unsaved. The line is false in no
+   * case the handler can reach; that is what lets it be written without knowing whether the chat was archived.
+   */
+  const endRun = async (
+    task: Any,
+    runtime: Any,
+    context: Any,
+  ): Promise<void> => {
+    const busy =
+      task.state?.checkpoint?.phase !== "wait" &&
+      task.state?.checkpoint?.saved == null;
+    const chat = busy
+      ? await runtime.conversation(runtime.conversationId, context)
+      : undefined;
+    await runtime.commit(async (tx: Any) => {
+      // The line first: a submission cannot follow a table written in the same commit.
+      if (chat !== undefined)
+        await tell(tx, chat, runtime, keyOf(ENDED_WORDS), {
+          failed: ENDED_WORDS,
+        });
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, context);
+    if (chat !== undefined)
+      app.told?.(runtime.conversationId, { failed: ENDED_WORDS });
+  };
   const definition: Any = {
     name: app.name + ":distill",
     version: 1,
@@ -1615,7 +1655,7 @@ export function distillExtension(app: App) {
           if (kept.ranAt > startedAt || (cut > 0 && further))
             await tx.createTask(
               Distill,
-              {},
+              { ...OWED },
               {
                 ownership: { kind: "conversation" },
                 conversationId: id,
@@ -1627,11 +1667,7 @@ export function distillExtension(app: App) {
         if (line !== undefined) app.told?.(id, line);
       },
     },
-    abort: (_task: Any, runtime: Any, context: Any) =>
-      runtime.commit(
-        () => ({ status: "terminal", outcome: { status: "aborted" } }),
-        context,
-      ),
+    abort: endRun,
   };
   const Distill = { definition };
 
@@ -1728,11 +1764,15 @@ export function distillExtension(app: App) {
       entry: { kind: app.name + ":saved", data: { said } },
     });
   const start = (tx: Any, id: unknown, input: object) =>
-    tx.createTask(Distill, input, {
-      ownership: { kind: "conversation" },
-      conversationId: id,
-      background: true,
-    });
+    tx.createTask(
+      Distill,
+      { ...input, ...OWED },
+      {
+        ownership: { kind: "conversation" },
+        conversationId: id,
+        background: true,
+      },
+    );
   /** What a person may do by hand; each in a commit of the host's, with the chat's own handle. */
   const byHand = {
     /** /distill: a run now, unless one is under way. `by` is the person who asks, where the app knows. */
@@ -1928,7 +1968,12 @@ export function distillExtension(app: App) {
           }, context);
         },
       },
-      abort: definition.abort,
+      // No notes job and nothing promised: ended without words.
+      abort: (_task: Any, runtime: Any, context: Any) =>
+        runtime.commit(
+          () => ({ status: "terminal", outcome: { status: "aborted" } }),
+          context,
+        ),
     },
   };
 
