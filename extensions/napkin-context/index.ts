@@ -32,6 +32,7 @@ import {
   NAPKIN_NOTES_CUSTOM_TYPE,
 } from "../shared/custom-types";
 import { readNotes } from "../shared/folder-notes";
+import { CLI_LATE } from "../shared/late-context";
 import { loadNapkinSdk } from "../shared/napkin-sdk";
 import {
   autoVaultFromSettingsFiles,
@@ -864,7 +865,7 @@ export default function (pi: ExtensionAPI) {
             sm: ctx.sessionManager as Partial<SessionManager>,
             customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
             content: overview.text,
-            sendOptions: { triggerTurn: false },
+            sendOptions: { ...CLI_LATE },
             onFallbackFailure: (err) => {
               if (ctx.hasUI) {
                 ctx.ui.notify(
@@ -956,12 +957,13 @@ export default function (pi: ExtensionAPI) {
             false,
           );
           if (add === undefined) return;
+          // Where a late text goes, in one place for both halves: extensions/shared/late-context.ts.
           sendCustomMessageWithFallback({
             poster: pi,
             sm,
             customType: typeOf(add),
             content: add,
-            sendOptions: { triggerTurn: false },
+            sendOptions: { ...CLI_LATE },
           });
         })
         .catch((err) => {
