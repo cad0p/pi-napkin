@@ -160,6 +160,8 @@ type Run = {
   waits?: { was: string; to: string };
   /** What the fork's first request paid again of the chat's cached prompt, as the engine measured it. */
   miss?: Any;
+  /** The run's own limit in minutes, as the vault sets it (`--check`'s max): what its line says when the time comes. */
+  cap?: number;
 };
 type State =
   | { phase: "wait"; held?: number }
@@ -168,6 +170,9 @@ type State =
   | (Run & {
       phase: "answer";
       asked: number;
+      /** The run's own time as a task beside the wait, and when it is due: see `askFork`. */
+      due?: number;
+      dueAt?: number;
       merge?: { ops: string; id: string };
     })
   | (Run & {
@@ -217,6 +222,10 @@ const CARRY_TRIES = 3;
 /** How often a chat that isn't the owner's just now is asked about again: after a restart the app may not know yet. */
 const HELD_TRIES = 5;
 const ROUNDS = 3;
+/** How long a copy stopped by the run's own time is waited for before the run goes on: its mark is durable, so it ends when it can. */
+const ABORT_MS = 30_000;
+/** How long past the run's own limit its copy is given: a copy that keeps its own limit stops itself, and says its own words, before this. */
+const DUE_GRACE_MS = 2 * 60_000;
 /** A save that fails is tried again after 5, 10, 20, 40 and then every 60 minutes, for a day. */
 const LATE_TRIES = 26;
 export const lateMs = (late: number): number =>
@@ -627,7 +636,11 @@ export function distillExtension(app: App) {
       checkpointWhen: () => true,
     },
   };
-  /** Asks the engine for a fork, or for one more answer of it, and parks until that is there. */
+  /**
+   * Asks the engine for a fork, or for one more answer of it, and parks until that is there — or until this run's own
+   * time is over, whichever comes first. The copy's own time is the fork's (`forMs`); this is the run's, and it is what
+   * a copy that never settles can no longer take away.
+   */
   const askFork = async (
     tx: Any,
     runtime: Any,
@@ -643,14 +656,23 @@ export function distillExtension(app: App) {
         conversationId: runtime.conversationId,
       },
     );
+    // A join of both, so the run wakes the moment either is there: policy "any", never "allSettled" (which would need
+    // the parked one too).
+    const due = await armDue(
+      tx,
+      runtime,
+      runtime.now() + Math.max(1, one.leftMs) + DUE_GRACE_MS,
+    );
     return {
       status: "waiting",
-      on: [id],
-      policy: "allSettled",
+      on: [id, due.on],
+      policy: "any",
       checkpoint: {
         ...one,
         phase: "answer",
         asked: Number(id),
+        due: due.task,
+        dueAt: due.at,
         ...(merge === undefined ? {} : { merge }),
       },
     };
@@ -1036,6 +1058,7 @@ export function distillExtension(app: App) {
             heard,
             startedAt: now,
             leftMs: Number(check.max ?? 10) * 60_000,
+            cap: Number(check.max ?? 10),
             round: 1,
             home: vaultPath,
             ...(vault === undefined ? {} : { vault }),
@@ -1087,20 +1110,71 @@ export function distillExtension(app: App) {
         );
       },
       answer: async (task: Any, runtime: Any, context: Any) => {
-        const { asked, merge, ...before } = task.state.checkpoint;
-        const outcome = (await runtime.outcomes([asked], context))[0];
+        const { asked, due, dueAt, merge, ...before } = task.state.checkpoint;
+        // THE WAIT HAS TWO HALVES (`askFork`): the copy, and this run's own time. Whichever brought it here, the other is
+        // done with: a copy still at work when the time is over is stopped, and the run is over either way. The copy's
+        // own record is read either way: one stopped here has no result, and its record says where it worked.
+        const copy = await runtime.getTask(asked, context);
+        const done = copy?.state?.status === "terminal";
+        const at = Number(dueAt ?? 0);
+        /** The run's own time is over. A copy that keeps its own limit stops itself, and says so, before this. */
+        const over = at > 0 && at <= runtime.now();
+        const late = !done && over;
+        if (late) {
+          // A copy still at work here is stopped, and the wait for that is bounded too: one whose own abort is stuck
+          // must not hold the run. The mark is durable, so the copy ends when it can.
+          await Promise.race([
+            runtime.abortOwned(asked, context),
+            new Promise((reach) => runtime.setTimer(reach, ABORT_MS)),
+          ]);
+        }
+        if (due !== undefined && (done || late))
+          await runtime.abortOwned(due, context);
+        // Its time's own task ended for a reason of its own while the copy works on: the same wait again, with what is
+        // left of the time. Never a run that says its time is over when it isn't.
+        if (!done && !late)
+          return runtime.commit(async (tx: Any) => {
+            const again = await armDue(
+              tx,
+              runtime,
+              at > 0 ? at : runtime.now() + Math.max(1, before.leftMs),
+            );
+            return {
+              status: "waiting",
+              on: [asked, again.on],
+              policy: "any",
+              checkpoint: {
+                ...task.state.checkpoint,
+                due: again.task,
+                dueAt: again.at,
+              },
+            };
+          }, context);
+        // One stopped above may not have ended yet: whether it did is read again here, never assumed.
+        const ended =
+          (await runtime.getTask(asked, context))?.state?.status === "terminal";
+        const outcome = ended
+          ? (await runtime.outcomes([asked], context))[0]
+          : undefined;
         const said =
           outcome?.status === "completed"
             ? outcome.result
             : {
                 conversation: "",
                 state: "failed",
-                text: String(outcome?.error?.message ?? outcome?.status),
+                text: String(
+                  outcome?.error?.message ??
+                    outcome?.status ??
+                    "it was stopped",
+                ),
               };
+        // A copy stopped here has no result to say where it worked: both engines keep the copy's conversation in the
+        // copy's own checkpoint, and the end needs it to put the copy away and to count what it spent.
+        const there = copy?.state?.checkpoint ?? {};
         const one: Run = {
           ...before,
-          fork: String(said.conversation || before.fork),
-          at: Number(before.at || (said.at ?? 0)),
+          fork: String(said.conversation || before.fork || there.fork || ""),
+          at: Number(before.at || (said.at ?? 0) || (there.at ?? 0)),
           leftMs: Math.max(1, before.leftMs - Number(said.tookMs ?? 0)),
           ...(said.miss === undefined ? {} : { miss: said.miss }),
         };
@@ -1146,7 +1220,11 @@ export function distillExtension(app: App) {
               phase: "end",
               saved: null,
               keep: false,
-              failed: "the agent that writes them stopped: " + said.text,
+              failed: whyNoAnswer(
+                over && said.state !== "answered",
+                Number(before.cap ?? 10),
+                said.text,
+              ),
             });
           // No usable answer is no resolution: the land says once more what is open, and the rounds end it.
           if (merge !== undefined) {
@@ -1575,6 +1653,74 @@ export function distillExtension(app: App) {
     (await alive(tx, id)).some(
       (one) => (one.state?.checkpoint?.phase ?? "wait") !== "wait",
     );
+  /**
+   * A run's own time, as a task beside its wait. A WAITING JOIN CARRIES NO TIME (pi-durable's task states): a run that
+   * waited for its copy in a join alone would wait for ever for one that never settles, however little time its own
+   * limit left it. pi-durable answers the same hole its own way, a deadline task sleeping beside the wait
+   * (pi-durable's `dist/codemode/deadline.js`); the shape is that one, and what differs is only how the task is ended
+   * early: this half may import nothing (no package is left to import), so where that one sends itself a private
+   * signal, the woken run ends this one with `abortOwned`.
+   */
+  const Due: Any = {
+    definition: {
+      name: app.name + ":due",
+      version: 1,
+      initial: () => ({ phase: "arm" }),
+      phases: {
+        // Its whole life: asleep until the run's time is over, or ended by the run that no longer waits on it.
+        arm: (task: Any, runtime: Any, context: Any) =>
+          runtime.commit(
+            () => ({
+              status: "sleeping",
+              until: Number(task.input?.until),
+              checkpoint: { phase: "end" },
+            }),
+            context,
+          ),
+        end: (_task: Any, runtime: Any, context: Any) =>
+          runtime.commit(
+            () => ({
+              status: "terminal",
+              outcome: { status: "completed", result: null },
+            }),
+            context,
+          ),
+      },
+      abort: (_task: Any, runtime: Any, context: Any) =>
+        runtime.commit(
+          () => ({ status: "terminal", outcome: { status: "aborted" } }),
+          context,
+        ),
+    },
+  };
+  /**
+   * Arms the run's own time at `at` as this run's own task, and says how to wait on it: `on` as the wait takes it,
+   * `task` as the run reads and ends it again.
+   */
+  const armDue = async (
+    tx: Any,
+    runtime: Any,
+    at: number,
+  ): Promise<{ on: Any; task: number; at: number }> => {
+    const on = await tx.createTask(
+      Due,
+      { until: at },
+      {
+        ownership: { kind: "task", taskId: runtime.taskId },
+        conversationId: runtime.conversationId,
+      },
+    );
+    return { on, task: Number(on), at };
+  };
+  /** Why a run got no answer, in plain words: the run's own time came first, or its copy stopped for a reason of its own. */
+  const whyNoAnswer = (late: boolean, cap: number, text: string): string =>
+    late
+      ? "writing them took longer than the " +
+        cap +
+        (cap === 1 ? " minute" : " minutes") +
+        " it may take"
+      : "the agent that writes them stopped: " + text;
+
   /** A line in the chat that no agent reads. */
   const say = (tx: Any, chat: Any, said: string) =>
     chat?.admit(tx, {
@@ -1795,6 +1941,7 @@ export function distillExtension(app: App) {
     tasks: [
       Distill,
       Arm,
+      Due,
       ...(main === undefined ? [] : [main.Propose, main.Write]),
     ],
     /** The owner said yes: written once for each question, in a commit of the host's. False: it was made already. */
