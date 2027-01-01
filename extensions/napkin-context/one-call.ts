@@ -71,25 +71,82 @@ function unusable(error: unknown): { person?: string } {
   };
 }
 
+/**
+ * The room a chat belongs to, when it is in one: the FIRST FOLDER UNDER THE SHARED BASE, resolved through links. Undefined
+ * for every ordinary chat (no base set, or a folder outside it), and undefined when a base is set but cannot be resolved —
+ * the comparison then falls back to the paths as they are written, so a base that is gone never takes an ordinary chat's
+ * notes away.
+ */
+const roomOf = (cwd: string): string | undefined => {
+  const base = process.env.PC_SHARED_BASE ?? "";
+  if (base === "") return undefined;
+  const resolved = (one: string): string | undefined => {
+    try {
+      return fs.realpathSync.native(one);
+    } catch {
+      return undefined;
+    }
+  };
+  const room = resolved(base) ?? path.resolve(base);
+  // process.cwd() is already resolved by the kernel; the base is resolved here, so a base that is a link matches.
+  const at = resolved(cwd) ?? path.resolve(cwd);
+  const under = (child: string, parent: string): boolean =>
+    child === parent ||
+    child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+  if (!under(at, room)) return undefined;
+  const rest = at === room ? "" : at.slice(room.length).replace(/^\/+/u, "");
+  return rest === "" ? room : path.join(room, rest.split(path.sep)[0]);
+};
+
+/** The vault one chat reads — and, in a shared room, ONLY the room's own.
+ *
+ * A chat of a shared room works in the room's folder, and the room's notes are the room's own. Napkin's rule is the
+ * folder a chat is inside, wherever that is: in a room that rule walks up out of the room and can land in a vault above
+ * it, which on a piercloud is the owner's — and a guest would then be read the owner's notes. So inside a room
+ * (PC_SHARED_BASE, see roomOf) the vault is the room's folder or below it, or there is none. Every other chat keeps
+ * napkin's rule untouched, an ordinary chat's vault being anywhere at all, and its errors being napkin's own.
+ *
+ * EVERY answer of this tool goes through it (every op but "tools", which reads no vault at all): the notes, the overview,
+ * the system-prompt section and the tools' own calls. A wall that only stopped two of them would leave `kb_search` and
+ * `kb_read` reading what the other two refuse.
+ *
+ * (pc-tenant's zone file pc-napkin-context says the opposite for a folder with no vault — "A VAULT ABOVE THE CHAT IS THE
+ * CLI'S OWN ANSWER" — because a chat in ~/work should find the vault at ~. That stays true for an ordinary chat; this
+ * rule is only about a room, whose folder is the whole of what a guest may read. A file INSIDE a room's own vault can
+ * still be read from outside it by a path the tool is given (`kb_read` with ../.., or a note symlinked out): what
+ * stops that on a piercloud is the room's own machine, whose mounts hold nothing of the owner's.)
+ */
+const vaultOf = (
+  cwd: string,
+): { vault?: string; room?: string; error?: unknown } => {
+  let vault: string | undefined;
+  let error: unknown;
+  try {
+    vault = findVault(cwd).contentPath;
+  } catch (failure) {
+    error = failure;
+  }
+  const room = roomOf(cwd);
+  if (room === undefined) return { vault, error };
+  if (vault === undefined) return { room };
+  let inside = false;
+  try {
+    const real = fs.realpathSync.native(vault);
+    inside = real === room || real.startsWith(room + path.sep);
+  } catch {
+    inside = false;
+  }
+  return inside ? { vault } : { room };
+};
+
+/** What a room's chat is told when its own folder holds no vault: no notes are searched or read here, and a vault
+ * made in this folder is the room's own. */
+const ROOM_NO_VAULT =
+  "This folder holds no napkin vault of its own, and a shared room reads only its own notes. Nothing was searched or read.";
 export async function answer(
   request: { op?: string; tool?: string; params?: unknown },
   cwd: string,
 ): Promise<Record<string, unknown>> {
-  if (request.op === "notes") {
-    let vault: string;
-    try {
-      vault = findVault(cwd).contentPath;
-    } catch {
-      return { messages: [] };
-    }
-    const notes = readNotes(cwd, vault);
-    const text = renderNotes(notes);
-    return {
-      messages: text === "" ? [] : [text],
-      notes,
-      kept: keptNotes(cwd, vault),
-    };
-  }
   const tools: Tool[] = [];
   const handlers = new Map<string, Handler>();
   const messages: string[] = [];
@@ -104,6 +161,33 @@ export async function answer(
         messages.push(sent.content);
     },
   } as unknown as ExtensionAPI);
+  if (request.op === "tools")
+    return {
+      tools: tools.map(
+        ({ name, label, description, promptSnippet, parameters }) => ({
+          name,
+          label,
+          description,
+          promptSnippet,
+          parameters,
+        }),
+      ),
+    };
+  // THE WALL, asked once for every op that reads a vault (see vaultOf). A room's chat with no vault of its own is told
+  // nothing of any vault, by any of its answers — the notes, the overview, the system-prompt section, a tool call. Outside
+  // a room, a chat with no vault (or one of an old napkin) keeps napkin's own answers: nothing for the notes and the
+  // overview, and the tools' own words when they are called.
+  const { vault, room, error: noVault } = vaultOf(cwd);
+  if (room !== undefined) {
+    if (request.op === "prompt") return { section: undefined };
+    if (request.op === "call") return { error: ROOM_NO_VAULT };
+    return { messages: [] };
+  }
+  if (vault === undefined) {
+    const person = noVault === undefined ? undefined : unusable(noVault).person;
+    if (request.op !== "prompt" && request.op !== "call")
+      return person === undefined ? { messages: [] } : { messages: [], person };
+  }
   /** A session's start; one that already has the overview builds none. */
   const start = (had: boolean) =>
     handlers.get("session_start")?.(
@@ -129,18 +213,16 @@ export async function answer(
         },
       },
     );
-  if (request.op === "tools")
+  if (request.op === "notes") {
+    if (vault === undefined) return { messages: [] };
+    const notes = readNotes(cwd, vault);
+    const text = renderNotes(notes);
     return {
-      tools: tools.map(
-        ({ name, label, description, promptSnippet, parameters }) => ({
-          name,
-          label,
-          description,
-          promptSnippet,
-          parameters,
-        }),
-      ),
+      messages: text === "" ? [] : [text],
+      notes,
+      kept: keptNotes(cwd, vault),
     };
+  }
   if (request.op === "prompt") {
     await start(true);
     const sections: { napkin?: string } = {};
@@ -151,11 +233,6 @@ export async function answer(
     return { section: sections.napkin };
   }
   if (request.op === "message") {
-    try {
-      findVault(cwd);
-    } catch (error) {
-      return { messages: [], ...unusable(error) };
-    }
     await start(false);
     while (__overviewBuildsPending.count > 0)
       await new Promise((resolve) => setTimeout(resolve, 20));

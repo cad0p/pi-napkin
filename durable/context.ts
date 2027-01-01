@@ -7,10 +7,12 @@
 // THE OVERVIEW IS A MESSAGE, ONCE PER CHAT: in the system prompt it would change with the vault, and the provider would
 // read the whole chat again. A fork keeps the copy of its chat, if it has one.
 //
-// NOTHING OF THIS REACHES THE MODEL IN THE MIDDLE OF A TASK. A write into a chat at work is placed behind the next round of
-// tools, where it reads as the person's newest word, and a model has dropped its task for it. What the first request took
-// along stands in front of the person's first words in every request of that run; what comes later waits for the chat to
-// be idle, so the model has it from the person's next message on. (The CLI places a late overview after the turn.)
+// NOTHING OF THIS REACHES THE MODEL BETWEEN A TOOL CALL AND ITS RESULT. A write into a chat at work is placed at the
+// chat's next boundary — behind the round of tools that is going, where it reads as the person's newest word, and a
+// model has dropped its task for it — or at the run's final boundary when the run ends first. What the first request took
+// along stands in front of the person's first words in every request of that run; what comes later is placed at the
+// chat's next boundary — behind the round of tools that is going, never between a call and its result — or at the run's
+// final boundary when the run ends first, which is where the CLI places a late overview too.
 //
 // WITHOUT A VAULT the model is told nothing: the tools say it when they are called.
 //
@@ -26,6 +28,7 @@
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-context.mjs), and the half has no node_modules to import from.
 import { isOurs, refresh } from "../extensions/shared/context-refresh.ts";
+import { lateEntry } from "../extensions/shared/late-context.ts";
 
 type Any = any;
 
@@ -397,6 +400,20 @@ export function contextExtension(app: App) {
       content,
       timestamp: runtime.now(),
     }));
+    // Nothing listed is nothing to say in the chat: a person whose vault is new and empty would read that line in every
+    // chat, and a chat with no vault at all says it through its tools. The log keeps it findable.
+    if (
+      op === "message" &&
+      got.error === undefined &&
+      model.length === 0 &&
+      got.person === undefined &&
+      !holds
+    )
+      app.log(
+        "message of chat " +
+          String(id) +
+          ": no overview (no vault, or a vault with no folders)",
+      );
     // Said once, when the second try failed too: a slice that has just started is ready a minute later.
     const say: string =
       got.error !== undefined && task.state.checkpoint.failed === 1
@@ -409,8 +426,10 @@ export function contextExtension(app: App) {
     const early =
       !old && model.length > 0 && (coming?.give(op, model, answered) ?? false);
     coming?.came(op);
-    // Too late for it: not into work that is going on. A run that begins in the moment after is the one it can meet.
-    if (model.length > 0 && !early) await chat?.waitForIdle(context);
+    // A late text goes where the pi CLI puts it (extensions/shared/late-context.ts): admitted now, placed by pi-durable
+    // at the chat's next boundary — behind the answer's tool results, never between a tool's call and its result — and at
+    // the run's final boundary if the run ends first. Nothing waits for the chat to be idle: that wait is what left an
+    // overview ready at 14:41:45 in the chat only at 14:42:08, under the whole answer (pier, 2027-01-01, #356).
     // A notes folder that is set and can't be opened: the person's to know, once, and never the model's.
     let tell = "";
     let gone = false;
@@ -636,8 +655,8 @@ export function contextExtension(app: App) {
   const building = new Map<string, readonly string[]>();
   /**
    * What a rewound chat has to be told: the vault's changes since `shown`, the texts it still has. Undefined when there are
-   * none. An overview that takes longer comes when the chat is idle, as in the CLI after the turn; an app that stops
-   * before that loses it, and the next rewind brings it.
+   * none. An overview that takes longer is placed at the chat's next boundary, as the CLI places a late one at the next
+   * turn_end; an app that stops before that loses it, and the next rewind brings it.
    */
   const rewound = async (
     id: unknown,
@@ -694,19 +713,15 @@ export function contextExtension(app: App) {
         .then(async ({ messages }) => {
           overview = messages?.[0];
           if (!late || overview === undefined) return;
-          await chat.conversation.waitForIdle(context);
           // The notes too can have changed since.
           const notes = await read();
           const content = news(building.get(key) ?? had, notes, overview);
           if (content === undefined) return;
+          // At the chat's next boundary, as in the CLI; never waiting for it to be idle (extensions/shared/late-context.ts).
           await chat.conversation.submit(
             {
               type: "write",
-              entry: {
-                kind: app.name + ":overview",
-                data: { op: "changes" },
-                model: [{ role: "user", content, timestamp: Date.now() }],
-              },
+              entry: lateEntry(app.name, { op: "changes" }, content),
             },
             context,
           );
