@@ -264,7 +264,7 @@ it("lets a new chat's first request wait for the folders' notes, and keeps them 
   });
 });
 
-/** A chat's task and hook against a store that keeps what is written; `idle` is asked before a late text is. */
+/** A chat's task and hook against a store that keeps what is written. A late text is not made to wait for `idle`. */
 async function chat(answers: Record<string, object>, items: any[] = []) {
   const { tx } = store();
   const told: string[] = [];
@@ -354,7 +354,7 @@ it("puts an overview that is ready in time in front with the notes, and folds bo
   expect(await before([hello])).toBeUndefined();
 });
 
-it("keeps an overview that comes too late out of the work that is going on", async () => {
+it("puts an overview that comes too late at the chat's next boundary, without asking the chat to be idle", async () => {
   const { did, run, before } = await chat({
     notes: { messages: ["The notes."] },
     message: { messages: ["The map."] },
@@ -367,7 +367,6 @@ it("keeps an overview that comes too late out of the work that is going on", asy
   const third = (await run("message", second)).checkpoint;
   expect(third.expected).toBe(1);
   expect(did.slice(1)).toEqual([
-    "idle",
     {
       kind: "pc.napkin:overview",
       data: { op: "message" },
@@ -537,8 +536,7 @@ it("lets a task of an older version end as it began: its notes are moved, a new 
   );
   const next = (await run("message", {})).checkpoint;
   expect(next).toEqual({ phase: "fold", failed: 0, fold: 0 });
-  expect(did[0]).toBe("idle");
-  expect(did[1].data).toEqual({ op: "message" });
+  expect(did[0].data).toEqual({ op: "message" });
   expect((await run("fold", next)).status).toBe("terminal");
   expect(did.at(-1).edits).toEqual([
     { target: 2, action: "omit" },

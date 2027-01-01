@@ -700,6 +700,7 @@ export function contextExtension(app: App) {
       context,
     );
     if (done === undefined) keeping.delete(vault);
+    else void (done as Promise<unknown>).catch(() => keeping.delete(vault));
   };
   /**
    * The same read from the entries, for a chat whose first request this process didn't see: taken along, not moved yet.
@@ -825,7 +826,7 @@ export function contextExtension(app: App) {
     bring,
     start,
     rewound,
-    tasks: [Bring],
+    tasks: [Bring, Keep],
     hooks: [
       {
         task: GENERATION,
