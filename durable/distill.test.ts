@@ -228,6 +228,7 @@ it("uses the vault --check named for the whole run, and adds none when it named 
       conversationId: 7,
       taskId: 3,
       now: () => 1000,
+      getTask: async () => ({ state: { status: "terminal" } }),
       snapshot: async () => undefined,
       entries: async () => ({ items: [] }),
       env: async () => env,
@@ -377,6 +378,7 @@ describe("a change to NAPKIN.md rests on what the owner typed", () => {
       {
         conversationId: 7,
         entries: async () => ({ items: chat }),
+        getTask: async () => ({ state: { status: "terminal" } }),
         outcomes: async () => [
           {
             status: "completed",
