@@ -865,7 +865,7 @@ export default function (pi: ExtensionAPI) {
             sm: ctx.sessionManager as Partial<SessionManager>,
             customType: NAPKIN_CONTEXT_CUSTOM_TYPE,
             content: overview.text,
-            sendOptions: { triggerTurn: false },
+            sendOptions: { ...CLI_LATE },
             onFallbackFailure: (err) => {
               if (ctx.hasUI) {
                 ctx.ui.notify(

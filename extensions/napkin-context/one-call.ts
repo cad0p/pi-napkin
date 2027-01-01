@@ -83,39 +83,50 @@ function unusable(error: unknown): { person?: string } {
  * (pc-tenant's zone file pc-napkin-context says the opposite for a folder with no vault — "A VAULT ABOVE THE CHAT IS THE
  * CLI'S OWN ANSWER" — because a chat in ~/work should find the vault at ~. That stays true for an ordinary chat; this
  * rule is only about a room, whose folder is the whole of what a guest may read.)
+ *
+ * EVERY answer of this tool goes through here (every op but "tools", which reads no vault at all): the notes, the
+ * overview, the system-prompt section and the tools' own calls. A wall that only stopped two of them would leave
+ * `kb_search` and `kb_read` reading what the other two refuse.
+ *
+ * Paths are compared AFTER resolving links (a room's folder or a vault can be a symlink, and a base that is one would
+ * otherwise fail open), and the room is the FIRST FOLDER UNDER THE BASE, not the chat's own folder: a chat working in a
+ * subfolder of a room still reads the room's vault. A path that can't be resolved answers like no vault (closed, never
+ * open).
  */
 const vaultOf = (cwd: string): string | undefined => {
   const found = findVault(cwd).contentPath;
   const base = process.env.PC_SHARED_BASE ?? "";
   if (base === "") return found;
-  const at = path.resolve(cwd);
-  const room = path.resolve(base);
+  const real = (one: string): string | undefined => {
+    try {
+      return fs.realpathSync.native(one);
+    } catch {
+      return undefined;
+    }
+  };
+  const room = real(base);
+  const at = real(cwd);
+  if (room === undefined || at === undefined) return undefined;
   const under = (child: string, parent: string): boolean =>
-    child === parent || child.startsWith(parent + path.sep);
+    child === parent ||
+    child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+  // Outside the shared base this is an ordinary chat: napkin's own answer, anywhere.
   if (!under(at, room)) return found;
-  return under(path.resolve(found), at) ? found : undefined;
+  const rest = at === room ? "" : at.slice(room.length).replace(/^\/+/u, "");
+  const ofRoom = rest === "" ? room : path.join(room, rest.split(path.sep)[0]);
+  const vault = real(found);
+  return vault !== undefined && under(vault, ofRoom) ? found : undefined;
 };
+
+/** What a room's chat is told when its own folder holds no vault: no notes are searched or read here, and a vault
+ * made in this folder is the room's own. */
+const ROOM_NO_VAULT =
+  "This folder holds no napkin vault of its own, and a shared room reads only its own notes. Nothing was searched or read.";
 
 export async function answer(
   request: { op?: string; tool?: string; params?: unknown },
   cwd: string,
 ): Promise<Record<string, unknown>> {
-  if (request.op === "notes") {
-    let vault: string | undefined;
-    try {
-      vault = vaultOf(cwd);
-    } catch {
-      return { messages: [] };
-    }
-    if (vault === undefined) return { messages: [] };
-    const notes = readNotes(cwd, vault);
-    const text = renderNotes(notes);
-    return {
-      messages: text === "" ? [] : [text],
-      notes,
-      kept: keptNotes(cwd, vault),
-    };
-  }
   const tools: Tool[] = [];
   const handlers = new Map<string, Handler>();
   const messages: string[] = [];
@@ -130,6 +141,32 @@ export async function answer(
         messages.push(sent.content);
     },
   } as unknown as ExtensionAPI);
+  if (request.op === "tools")
+    return {
+      tools: tools.map(
+        ({ name, label, description, promptSnippet, parameters }) => ({
+          name,
+          label,
+          description,
+          promptSnippet,
+          parameters,
+        }),
+      ),
+    };
+  // THE WALL, asked once for every op that reads a vault (see vaultOf): a shared room's chat with no vault of its own is
+  // told nothing of any vault, by any of its answers — the notes, the overview, the system-prompt section, a tool call.
+  let vault: string | undefined;
+  let person: string | undefined;
+  try {
+    vault = vaultOf(cwd);
+  } catch (error) {
+    person = unusable(error).person;
+  }
+  if (vault === undefined) {
+    if (request.op === "prompt") return { section: undefined };
+    if (request.op === "call") return { error: person ?? ROOM_NO_VAULT };
+    return person === undefined ? { messages: [] } : { messages: [], person };
+  }
   /** A session's start; one that already has the overview builds none. */
   const start = (had: boolean) =>
     handlers.get("session_start")?.(
@@ -155,18 +192,15 @@ export async function answer(
         },
       },
     );
-  if (request.op === "tools")
+  if (request.op === "notes") {
+    const notes = readNotes(cwd, vault);
+    const text = renderNotes(notes);
     return {
-      tools: tools.map(
-        ({ name, label, description, promptSnippet, parameters }) => ({
-          name,
-          label,
-          description,
-          promptSnippet,
-          parameters,
-        }),
-      ),
+      messages: text === "" ? [] : [text],
+      notes,
+      kept: keptNotes(cwd, vault),
     };
+  }
   if (request.op === "prompt") {
     await start(true);
     const sections: { napkin?: string } = {};
@@ -177,11 +211,6 @@ export async function answer(
     return { section: sections.napkin };
   }
   if (request.op === "message") {
-    try {
-      if (vaultOf(cwd) === undefined) return { messages: [] };
-    } catch (error) {
-      return { messages: [], ...unusable(error) };
-    }
     await start(false);
     while (__overviewBuildsPending.count > 0)
       await new Promise((resolve) => setTimeout(resolve, 20));
