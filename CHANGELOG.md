@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 
 - A page that writes needs a way for an agent to offer the same (closes #345)
 - A notes job ends at its own limit, not when its copy feels like it (closes #358)
+- A notes job a harness ends says its line and ends (closes #360)
 
 ### ⚙️ Miscellaneous Tasks
 
