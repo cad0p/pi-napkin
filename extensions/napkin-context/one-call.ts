@@ -116,7 +116,9 @@ const roomOf = (cwd: string): string | undefined => {
  * still be read from outside it by a path the tool is given (`kb_read` with ../.., or a note symlinked out): what
  * stops that on a piercloud is the room's own machine, whose mounts hold nothing of the owner's.)
  */
-const vaultOf = (cwd: string): { vault?: string; room?: string; error?: unknown } => {
+const vaultOf = (
+  cwd: string,
+): { vault?: string; room?: string; error?: unknown } => {
   let vault: string | undefined;
   let error: unknown;
   try {
