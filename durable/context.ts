@@ -26,6 +26,7 @@
 // PLAIN OBJECTS, NO PACKAGE IMPORTS: Pi Roam's worker and bb's durable half load the same built file
 // (scripts/build-context.mjs), and the half has no node_modules to import from.
 import { isOurs, refresh } from "../extensions/shared/context-refresh.ts";
+import { lateEntry } from "../extensions/shared/late-context.ts";
 
 type Any = any;
 
@@ -83,6 +84,11 @@ const GENERATION = "pi.generation";
 const OVERVIEW_WAIT_MS = 2000;
 /** So many chats' first messages are kept until the chat holds them in front of its first words. */
 const FIRST_KEPT = 500;
+/** How long a kept overview is looked at again. Napkin answers from its cache at once when the vault did not change in
+ * between; a vault that did change is worth 0.3 s to look at, and a new chat then has it from its first request. */
+const KEEP_MS = 10 * 60_000;
+/** The vaults this process keeps the overview of ready, one keeper each. */
+const keeping = new Set<string>();
 /** After so many entries of a chat's own, what its first request took along is in it, or never comes. */
 const OWN_LOOKED_AT = 300;
 /** When a failed overview is tried again: after a slice's start, a full disk or a vault that is being cloned. */
@@ -397,6 +403,14 @@ export function contextExtension(app: App) {
       content,
       timestamp: runtime.now(),
     }));
+    // Nothing listed is nothing to say in the chat: a person whose vault is new and empty would read that line in every
+    // chat, and a chat with no vault at all says it through its tools. The log keeps it findable.
+    if (op === "message" && got.error === undefined && model.length === 0 && !holds)
+      app.log(
+        "message of chat " +
+          String(id) +
+          ": no overview (no vault, or a vault with no folders)",
+      );
     // Said once, when the second try failed too: a slice that has just started is ready a minute later.
     const say: string =
       got.error !== undefined && task.state.checkpoint.failed === 1
@@ -409,8 +423,10 @@ export function contextExtension(app: App) {
     const early =
       !old && model.length > 0 && (coming?.give(op, model, answered) ?? false);
     coming?.came(op);
-    // Too late for it: not into work that is going on. A run that begins in the moment after is the one it can meet.
-    if (model.length > 0 && !early) await chat?.waitForIdle(context);
+    // A late text goes where the pi CLI puts it (extensions/shared/late-context.ts): admitted now, placed by pi-durable
+    // at the chat's next boundary — behind the answer's tool results, never between a tool's call and its result — and at
+    // the run's final boundary if the run ends first. Nothing waits for the chat to be idle: that wait is what left an
+    // overview ready at 14:41:45 in the chat only at 14:42:08, under the whole answer (pier, 2027-01-01, #361).
     // A notes folder that is set and can't be opened: the person's to know, once, and never the model's.
     let tell = "";
     let gone = false;
@@ -481,6 +497,62 @@ export function contextExtension(app: App) {
     }, context);
     if (gone) asked.delete(String(id));
     if (say !== "" || tell !== "") app.told?.(id, say || tell);
+  };
+  /**
+   * The overview of a vault, kept ready: the same request the chat's first one waits 2 s for, asked again every KEEP_MS
+   * so that napkin's own cache beside the vault is fresh when a new chat opens. That cache is the whole of the memory here:
+   * the answer is thrown away, never held (a vault of 54,000 notes keeps a text of ~9 kB, and this process only spawns the
+   * tool). One keeper per vault per process, and it ends with its chat.
+   */
+  const Keep: Any = {
+    definition: {
+      name: app.name + ":keep",
+      version: 1,
+      initial: () => ({ phase: "keep" }),
+      phases: {
+        keep: async (task: Any, runtime: Any, context: Any) => {
+          const known = String(task.state.checkpoint.vault ?? "");
+          const chat = await app.chat?.(runtime.conversationId, context);
+          const vault = String(chat?.env?.cwd ?? "");
+          // Another folder, or no chat any more: this keeper is done. (A chat that moves is kept by its new self.)
+          const end = chat === undefined || (known !== "" && vault !== known);
+          if (!end && vault !== "") {
+            const got = await ask(
+              chat?.env,
+              app.command(),
+              { op: "message" },
+              OVERVIEW_S,
+              context,
+              app.elsewhere,
+            );
+            if (got.error !== undefined)
+              app.log(
+                "kept overview of chat " +
+                  String(runtime.conversationId) +
+                  ": " +
+                  got.error,
+              );
+          }
+          await runtime.commit(
+            () =>
+              end
+                ? { status: "terminal", outcome: { status: "completed", result: null } }
+                : {
+                    status: "sleeping",
+                    until: runtime.now() + KEEP_MS,
+                    checkpoint: { phase: "keep", vault },
+                  },
+            context,
+          );
+          if (end) keeping.delete(known === "" ? vault : known);
+        },
+      },
+      abort: (_task: Any, runtime: Any, context: Any) =>
+        runtime.commit(
+          () => ({ status: "terminal", outcome: { status: "aborted" } }),
+          context,
+        ),
+    },
   };
   const Bring: Any = {
     definition: {
@@ -602,6 +674,32 @@ export function contextExtension(app: App) {
     expectFirst(id).ready = done.catch(() => {});
     asked.add(key);
     await done;
+    // From here on this vault is kept warm, so the next chat of it waits for nothing.
+    keep(id, context).catch((error) =>
+      app.log("kept overview of chat " + key + ": " + String(error)),
+    );
+  };
+  /** Arms the keeper of this chat's vault, once per vault in this process. */
+  const keep = async (id: unknown, context: Any): Promise<void> => {
+    if (app.chat === undefined) return;
+    const chat = await app.chat(id, context);
+    const vault = String(chat?.env?.cwd ?? "");
+    if (vault === "" || keeping.has(vault)) return;
+    keeping.add(vault);
+    const done = app.commit(
+      async (tx: Any) =>
+        tx.createTask(
+          Keep,
+          {},
+          {
+            ownership: { kind: "conversation" },
+            conversationId: id,
+            background: true,
+          },
+        ),
+      context,
+    );
+    if (done === undefined) keeping.delete(vault);
   };
   /**
    * The same read from the entries, for a chat whose first request this process didn't see: taken along, not moved yet.
@@ -694,19 +792,15 @@ export function contextExtension(app: App) {
         .then(async ({ messages }) => {
           overview = messages?.[0];
           if (!late || overview === undefined) return;
-          await chat.conversation.waitForIdle(context);
           // The notes too can have changed since.
           const notes = await read();
           const content = news(building.get(key) ?? had, notes, overview);
           if (content === undefined) return;
+          // At the chat's next boundary, as in the CLI; never waiting for it to be idle (extensions/shared/late-context.ts).
           await chat.conversation.submit(
             {
               type: "write",
-              entry: {
-                kind: app.name + ":overview",
-                data: { op: "changes" },
-                model: [{ role: "user", content, timestamp: Date.now() }],
-              },
+              entry: lateEntry(app.name, { op: "changes" }, content),
             },
             context,
           );

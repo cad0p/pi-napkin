@@ -71,17 +71,43 @@ function unusable(error: unknown): { person?: string } {
   };
 }
 
+/**
+ * The vault one chat reads — and, in a shared room, ONLY the room's own.
+ *
+ * A chat of a shared room works in the room's folder, and the room's notes are the room's own. Napkin's rule is the
+ * folder a chat is inside, wherever that is: in a room that rule walks up out of the room and can land in a vault above
+ * it, which on a piercloud is the owner's — and a guest would then be read the owner's notes. So under the piercloud's
+ * shared base (PC_SHARED_BASE, where rooms live) the vault is the room's folder or below it, or there is none. Every
+ * other chat keeps napkin's rule untouched, an ordinary chat's vault being anywhere at all.
+ *
+ * (pc-tenant's zone file pc-napkin-context says the opposite for a folder with no vault — "A VAULT ABOVE THE CHAT IS THE
+ * CLI'S OWN ANSWER" — because a chat in ~/work should find the vault at ~. That stays true for an ordinary chat; this
+ * rule is only about a room, whose folder is the whole of what a guest may read.)
+ */
+const vaultOf = (cwd: string): string | undefined => {
+  const found = findVault(cwd).contentPath;
+  const base = process.env.PC_SHARED_BASE ?? "";
+  if (base === "") return found;
+  const at = path.resolve(cwd);
+  const room = path.resolve(base);
+  const under = (child: string, parent: string): boolean =>
+    child === parent || child.startsWith(parent + path.sep);
+  if (!under(at, room)) return found;
+  return under(path.resolve(found), at) ? found : undefined;
+};
+
 export async function answer(
   request: { op?: string; tool?: string; params?: unknown },
   cwd: string,
 ): Promise<Record<string, unknown>> {
   if (request.op === "notes") {
-    let vault: string;
+    let vault: string | undefined;
     try {
-      vault = findVault(cwd).contentPath;
+      vault = vaultOf(cwd);
     } catch {
       return { messages: [] };
     }
+    if (vault === undefined) return { messages: [] };
     const notes = readNotes(cwd, vault);
     const text = renderNotes(notes);
     return {
@@ -152,7 +178,7 @@ export async function answer(
   }
   if (request.op === "message") {
     try {
-      findVault(cwd);
+      if (vaultOf(cwd) === undefined) return { messages: [] };
     } catch (error) {
       return { messages: [], ...unusable(error) };
     }
