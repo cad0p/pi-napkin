@@ -654,7 +654,11 @@ export function distillExtension(app: App) {
     );
     // A join of both, so the run wakes the moment either is there: policy "any", never "allSettled" (which would need
     // the parked one too).
-    const due = await armDue(tx, runtime, runtime.now() + Math.max(1, one.leftMs));
+    const due = await armDue(
+      tx,
+      runtime,
+      runtime.now() + Math.max(1, one.leftMs),
+    );
     return {
       status: "waiting",
       on: [id, due.on],
