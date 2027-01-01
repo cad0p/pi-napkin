@@ -824,7 +824,8 @@ it("tells a rewound chat what has changed in the vault since what it still shows
   const said = await napkin.rewound(7, shown, {});
   expect(said).toContain("\ntwo\n");
   expect(said).not.toContain("apple");
-  // Told already: nothing more. The overview comes after the rewind, at the chat's next boundary — never into a run.
+  // Told already: nothing more. The overview comes after the rewind, at the chat's next boundary (or the end of the run
+  // that is going), and starts no run of its own.
   let built = () => {};
   slow = new Promise<void>((resolve) => {
     built = resolve;

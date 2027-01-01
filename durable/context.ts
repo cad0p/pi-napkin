@@ -7,8 +7,9 @@
 // THE OVERVIEW IS A MESSAGE, ONCE PER CHAT: in the system prompt it would change with the vault, and the provider would
 // read the whole chat again. A fork keeps the copy of its chat, if it has one.
 //
-// NOTHING OF THIS REACHES THE MODEL IN THE MIDDLE OF A TASK. A write into a chat at work is placed behind the next round of
-// tools, where it reads as the person's newest word, and a model has dropped its task for it. What the first request took
+// NOTHING OF THIS REACHES THE MODEL BETWEEN A TOOL CALL AND ITS RESULT. A write into a chat at work is placed at the
+// chat's next boundary — behind the round of tools that is going, where it reads as the person's newest word, and a
+// model has dropped its task for it — or at the run's final boundary when the run ends first. What the first request took
 // along stands in front of the person's first words in every request of that run; what comes later is placed at the
 // chat's next boundary — behind the round of tools that is going, never between a call and its result — or at the run's
 // final boundary when the run ends first, which is where the CLI places a late overview too.
