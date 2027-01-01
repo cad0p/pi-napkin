@@ -85,8 +85,14 @@ const OVERVIEW_WAIT_MS = 2000;
 /** So many chats' first messages are kept until the chat holds them in front of its first words. */
 const FIRST_KEPT = 500;
 /** How long a kept overview is looked at again. Napkin answers from its cache at once when the vault did not change in
- * between; a vault that did change is worth 0.3 s to look at, and a new chat then has it from its first request. */
+ * between; a vault that did change is rebuilt on this ask, which is 6 to 15 s of CPU on a vault of 64,000 files (pier,
+ * 2027-01-01: 14.8 s, 14.5 s, 8.5 s, 5.8 s from the entries of its own chats). Ten minutes is therefore long enough not
+ * to rebuild a big vault all day, and short enough that a chat opened after a change rarely waits for one. */
 const KEEP_MS = 10 * 60_000;
+/** A chat the keeper of a vault still works for: one that asked for something within this long. */
+const USED_MS = 60 * 60_000;
+/** When each chat last asked for its notes, the overview, or a tool: a keeper stops for a chat nobody uses. */
+const used = new Map<string, number>();
 /** The vaults this process keeps the overview of ready, one keeper each. */
 const keeping = new Set<string>();
 /** After so many entries of a chat's own, what its first request took along is in it, or never comes. */
@@ -363,6 +369,7 @@ export function contextExtension(app: App) {
   /** One of the two texts: asked for, written into the chat, and tried again when it fails. */
   const phase = (op: Op) => async (task: Any, runtime: Any, context: Any) => {
     const id = runtime.conversationId;
+    used.set(String(id), Date.now());
     let got: Record<string, Any> = {};
     let none = false;
     const { holds, answered } = await look(op, runtime, context);
@@ -520,7 +527,11 @@ export function contextExtension(app: App) {
           const chat = await app.chat?.(runtime.conversationId, context);
           const vault = String(chat?.env?.cwd ?? "");
           // Another folder, or no chat any more: this keeper is done. (A chat that moves is kept by its new self.)
-          const end = chat === undefined || (known !== "" && vault !== known);
+          const end =
+            chat === undefined ||
+            (known !== "" && vault !== known) ||
+            Date.now() - (used.get(String(runtime.conversationId)) ?? 0) >
+              USED_MS;
           if (!end && vault !== "") {
             const got = await ask(
               chat?.env,
@@ -912,6 +923,7 @@ export function contextExtension(app: App) {
         key: "napkin",
         async render(input: Any, context: Any): Promise<string | undefined> {
           const id = input.conversationId;
+          used.set(String(id), Date.now());
           void bring(id, context).catch((error) =>
             app.log("overview of chat " + String(id) + ": " + String(error)),
           );
