@@ -16,6 +16,50 @@ import {
   workingOn,
 } from "./distill";
 
+describe("what the owner's line in a chat reads", () => {
+  it("answers plain copies, not the draft's values that throw once its commit settled", async () => {
+    const ext: any = distillExtension({
+      name: "pc.distill",
+      template: "",
+      allow: [],
+      person: () => true,
+      chat: (id: unknown) => ({ name: "a chat", id: String(id) }),
+      log: () => {},
+    } as never);
+    // A draft as chord hands one out: its array and its entries belong to the commit's overlay, and reading one after
+    // the commit settled throws (measured in a Pi Roam sandbox on 0.3.290's bytes, cad0p/pi-napkin#371). The ask that
+    // carries this answer is encoded after its commit, so the answer is JSON and never the draft's own values.
+    let settled = false;
+    const one = {
+      days: ["2027-01-02"],
+      paths: ["notes/a.md"],
+      starts: [],
+      root: "/v",
+    };
+    const said = { at: 7, words: "Auto-distill is off for this chat." };
+    const draft = {
+      get recent() {
+        if (settled) throw new TypeError("Cannot use a settled overlay");
+        return [one];
+      },
+      get words() {
+        if (settled) throw new TypeError("Cannot use a settled overlay");
+        return [said];
+      },
+    };
+    const answer = await ext.kept({ doc: async () => draft }, { id: "7" });
+    settled = true;
+    // The draft is settled now: reading it again throws, as chord's overlay does. The answer is not the draft.
+    expect(() => draft.recent).toThrow(TypeError);
+    expect(answer.recent).toEqual([one]);
+    expect(answer.words).toEqual([said]);
+    expect(JSON.stringify(answer)).toBe(
+      JSON.stringify({ recent: [one], words: [said] }),
+    );
+    expect(JSON.parse(JSON.stringify(answer))).toEqual(answer);
+  });
+});
+
 describe("when a chat is distilled", () => {
   const min = 60_000;
   it("counts the quiet time from the start of the last request, where the prompt cache counts from", () => {

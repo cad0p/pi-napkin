@@ -117,13 +117,6 @@ function addressOf(root: string | undefined, path: string): string | undefined {
   return here && note ? docsUrl(here.url, note) : undefined;
 }
 
-/** A time as a person reads it on this device: "14:02". */
-function clock(at: number): string {
-  const when = new Date(at);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${pad(when.getHours())}:${pad(when.getMinutes())}`;
-}
-
 /** The notes of the save this line is about: the newest ones the chat's document keeps, else an older line's own. */
 function namesOf(
   entry: Saved,
@@ -160,12 +153,16 @@ type OwnProps = {
 
 /** The owner's line: what was saved, and where it stands. */
 function OwnLine({ entry, session, conversation }: OwnProps) {
+  const { t } = useMessages(messages);
   const side = useSessionSide();
   const hold = useHeld(DistillState, { session, conversation }, NO_MEMBERS);
   const reader: Reader | undefined =
     hold.kind === "ready" ? hold.held.can.read : undefined;
   const { overlap: ask } = useAction(reader);
   const [keptAnswer, setKeptAnswer] = useState<KeptAnswer>();
+  /** The ask is over and answered nothing: only then does a line say it can't be read. While it is still out, the line
+   *  waits, as it always did — a sentence at first paint would be a sentence that goes away by itself. */
+  const [unread, setUnread] = useState(false);
   const data: Saved = entry.data ?? {};
   const at = data.at;
   const names = namesOf(data, keptAnswer?.recent);
@@ -186,6 +183,7 @@ function OwnLine({ entry, session, conversation }: OwnProps) {
         }
         tries += 1;
         if (tries < 3) timer = setTimeout(once, 1_500 * tries);
+        else setUnread(true);
       });
     };
     once();
@@ -233,10 +231,16 @@ function OwnLine({ entry, session, conversation }: OwnProps) {
     return <p className={styles.line}>{data.said}</p>;
   if (data.said === true) {
     // A line that only says something: its words are the owner's, in the chat's document (they can name the vault).
+    // When this page can't read them it says so in one sentence: a line drawn as nothing is how a typed
+    // "/distill-auto-this-session off" looked like a command that did not run (2027-01-02, cad0p/pc-tenant#11833).
     const words = wordsOf(at, keptAnswer?.words);
-    return words === undefined ? null : <p className={styles.line}>{words}</p>;
+    if (words !== undefined) return <p className={styles.line}>{words}</p>;
+    return unread ? <p className={styles.line}>{t("saidUnreadable")}</p> : null;
   }
-  if (paths.length === 0) return null;
+  // A save whose names this page can't read is still a save — but only when the ask is over: an answer that holds no
+  // entry for this line (a save older than the fifty kept) says nothing here, as it always did.
+  if (paths.length === 0)
+    return unread ? <p className={styles.line}>{t("savedUnnamed")}</p> : null;
   const beganWith: readonly string[] = Array.isArray(starts)
     ? starts
     : Array.isArray(data.main)
@@ -352,7 +356,7 @@ function State({
       : said.failed === true
         ? t("stateFailed")
         : typeof said.at === "number"
-          ? t("stateSaved", clock(said.at))
+          ? t("stateSaved")
           : undefined;
   return line === undefined ? null : (
     <p className={styles.state} role="status">
