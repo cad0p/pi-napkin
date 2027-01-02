@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@cad0p/napkin':
-        specifier: 0.14.0-20261231.0
-        version: 0.14.0-20261231.0
+        specifier: 0.14.0-20270101.0
+        version: 0.14.0-20270101.0
       '@cad0p/pi-background-work':
         specifier: 0.0.2-20261224.0
         version: 0.0.2-20261224.0(@earendil-works/pi-coding-agent@1.9.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.0)(ws@8.21.1))
@@ -204,8 +204,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@cad0p/napkin@0.14.0-20261231.0':
-    resolution: {integrity: sha512-U9GmPLs3W919IcwwO/uQv+LwaUA9UKGLvqNSE00Zpw3yV2csBRcx0nDDttTAjYn65WwbcFUT+jZdTMGZOLuplg==}
+  '@cad0p/napkin@0.14.0-20270101.0':
+    resolution: {integrity: sha512-I9igLBjmxeJ7vA/RfnhTyhOfIfoSUKFHg8cfxi8Fh/FpVKuTIjqim+Zqxg+PE7Y7hhaqohmTTF3uAPwyv8OtSw==}
     engines: {node: '>=22.16'}
     hasBin: true
 
@@ -1604,7 +1604,7 @@ snapshots:
   '@biomejs/cli-win32-x64@2.5.4':
     optional: true
 
-  '@cad0p/napkin@0.14.0-20261231.0':
+  '@cad0p/napkin@0.14.0-20270101.0':
     dependencies:
       chalk: 5.6.2
       commander: 14.0.3
