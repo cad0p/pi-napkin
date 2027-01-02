@@ -10,6 +10,10 @@ function app(note: string, waits: Waits = "here") {
     github: undefined as string | undefined,
     asked: [] as { now: string; to: string }[],
     lines: [] as any[],
+    /** The names a save wrote, which the chat's line no longer carries (distill.ts, SavedNote). */
+    kept: [] as any[],
+    /** What a line said: the words live beside the chat, never in it (distill.ts, words). */
+    words: [] as { at: number; words: string }[],
     logs: [] as string[],
     landings: 0,
     offline: false,
@@ -53,6 +57,12 @@ function app(note: string, waits: Waits = "here") {
     },
     tell: async (_tx, _chat, _runtime, about, line) =>
       here.lines.push({ about, ...line }),
+    keep: async (_tx, _chat, names) => {
+      here.kept.push(names);
+    },
+    word: async (_tx, _chat, at, words) => {
+      here.words.push({ at, words });
+    },
     log: (message) => here.logs.push(message),
   });
   const tx = {
@@ -159,8 +169,15 @@ describe("after the owner's yes", () => {
     await it.run();
     expect(await it.yes(LATER)).toBe(false);
     expect(it.here).toMatchObject({ note: LATER, landings: 1 });
+    // The chat's line carries STATE ONLY (an entry reaches every browser that shows the chat); what was written, its
+    // commit and the repository's path are the owner's, in the chat's document.
     expect(it.here.lines).toMatchObject([
-      { about: "saved", starts: ["NAPKIN.md"], sha: "1" },
+      { about: "saved", at: expect.any(Number) },
+    ]);
+    expect(it.here.lines[0].paths).toBeUndefined();
+    expect(it.here.lines[0].root).toBeUndefined();
+    expect(it.here.kept).toMatchObject([
+      { paths: ["NAPKIN.md"], starts: ["NAPKIN.md"], sha: "1" },
     ]);
   });
 
@@ -196,7 +213,9 @@ describe("after the owner's yes", () => {
       write(it, now);
       await it.run();
       expect(it.here.note).toBe(now);
-      expect(it.here.lines[0].said).toContain("asked again");
+      // The line in the chat is state only; its words are the owner's, beside it.
+      expect(it.here.lines[0].said).toBe(true);
+      expect(it.here.words[0].words).toContain("asked again");
       expect(it.here.asked).toEqual([
         { now, to: now.replace("by card", "in cash") },
       ]);
@@ -208,7 +227,8 @@ describe("after the owner's yes", () => {
     await it.yes(LATER);
     it.here.note = NOTE.replace("at 9", "at 8");
     await it.run();
-    expect(it.here.lines[0].said).toContain("Nothing is left");
+    expect(it.here.lines[0].said).toBe(true);
+    expect(it.here.words[0].words).toContain("Nothing is left");
     expect(it.here.asked).toEqual([]);
   });
 });

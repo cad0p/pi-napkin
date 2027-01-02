@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { mainNoteDoor } from "./asks.ts";
 import { beganBy } from "./began.ts";
-import { DistillControl, NotesKind } from "./contract.ts";
+import { DistillControl, DistillState, NotesKind } from "./contract.ts";
 import { distill } from "./distill.js";
 import { distillPlugin, PATCHED } from "./plugin.ts";
 import { typed } from "./typed.ts";
@@ -40,6 +40,17 @@ const NOT_THE_NOTES =
 /** The same in a chat the owner can press it in, because it is in a place of theirs. */
 const NOT_BEGUN =
   "The owner didn't begin this chat, or that can't be read just now, so nothing was saved.";
+
+/** The run's own task (durable/distill.ts: app.name + ":distill"), the one a save is made by. */
+const DISTILL_TASK = "pc.distill:distill";
+/** The line a run leaves in the chat when it saved, or when it couldn't (durable/distill.ts, `tell`). */
+const DISTILL_SAVED = "pc.distill:saved";
+/** How many entries back the newest state line is looked for: a chat writes many entries between two saves, and a run
+ *  that saves nothing writes a line of its own. */
+const LAST_PAGE = 200;
+/** A task the scheduler has awake: what it can be doing now. One that sleeps waits for the chat to be quiet or for its
+ *  next try, which is not a save under way. */
+const AWAKE = new Set(["running", "pending", "waiting", "completing"]);
 
 /** The extension's own shape, as much of it as the gate below reads: hooks whose handlers schedule tasks. */
 type Hooked = {
@@ -151,6 +162,8 @@ export default defineFacet((host, worker) => {
         ) => Promise<boolean>
       >
     | undefined;
+  /** The names of a chat's last saves and the words of its last failure (durable/distill.ts, `kept`). */
+  let byKept: ((tx: unknown, chat: unknown) => Promise<unknown>) | undefined;
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
     const settings = self.registry(SessionSettings);
@@ -201,6 +214,7 @@ export default defineFacet((host, worker) => {
       log: (message: string) => console.log("pc.distill: " + message),
     });
     byHand = extension.byHand;
+    byKept = (extension as { kept?: typeof byKept }).kept;
     // Asked for from outside a run: the store may still be opening then, and the caller comes again.
     const store = () => {
       const open = harness.value?.durable;
@@ -254,5 +268,98 @@ export default defineFacet((host, worker) => {
       };
     },
     { admit: admitBySessionAccess(DistillControl) },
+  );
+  // WHAT ANYBODY WHO MAY READ THE CHAT IS TOLD OF ITS NOTES: that a save runs now, when the last one saved, or that it
+  // couldn't — STATE ONLY. A guest of a shared chat reads the chat, and the notes a save would name stand in the owner's
+  // vault, so no name, path or link is answered to anybody but the owner (`saved`, gated on this side through the notes
+  // thing: the same question the press asks). The state itself is the page's line under the message box (web.tsx).
+  host.serve(
+    DistillState,
+    ({ conversation }, principal, _admitted, self) => {
+      const harness = self.registry(SessionHarness);
+      const worked = self.registry(WorkerRuntime);
+      /** The session's own store, asked at the call that needs it: a chat that is still starting has none yet. */
+      const store = () => {
+        const open = harness.value;
+        if (open === undefined || open.durable === undefined)
+          throw new Error("The chat is still starting. Try again in a moment.");
+        return open.durable;
+      };
+      const chatOf = async (ctx: any) => {
+        const chat = await store().conversation(
+          conversationId(conversation),
+          ctx,
+        );
+        if (chat === undefined) throw new Error("This chat is gone.");
+        return chat;
+      };
+      return {
+        said: async (_args: unknown, ctx: any) => {
+          const chat = await chatOf(ctx);
+          const durable = store();
+          // A run of its own, awake, in THIS conversation: another chat's save is not this chat's news.
+          const runs = (await durable.inspect(ctx)).tasks.some(
+            (one: any) =>
+              one.record.kind === DISTILL_TASK &&
+              one.record.conversationId === chat.id &&
+              AWAKE.has(one.state.kind),
+          );
+          // The newest STATE line of a save: one that carries when it was. A run's own sentence ("Distill already
+          // running.") and an approved change of NAPKIN.md say nothing of a save's time and are passed over.
+          const last = await durable.commit(async (tx: any) => {
+            const page = await tx.scanEntries(
+              { conversationId: chat.id, order: "descending" },
+              LAST_PAGE,
+            );
+            return (
+              page.items.find(
+                (one: any) =>
+                  one?.kind === DISTILL_SAVED &&
+                  typeof one?.data?.at === "number" &&
+                  // A line that only says something ("Distill already running.", a note that moved) carries `said`: it
+                  // is no save of its own to time.
+                  one?.data?.said === undefined,
+              ) ?? undefined
+            );
+          }, ctx);
+          const data = (last?.data ?? {}) as Record<string, unknown>;
+          return {
+            runs,
+            ...(typeof data.at === "number" ? { at: data.at } : {}),
+            ...(data.failed === true || typeof data.failed === "string"
+              ? { failed: true }
+              : {}),
+          };
+        },
+        saved: async (_args: unknown, ctx: any) => {
+          // THE NAMES ARE THE OWNER'S, and the question is about the PERSON who asks, not about the chat: `inPress` asks
+          // as the chat's own worker (whose `mayUse` is always yes), so it would answer a guest who reads the chat as well
+          // as the owner. Asked of the notes thing, Pi Roam's own answer to "is this person the owner of this Pi Roam".
+          const who =
+            principal.kind === "person" ? String(principal.person) : "";
+          if (byKept === undefined || who === "")
+            return { recent: [] as never[] };
+          const asking = inPress(worked.value.host, ctx);
+          // A throw is an ERROR on purpose: the owner isn't told yet (a chat still starting has no notes thing in hand),
+          // and the page asks again rather than keeping an empty answer for good. Only a real "not the owner" is empty.
+          if ((await isOwner(who, asking)) !== true)
+            return { recent: [] as never[] };
+          const chat = await chatOf(ctx);
+          const kept = await store().commit(
+            (tx: any) => byKept?.(tx, chat) ?? { recent: [], words: undefined },
+            ctx,
+          );
+          const answer = (kept ?? {}) as {
+            recent?: unknown[];
+            words?: { at: number; words: string }[];
+          };
+          return {
+            recent: (answer.recent ?? []) as never[],
+            ...(answer.words === undefined ? {} : { words: answer.words }),
+          };
+        },
+      };
+    },
+    { admit: admitBySessionAccess(DistillState) },
   );
 });

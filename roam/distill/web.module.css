@@ -1,3 +1,10 @@
+/* The state of the chat's notes, under the message box: one quiet line, as the owner's own line under an answer. */
+.state {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-secondary);
+}
 .line {
   margin: 0;
   overflow-wrap: anywhere;

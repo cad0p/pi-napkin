@@ -110,6 +110,24 @@ export type App = {
   log(message: string): void;
 };
 
+/**
+ * The names one save wrote into the owner's vault, and where they landed. THE OWNER'S, and never in the chat's entries: a
+ * chat can be shared with somebody who reads it and is not the owner, and what travels in an entry's data reaches every
+ * browser that shows the chat. The entries carry the state of a save (when, and whether it failed); these are answered to
+ * the owner alone, from the chat's own document (roam/distill/worker.ts).
+ */
+export type SavedNote = {
+  at: number;
+  paths: string[];
+  days?: string[];
+  starts?: string[];
+  sha?: string;
+  root?: string;
+};
+
+/** How many saves' names a chat keeps: the owner's page shows the one its line is about, and the older lines after it. */
+const SAVED_KEPT = 50;
+
 /** What a chat remembers of its notes. A chat a person forks takes it along: what was saved is saved. */
 type Kept = {
   through: number;
@@ -138,7 +156,18 @@ type Kept = {
    * to is worth a run of its own, though nobody said anything new.
    */
   cut?: number;
+  /** The names of the last few saves, newest last: the owner's line reads them here, never from the chat's entries. */
+  recent?: SavedNote[];
+  /**
+   * The words of the last few lines, which the chat's own lines do not carry: a landing step's sentence can hold the
+   * vault's folder and the note's path, and the chat's entries reach every browser that shows it. The owner's line reads
+   * them from here, by the instant its own line carries.
+   */
+  words?: { at: number; words: string }[];
 };
+
+/** How many lines' words a chat keeps: the owner reads them by the instant the line in the chat carries. */
+const WORDS_KEPT = 20;
 
 /**
  * One run: its fork (none yet: ""), the entry it reads up to, the person's newest message in it, and how much of the
@@ -771,6 +800,23 @@ export function distillExtension(app: App) {
       requestId: "pc-notes:" + String(runtime.taskId) + ":" + key,
     });
 
+  /** The names a save wrote, into the chat's own document: a line in the chat carries state only (SavedNote). */
+  const keepNames = async (
+    tx: Any,
+    chat: Any,
+    names: SavedNote,
+  ): Promise<void> => {
+    const doc = await tx.doc(KeptDoc, chat.id);
+    doc.recent = [...(doc.recent ?? []), names].slice(-SAVED_KEPT);
+  };
+  /** What a line said, into the document: its words can name the vault's folder or a note, and an entry reaches every
+   *  browser that shows the chat. The owner's line reads them back by the instant it carries. */
+  const keepWords = (doc: Any, at: number, words: string): void => {
+    doc.words = [
+      ...(doc.words ?? []),
+      { at, words: String(words).slice(0, 400) },
+    ].slice(-WORDS_KEPT);
+  };
   const main =
     app.asks === undefined
       ? undefined
@@ -779,6 +825,13 @@ export function distillExtension(app: App) {
           asks: app.asks,
           log: (message) => app.log(message),
           tell,
+          // An approved change of NAPKIN.md is a save like any other: its line says so, its note and path stay in the
+          // chat's document (SavedNote).
+          keep: (tx: Any, chat: Any, names: Any) => keepNames(tx, chat, names),
+          // The same for what a line said: the words can name a note, so they stay in the chat's document.
+          word: async (tx: Any, chat: Any, at: number, words: string) => {
+            keepWords(await tx.doc(KeptDoc, chat.id), at, words);
+          },
           read: async (env, file, context) => {
             const got = await run(
               env,
@@ -841,10 +894,19 @@ export function distillExtension(app: App) {
       : undefined;
     await runtime.commit(async (tx: Any) => {
       // The line first: a submission cannot follow a table written in the same commit.
-      if (chat !== undefined)
+      if (chat !== undefined) {
+        const at = Date.now();
+        // State in the chat, the words in its document: the same shape every other line of this plugin has.
         await tell(tx, chat, runtime, keyOf(ENDED_WORDS), {
-          failed: ENDED_WORDS,
+          at,
+          failed: true,
         });
+        keepWords(
+          await tx.doc(KeptDoc, runtime.conversationId),
+          at,
+          ENDED_WORDS,
+        );
+      }
       return { status: "terminal", outcome: { status: "aborted" } };
     }, context);
     if (chat !== undefined)
@@ -1006,17 +1068,23 @@ export function distillExtension(app: App) {
           const chat = await runtime.conversation(id, context);
           app.log("notes: chat " + String(id) + " not saved: " + words);
           let line: Any;
+          let worded: Any;
           await runtime.commit(async (tx: Any) => {
             const kept1 = await tx.doc(KeptDoc, id);
             // Once per refusal, not once per try: the same words twice would be a pile.
             if (kept1.failed !== words) {
-              line = { failed: words, again: true };
+              const at = Date.now();
+              // The line says it failed, the document keeps why (the words name the vault and the note).
+              line = { at, failed: true, again: true };
               await tell(tx, chat, runtime, keyOf(words), line);
               kept1.failed = words;
+              keepWords(kept1, at, words);
+              // What an app that keeps a line of its own says (bb): it is not in the chat, so it may carry the words.
+              worded = { at, failed: words, again: true };
             }
             return undefined;
           }, context);
-          if (line !== undefined) app.told?.(id, line);
+          if (worded !== undefined) app.told?.(id, worded);
           // The try is the vault interval, and this task keeps it: the line says "tried again by
           // itself", so the task sleeps until then rather than ending and hoping for a later run.
           return sleep(now + wait.latestMs);
@@ -1545,13 +1613,23 @@ export function distillExtension(app: App) {
               failed: say,
             });
           if (late === 0 && kept?.failed !== say) {
-            line = { failed: say, again: true };
+            const at = Date.now();
+            line = { at, failed: true, again: true };
             await tell(tx, chat, runtime, keyOf(say), line);
-            (await tx.doc(KeptDoc, id)).failed = say;
+            const doc = await tx.doc(KeptDoc, id);
+            doc.failed = say;
+            keepWords(doc, at, say);
           }
           return again({ tries: 0, late: late + 1 }, lateMs(late));
         }, context);
-        if (line !== undefined) app.told?.(id, line);
+        // The chat's line carries the state; an app's own line (bb) may carry the words.
+        if (line !== undefined)
+          app.told?.(
+            id,
+            typeof line.failed === "string"
+              ? line
+              : { ...line, failed: line.failed === true ? say : line.failed },
+          );
       },
       end: async (task: Any, runtime: Any, context: Any) => {
         const { fork, at, heard, startedAt, miss, saved, keep, failed, vault } =
@@ -1589,13 +1667,37 @@ export function distillExtension(app: App) {
           context,
         );
         const cut = keep ? await cutAt(runtime, at, context) : 0;
+        // When a line is written, the same instant goes into it and into the names kept beside it.
+        const now = runtime.now();
+        // The owner's names, kept in the chat's document and never in its entries (SavedNote).
+        const names: SavedNote | undefined =
+          saved === null || saved === undefined
+            ? undefined
+            : {
+                at: now,
+                paths: saved.paths ?? [],
+                ...(saved.days === undefined ? {} : { days: saved.days }),
+                ...(saved.starts === undefined ? {} : { starts: saved.starts }),
+                ...(saved.sha === undefined ? {} : { sha: saved.sha }),
+                ...(saved.root === undefined ? {} : { root: saved.root }),
+              };
+        // STATE ONLY: whether it saved, when, and why it didn't. What was written is the owner's (SavedNote): a chat can be
+        // shared with somebody who reads it, and an entry's data reaches every browser that shows the chat.
         const line =
           saved !== null
-            ? { ...saved, fork, spent }
+            ? { at: now, fork, spent }
             : failed !== undefined &&
                 (task.input?.now === true || failed !== before?.failed)
-              ? { failed, fork }
+              ? { at: now, failed: true, fork }
               : undefined;
+        // What an app that keeps a line of its own says (bb, which draws no entry of a plugin): it is not in the chat, so
+        // it may name the notes, and a failure carries its reason there instead of the state the chat's own line has.
+        const worded =
+          names !== undefined
+            ? { ...names, fork, spent }
+            : line !== undefined && "failed" in line
+              ? { ...line, failed }
+              : line;
         await runtime.commit(async (tx: Any) => {
           // The line first: a submission can't be made after a table was written in the same commit.
           if (line !== undefined)
@@ -1619,10 +1721,16 @@ export function distillExtension(app: App) {
             if (cut > 0) kept.cut = cut;
             else delete kept.cut;
           }
+          // The owner's names, beside the state line and not in it (SAVED_KEPT lines back at most).
+          if (names !== undefined)
+            kept.recent = [...(kept.recent ?? []), names].slice(-SAVED_KEPT);
           if (saved !== null && saved.sha !== "")
             kept.landed = { commit: saved.sha, through: at };
           if (failed !== undefined) {
             kept.failed = failed;
+            // Why it didn't save, beside the owner's line at the same instant: the chat's entry carries only that it
+            // failed (words), and the owner's line reads the reason back from the chat's own document.
+            if (line !== undefined) keepWords(kept, now, failed);
             kept.failures = {
               count: (kept.failures?.count ?? 0) + 1,
               heard: Math.max(heard, kept.failures?.heard ?? 0),
@@ -1664,7 +1772,7 @@ export function distillExtension(app: App) {
             );
           return DONE;
         }, context);
-        if (line !== undefined) app.told?.(id, line);
+        if (worded !== undefined) app.told?.(id, worded);
       },
     },
     abort: endRun,
@@ -1758,11 +1866,21 @@ export function distillExtension(app: App) {
       : "the agent that writes them stopped: " + text;
 
   /** A line in the chat that no agent reads. */
-  const say = (tx: Any, chat: Any, said: string) =>
-    chat?.admit(tx, {
+  /** A line in the chat that no agent reads: that something was said, and the words in the chat's own document (they can
+   *  name the vault's folder or a note, and an entry reaches every browser that shows the chat). */
+  const say = async (
+    tx: Any,
+    chat: Any,
+    said: string,
+    at = Date.now(),
+  ): Promise<void> => {
+    if (chat === undefined) return;
+    await chat.admit(tx, {
       type: "write",
-      entry: { kind: app.name + ":saved", data: { said } },
+      entry: { kind: app.name + ":saved", data: { at, said: true } },
     });
+    keepWords(await tx.doc(KeptDoc, chat.id), at, said);
+  };
   const start = (tx: Any, id: unknown, input: object) =>
     tx.createTask(
       Distill,
@@ -1983,6 +2101,26 @@ export function distillExtension(app: App) {
   return {
     name: app.name + ":distill",
     byHand,
+    /**
+     * The names of the last few saves in a chat, newest last, in a commit of the host's, for the OWNER's line. They are
+     * not in the chat's entries (SavedNote): whoever asks this of a chat whose notes aren't the caller's is answered
+     * nothing, which is the caller's own gate (roam/distill/worker.ts) rather than this one's.
+     */
+    kept: async (
+      tx: Any,
+      chat: Any,
+    ): Promise<{
+      recent: SavedNote[];
+      words?: { at: number; words: string }[];
+    }> => {
+      const doc = await tx.doc(KeptDoc, chat.id);
+      return {
+        recent: doc.recent ?? [],
+        ...(doc.words === undefined ? {} : { words: doc.words }),
+      };
+    },
+    /** The names a save wrote, into the chat's own document: a line in the chat carries state only (SavedNote). */
+    keep: keepNames,
     tasks: [
       Distill,
       Arm,
