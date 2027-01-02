@@ -1690,8 +1690,14 @@ export function distillExtension(app: App) {
                 (task.input?.now === true || failed !== before?.failed)
               ? { at: now, failed: true, fork }
               : undefined;
-        // What an app that keeps a line of its own says (bb): it is not in the chat, so it may name the notes.
-        const worded = names === undefined ? line : { ...names, fork, spent };
+        // What an app that keeps a line of its own says (bb, which draws no entry of a plugin): it is not in the chat, so
+        // it may name the notes, and a failure carries its reason there instead of the state the chat's own line has.
+        const worded =
+          names !== undefined
+            ? { ...names, fork, spent }
+            : line !== undefined && "failed" in line
+              ? { ...line, failed }
+              : line;
         await runtime.commit(async (tx: Any) => {
           // The line first: a submission can't be made after a table was written in the same commit.
           if (line !== undefined)
@@ -1722,10 +1728,9 @@ export function distillExtension(app: App) {
             kept.landed = { commit: saved.sha, through: at };
           if (failed !== undefined) {
             kept.failed = failed;
-            kept.failure =
-              line === undefined
-                ? kept.failure
-                : { at: now, words: String(failed).slice(0, 400) };
+            // Why it didn't save, beside the owner's line at the same instant: the chat's entry carries only that it
+            // failed (words), and the owner's line reads the reason back from the chat's own document.
+            if (line !== undefined) keepWords(kept, now, failed);
             kept.failures = {
               count: (kept.failures?.count ?? 0) + 1,
               heard: Math.max(heard, kept.failures?.heard ?? 0),
