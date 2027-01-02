@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file.
 - A notes job ends at its own limit, not when its copy feels like it (closes #358)
 - A notes job a harness ends says its line and ends (closes #360)
 
+### 🧪 Testing
+
+- The trust fixtures commit on a machine that signs, and an overview skip names the child's reason (closes #364)
+
 ### ⚙️ Miscellaneous Tasks
 
 - A new build starts pi-config's own-packages run (closes #324)
