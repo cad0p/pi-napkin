@@ -65,6 +65,15 @@ describe("a vault that came with the folder", () => {
     delete process.env.NAPKIN_DISTILL_NO_RECURSE;
     delete process.env.NAPKIN_DISTILL_AUTO;
     process.env.NAPKIN_DISTILL_PI_BIN = "true";
+    // Every git call here (the seed commit below, and the ones the extension
+    // makes on this clone) must not try to sign: a box whose ~/.gitconfig sets
+    // commit.gpgsign=true keeps the key settings that make it work in
+    // ~/.config/git/config, and the XDG_CONFIG_HOME above hides that file, so
+    // signing fails and the commit never lands. auto-setup.test.ts turns it off
+    // for the same reason.
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "commit.gpgsign";
+    process.env.GIT_CONFIG_VALUE_0 = "false";
     napkinOnPath = withNapkinOnPath();
     vaultAt(clone, {
       vault: { root: ".." },
@@ -75,6 +84,14 @@ describe("a vault that came with the folder", () => {
     git(clone, "config", "user.email", "t@example.invalid");
     git(clone, "add", "-A");
     git(clone, "commit", "-qm", "theirs");
+    // Everything below stands on this one commit. A seed that silently failed
+    // used to surface far away, as `git log` giving "" in the last line of a
+    // test that is about trust.
+    const seed = git(clone, "log", "--format=%s");
+    if (seed !== "theirs")
+      throw new Error(
+        `fixture: the seed commit did not land (git log gave ${JSON.stringify(seed)})`,
+      );
   });
 
   afterEach(() => {

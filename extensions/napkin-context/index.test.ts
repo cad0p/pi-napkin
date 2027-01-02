@@ -837,7 +837,11 @@ describe("vault overview (session context)", () => {
     function writeFixtureChild(name: string, body: string): string {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-ctx-child-"));
       const p = path.join(dir, name);
-      fs.writeFileSync(p, body);
+      // The real child builds only after the parent's { cwd } arrives
+      // (overview-child.mjs); a fixture that posts before reading its input
+      // can answer while the parent is still sending, and the parent then
+      // reads an EPIPE off its own channel instead of the answer.
+      fs.writeFileSync(p, `process.once("message", () => {\n${body}});\n`);
       return p;
     }
 
