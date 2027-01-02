@@ -87,14 +87,14 @@ export const DistillState = distillPlugin.remote("state", {
       }),
     ),
     /**
-     * The names of the last few saves, newest last, and the words of the last failure, so the owner's own line can say
-     * them. Empty for anybody else: the worker asks Pi Roam whether the caller is the owner, and answers nobody but him.
+     * The names of the last few saves, newest last, and what the recent lines said, so the owner's own line can say them.
+     * Empty for anybody else: the worker asks Pi Roam whether the caller is the owner, and answers nobody but him.
      */
     saved: method(
       obj({}),
       obj({
         recent: arr(SavedNote),
-        failure: opt(obj({ at: int(), words: str({ max: 400 }) })),
+        words: opt(arr(obj({ at: int(), words: str({ max: 400 }) }))),
       }),
     ),
   },

@@ -63,8 +63,8 @@ type Saved = {
   readonly root?: string;
   /** `true` when it failed (the words are the owner's, in the chat's document); a string in lines written before that. */
   readonly failed?: string | boolean;
-  /** What a person's own command came to, in words. */
-  readonly said?: string;
+  /** `true` when the line only says something (the words are the owner's, in the chat's document); a string before that. */
+  readonly said?: string | boolean;
   /** Whether it is tried again by itself. */
   readonly again?: boolean;
 };
@@ -89,8 +89,8 @@ type Said = {
 /** What the worker answers the owner: the names of the last saves, and the words of the last failure. */
 type KeptAnswer = {
   readonly recent?: readonly SavedNote[] | undefined;
-  readonly failure?:
-    | { readonly at: number; readonly words: string }
+  readonly words?:
+    | readonly { readonly at: number; readonly words: string }[]
     | undefined;
 };
 
@@ -131,6 +131,15 @@ function namesOf(
 ): SavedNote | undefined {
   if (typeof entry.at !== "number") return undefined;
   return recent?.find((one) => one.at === entry.at);
+}
+
+/** What the line at `at` said: the words the chat's document keeps for it, if any (they are the owner's). */
+function wordsOf(
+  at: number | undefined,
+  words: KeptAnswer["words"],
+): string | undefined {
+  if (at === undefined) return undefined;
+  return words?.find((one) => one.at === at)?.words;
 }
 
 function Line(props: EntryRendererProps<Saved>) {
@@ -210,9 +219,7 @@ function OwnLine({ entry, session, conversation }: OwnProps) {
     const words =
       typeof data.failed === "string"
         ? data.failed
-        : at !== undefined && keptAnswer?.failure?.at === at
-          ? keptAnswer.failure.words
-          : undefined;
+        : wordsOf(at, keptAnswer?.words);
     return (
       <p className={styles.line}>
         {words === undefined
@@ -224,6 +231,11 @@ function OwnLine({ entry, session, conversation }: OwnProps) {
   }
   if (typeof data.said === "string")
     return <p className={styles.line}>{data.said}</p>;
+  if (data.said === true) {
+    // A line that only says something: its words are the owner's, in the chat's document (they can name the vault).
+    const words = wordsOf(at, keptAnswer?.words);
+    return words === undefined ? null : <p className={styles.line}>{words}</p>;
+  }
   if (paths.length === 0) return null;
   const beganWith: readonly string[] = Array.isArray(starts)
     ? starts

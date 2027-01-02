@@ -315,7 +315,10 @@ export default defineFacet((host, worker) => {
               page.items.find(
                 (one: any) =>
                   one?.kind === DISTILL_SAVED &&
-                  typeof one?.data?.at === "number",
+                  typeof one?.data?.at === "number" &&
+                  // A line that only says something ("Distill already running.", a note that moved) carries `said`: it
+                  // is no save of its own to time.
+                  one?.data?.said === undefined,
               ) ?? undefined
             );
           }, ctx);
@@ -337,30 +340,22 @@ export default defineFacet((host, worker) => {
           if (byKept === undefined || who === "")
             return { recent: [] as never[] };
           const asking = inPress(worked.value.host, ctx);
-          let theirs = false;
-          try {
-            theirs = (await isOwner(who, asking)) === true;
-          } catch (error) {
-            console.log(
-              "pc.distill: the owner can't be asked for: " + String(error),
-            );
-          }
-          if (!theirs) return { recent: [] as never[] };
+          // A throw is an ERROR on purpose: the owner isn't told yet (a chat still starting has no notes thing in hand),
+          // and the page asks again rather than keeping an empty answer for good. Only a real "not the owner" is empty.
+          if ((await isOwner(who, asking)) !== true)
+            return { recent: [] as never[] };
           const chat = await chatOf(ctx);
           const kept = await store().commit(
-            (tx: any) =>
-              byKept?.(tx, chat) ?? { recent: [], failure: undefined },
+            (tx: any) => byKept?.(tx, chat) ?? { recent: [], words: undefined },
             ctx,
           );
           const answer = (kept ?? {}) as {
             recent?: unknown[];
-            failure?: { at: number; words: string };
+            words?: { at: number; words: string }[];
           };
           return {
             recent: (answer.recent ?? []) as never[],
-            ...(answer.failure === undefined
-              ? {}
-              : { failure: answer.failure }),
+            ...(answer.words === undefined ? {} : { words: answer.words }),
           };
         },
       };

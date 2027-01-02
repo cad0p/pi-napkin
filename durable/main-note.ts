@@ -71,6 +71,8 @@ type Host = {
     about: string,
     line: Any,
   ): Promise<unknown>;
+  /** What a line said, into the chat's own document: the line in the chat carries state only (distill.ts, words). */
+  word?(tx: Any, chat: Any, at: number, words: string): Promise<unknown>;
   /** The names a save wrote, into the chat's own document: the line in the chat carries state only (distill.ts, SavedNote). */
   keep?(
     tx: Any,
@@ -247,14 +249,17 @@ export function mainNoteTasks(host: Host) {
           // Written by somebody meanwhile: what the owner approved was a change of another text.
           const left = moved({ now, text }, is);
           await runtime.commit(async (tx: Any) => {
-            await host.tell(tx, chat, runtime, "moved", {
-              said:
-                MAIN_NOTE +
-                " was written by somebody else after your yes, so nothing was written over it. " +
-                (left === undefined
-                  ? "Nothing is left of the change."
-                  : "What is left of the change is asked again."),
-            });
+            // STATE IN THE CHAT, THE WORDS IN ITS DOCUMENT: the sentence names the note, and an entry reaches every
+            // browser that shows the chat.
+            const at = Date.now();
+            const words =
+              MAIN_NOTE +
+              " was written by somebody else after your yes, so nothing was written over it. " +
+              (left === undefined
+                ? "Nothing is left of the change."
+                : "What is left of the change is asked again.");
+            await host.tell(tx, chat, runtime, "moved", { at, said: true });
+            await host.word?.(tx, chat, at, words);
             if (left !== undefined)
               await propose(tx, id, { vault, run, was: is, to: left.text });
             return DONE;
