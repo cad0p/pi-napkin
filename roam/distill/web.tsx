@@ -39,9 +39,9 @@ import {
 import { ChangesPaneToken } from "@earendil-works/pi-roam/v1/web/vcs";
 import { useEffect, useState } from "react";
 import { distillCommands } from "./commands.tsx";
+import { DistillState } from "./contract.ts";
 // Laid beside this file by scripts/build-durable.mjs, from roam/docs-address.ts.
 import { docsNote, docsPlaces, docsUrl, PLACES } from "./docs-address.ts";
-import { DistillState } from "./contract.ts";
 import { distillPlugin, messages, PATCHED } from "./plugin.ts";
 import { readable } from "./readable.ts";
 import styles from "./web.module.css";

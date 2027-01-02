@@ -162,7 +162,9 @@ export default defineFacet((host, worker) => {
       >
     | undefined;
   /** The names of a chat's last saves, asked in a commit of the host's (durable/distill.ts, `recent`). */
-  let byRecent: ((tx: unknown, chat: unknown) => Promise<unknown[]>) | undefined;
+  let byRecent:
+    | ((tx: unknown, chat: unknown) => Promise<unknown[]>)
+    | undefined;
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
     const settings = self.registry(SessionSettings);
