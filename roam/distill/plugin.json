@@ -4,8 +4,5 @@
   "version": "0.7.3",
   "title": "Distill",
   "description": "Saves what is worth keeping from a chat into your notes. It asks before the first time.",
-  "requires": [
-    "pi.sessions",
-    "pi.harness"
-  ]
+  "requires": ["pi.sessions", "pi.harness"]
 }
