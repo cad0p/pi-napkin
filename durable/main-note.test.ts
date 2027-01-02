@@ -12,6 +12,8 @@ function app(note: string, waits: Waits = "here") {
     lines: [] as any[],
     /** The names a save wrote, which the chat's line no longer carries (distill.ts, SavedNote). */
     kept: [] as any[],
+    /** What a line said: the words live beside the chat, never in it (distill.ts, words). */
+    words: [] as { at: number; words: string }[],
     logs: [] as string[],
     landings: 0,
     offline: false,
@@ -57,6 +59,9 @@ function app(note: string, waits: Waits = "here") {
       here.lines.push({ about, ...line }),
     keep: async (_tx, _chat, names) => {
       here.kept.push(names);
+    },
+    word: async (_tx, _chat, at, words) => {
+      here.words.push({ at, words });
     },
     log: (message) => here.logs.push(message),
   });
@@ -208,7 +213,9 @@ describe("after the owner's yes", () => {
       write(it, now);
       await it.run();
       expect(it.here.note).toBe(now);
-      expect(it.here.lines[0].said).toContain("asked again");
+      // The line in the chat is state only; its words are the owner's, beside it.
+      expect(it.here.lines[0].said).toBe(true);
+      expect(it.here.words[0].words).toContain("asked again");
       expect(it.here.asked).toEqual([
         { now, to: now.replace("by card", "in cash") },
       ]);
@@ -220,7 +227,8 @@ describe("after the owner's yes", () => {
     await it.yes(LATER);
     it.here.note = NOTE.replace("at 9", "at 8");
     await it.run();
-    expect(it.here.lines[0].said).toContain("Nothing is left");
+    expect(it.here.lines[0].said).toBe(true);
+    expect(it.here.words[0].words).toContain("Nothing is left");
     expect(it.here.asked).toEqual([]);
   });
 });
