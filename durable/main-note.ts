@@ -71,6 +71,18 @@ type Host = {
     about: string,
     line: Any,
   ): Promise<unknown>;
+  /** The names a save wrote, into the chat's own document: the line in the chat carries state only (distill.ts, SavedNote). */
+  keep?(
+    tx: Any,
+    chat: Any,
+    names: {
+      at: number;
+      paths: string[];
+      starts?: string[];
+      sha?: string;
+      root?: string;
+    },
+  ): Promise<unknown>;
   log(message: string): void;
 };
 
@@ -194,13 +206,17 @@ export function mainNoteTasks(host: Host) {
             host.land(env, vault, id, what, context);
           const saved = (got: { readonly [field: string]: string }) =>
             runtime.commit(async (tx: Any) => {
-              await host.tell(tx, chat, runtime, "saved", {
+              // STATE ONLY IN THE CHAT: the change is a save like any other, and its note and the repository's path are the
+              // owner's, kept in the chat's document where only the owner's own line reads them.
+              const at = Date.now();
+              await host.tell(tx, chat, runtime, "saved", { at });
+              await host.keep?.(tx, chat, {
+                at,
                 paths: [MAIN_NOTE],
                 starts: [MAIN_NOTE],
                 sha: String(got.sha ?? ""),
-                where: String(got.where ?? "github"),
+                // The repository's own path: the owner's Changes screen needs it, and the document is answered to him alone.
                 root: String(got.root ?? ""),
-                summary: "",
               });
               return DONE;
             }, context);

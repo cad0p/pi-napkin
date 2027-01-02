@@ -73,25 +73,36 @@ export const DistillState = distillPlugin.remote("state", {
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),
   methods: {
-    /** Whether a distill runs in this chat now, and when the last one saved or failed. State only. */
+    /**
+     * Whether a distill runs in this chat now, when the last one saved, and whether it failed — STATE ONLY. The failure's
+     * own words are not here: the landing step's sentence carries the vault's folder and the note's path, and the reader of
+     * this answer may be somebody the notes are not.
+     */
     said: method(
       obj({}),
       obj({
         runs: bool(),
         at: opt(int()),
-        failed: opt(str({ max: 400 })),
+        failed: opt(bool()),
       }),
     ),
     /**
-     * The names of the last few saves, newest last, so the owner's own line can say them. Empty for anybody else: the
-     * worker asks the notes whether they come down to this chat, and they don't for a guest.
+     * The names of the last few saves, newest last, and the words of the last failure, so the owner's own line can say
+     * them. Empty for anybody else: the worker asks Pi Roam whether the caller is the owner, and answers nobody but him.
      */
-    saved: method(obj({}), obj({ recent: arr(SavedNote) })),
+    saved: method(
+      obj({}),
+      obj({
+        recent: arr(SavedNote),
+        failure: opt(obj({ at: int(), words: str({ max: 400 }) })),
+      }),
+    ),
   },
-  // Named: a tick without `atLeast` is read as Admin's (a remote tick of a slice's own patch). Whoever may read the chat
-  // may ask; what a stranger is answered is the state, never a name.
+  // A remote tick takes a label and what it gives, and no `atLeast`: WHO may ask is the admission's question, and it is
+  // Pi Roam's own (admitBySessionAccess: the ticks the caller holds on the chat's agent thing, so a Reader from Viewer up).
+  // What a guest is answered is the state, never a name.
   ticks: {
-    read: { gives: ["said", "saved"], atLeast: viewer },
+    read: { gives: ["said", "saved"] },
   },
 });
 

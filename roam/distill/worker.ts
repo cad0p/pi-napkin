@@ -45,8 +45,9 @@ const NOT_BEGUN =
 const DISTILL_TASK = "pc.distill:distill";
 /** The line a run leaves in the chat when it saved, or when it couldn't (durable/distill.ts, `tell`). */
 const DISTILL_SAVED = "pc.distill:saved";
-/** How many entries back the newest state line is looked for: a chat writes many entries between two saves. */
-const LAST_PAGE = 50;
+/** How many entries back the newest state line is looked for: a chat writes many entries between two saves, and a run
+ *  that saves nothing writes a line of its own. */
+const LAST_PAGE = 200;
 /** A task the scheduler has awake: what it can be doing now. One that sleeps waits for the chat to be quiet or for its
  *  next try, which is not a save under way. */
 const AWAKE = new Set(["running", "pending", "waiting", "completing"]);
@@ -161,10 +162,8 @@ export default defineFacet((host, worker) => {
         ) => Promise<boolean>
       >
     | undefined;
-  /** The names of a chat's last saves, asked in a commit of the host's (durable/distill.ts, `recent`). */
-  let byRecent:
-    | ((tx: unknown, chat: unknown) => Promise<unknown[]>)
-    | undefined;
+  /** The names of a chat's last saves and the words of its last failure (durable/distill.ts, `kept`). */
+  let byKept: ((tx: unknown, chat: unknown) => Promise<unknown>) | undefined;
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
     const settings = self.registry(SessionSettings);
@@ -215,7 +214,7 @@ export default defineFacet((host, worker) => {
       log: (message: string) => console.log("pc.distill: " + message),
     });
     byHand = extension.byHand;
-    byRecent = (extension as { recent?: typeof byRecent }).recent;
+    byKept = (extension as { kept?: typeof byKept }).kept;
     // Asked for from outside a run: the store may still be opening then, and the caller comes again.
     const store = () => {
       const open = harness.value?.durable;
@@ -276,7 +275,7 @@ export default defineFacet((host, worker) => {
   // thing: the same question the press asks). The state itself is the page's line under the message box (web.tsx).
   host.serve(
     DistillState,
-    ({ conversation }, _principal, _admitted, self) => {
+    ({ conversation }, principal, _admitted, self) => {
       const harness = self.registry(SessionHarness);
       const worked = self.registry(WorkerRuntime);
       /** The session's own store, asked at the call that needs it: a chat that is still starting has none yet. */
@@ -305,36 +304,64 @@ export default defineFacet((host, worker) => {
               one.record.conversationId === chat.id &&
               AWAKE.has(one.state.kind),
           );
+          // The newest STATE line of a save: one that carries when it was. A run's own sentence ("Distill already
+          // running.") and an approved change of NAPKIN.md say nothing of a save's time and are passed over.
           const last = await durable.commit(async (tx: any) => {
             const page = await tx.scanEntries(
               { conversationId: chat.id, order: "descending" },
               LAST_PAGE,
             );
             return (
-              page.items.find((one: any) => one?.kind === DISTILL_SAVED) ??
-              undefined
+              page.items.find(
+                (one: any) =>
+                  one?.kind === DISTILL_SAVED &&
+                  typeof one?.data?.at === "number",
+              ) ?? undefined
             );
           }, ctx);
           const data = (last?.data ?? {}) as Record<string, unknown>;
           return {
             runs,
             ...(typeof data.at === "number" ? { at: data.at } : {}),
-            ...(typeof data.failed === "string"
-              ? { failed: String(data.failed).slice(0, 400) }
+            ...(data.failed === true || typeof data.failed === "string"
+              ? { failed: true }
               : {}),
           };
         },
         saved: async (_args: unknown, ctx: any) => {
-          // The names are the owner's, and the notes themselves say whether this chat has them (contract.ts).
-          const asking = inPress(worked.value.host, ctx);
-          if (byRecent === undefined || !(await may(asking)))
+          // THE NAMES ARE THE OWNER'S, and the question is about the PERSON who asks, not about the chat: `inPress` asks
+          // as the chat's own worker (whose `mayUse` is always yes), so it would answer a guest who reads the chat as well
+          // as the owner. Asked of the notes thing, Pi Roam's own answer to "is this person the owner of this Pi Roam".
+          const who =
+            principal.kind === "person" ? String(principal.person) : "";
+          if (byKept === undefined || who === "")
             return { recent: [] as never[] };
+          const asking = inPress(worked.value.host, ctx);
+          let theirs = false;
+          try {
+            theirs = (await isOwner(who, asking)) === true;
+          } catch (error) {
+            console.log(
+              "pc.distill: the owner can't be asked for: " + String(error),
+            );
+          }
+          if (!theirs) return { recent: [] as never[] };
           const chat = await chatOf(ctx);
-          const recent: unknown[] = await store().commit(
-            (tx: any) => byRecent?.(tx, chat) ?? [],
+          const kept = await store().commit(
+            (tx: any) =>
+              byKept?.(tx, chat) ?? { recent: [], failure: undefined },
             ctx,
           );
-          return { recent: (recent ?? []) as never[] };
+          const answer = (kept ?? {}) as {
+            recent?: unknown[];
+            failure?: { at: number; words: string };
+          };
+          return {
+            recent: (answer.recent ?? []) as never[],
+            ...(answer.failure === undefined
+              ? {}
+              : { failure: answer.failure }),
+          };
         },
       };
     },

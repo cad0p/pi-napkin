@@ -61,7 +61,8 @@ type Saved = {
   /** The commit's full id, and the full path of its repository on the chat's machine. */
   readonly sha?: string;
   readonly root?: string;
-  readonly failed?: string;
+  /** `true` when it failed (the words are the owner's, in the chat's document); a string in lines written before that. */
+  readonly failed?: string | boolean;
   /** What a person's own command came to, in words. */
   readonly said?: string;
   /** Whether it is tried again by itself. */
@@ -78,11 +79,19 @@ type SavedNote = {
   readonly root?: string | undefined;
 };
 
-/** What the chat's worker says of its notes: whether a save runs now, when the last one saved, or why it couldn't. */
+/** What the chat's worker says of its notes: whether a save runs now, when the last one saved, whether it failed. */
 type Said = {
   readonly runs: boolean;
   readonly at?: number | undefined;
-  readonly failed?: string | undefined;
+  readonly failed?: boolean | undefined;
+};
+
+/** What the worker answers the owner: the names of the last saves, and the words of the last failure. */
+type KeptAnswer = {
+  readonly recent?: readonly SavedNote[] | undefined;
+  readonly failure?:
+    | { readonly at: number; readonly words: string }
+    | undefined;
 };
 
 const FULL_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -147,23 +156,36 @@ function OwnLine({ entry, session, conversation }: OwnProps) {
   const reader: Reader | undefined =
     hold.kind === "ready" ? hold.held.can.read : undefined;
   const { overlap: ask } = useAction(reader);
-  const [recent, setRecent] = useState<readonly SavedNote[]>();
+  const [keptAnswer, setKeptAnswer] = useState<KeptAnswer>();
   const data: Saved = entry.data ?? {};
   const at = data.at;
-  // The names come with the line's own save, once: an entry's data never carries them.
+  const names = namesOf(data, keptAnswer?.recent);
+  // The names come with the line's own save: an entry's data never carries them. A chat whose notes are still starting
+  // answers nothing, and the ask comes again a few times rather than leaving the line without its names for good.
   useEffect(() => {
-    if (reader === undefined || at === undefined || recent !== undefined)
+    if (reader === undefined || at === undefined || keptAnswer !== undefined)
       return;
     let current = true;
-    void ask((ctx) => reader.saved({}, ctx)).then((result) => {
-      if (current && result.kind === "done")
-        setRecent((result.value.recent ?? []) as SavedNote[]);
-    });
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const once = () => {
+      void ask((ctx) => reader.saved({}, ctx)).then((result) => {
+        if (!current) return;
+        if (result.kind === "done") {
+          setKeptAnswer(result.value as KeptAnswer);
+          return;
+        }
+        tries += 1;
+        if (tries < 3) timer = setTimeout(once, 1_500 * tries);
+      });
+    };
+    once();
     return () => {
       current = false;
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [reader, ask, at, recent]);
-  const kept = namesOf(data, recent);
+  }, [reader, ask, at, keptAnswer]);
+  const kept = names;
   const paths = kept?.paths ?? data.paths ?? [];
   const days = kept?.days ?? data.days;
   const starts = kept?.starts ?? data.starts;
@@ -182,13 +204,24 @@ function OwnLine({ entry, session, conversation }: OwnProps) {
             ...(file === undefined ? {} : { file }),
           } as never)
       : undefined;
-  if (typeof data.failed === "string")
+  if (data.failed !== undefined && data.failed !== false) {
+    // The words name the vault's folder and the note, so they are the owner's: the chat's document keeps them, and a line
+    // written before that carried them itself.
+    const words =
+      typeof data.failed === "string"
+        ? data.failed
+        : at !== undefined && keptAnswer?.failure?.at === at
+          ? keptAnswer.failure.words
+          : undefined;
     return (
       <p className={styles.line}>
-        Not saved to your notes: {data.failed}.
+        {words === undefined
+          ? "Not saved to your notes."
+          : `Not saved to your notes: ${words}.`}
         {data.again === true ? " It is tried again by itself." : ""}
       </p>
     );
+  }
   if (typeof data.said === "string")
     return <p className={styles.line}>{data.said}</p>;
   if (paths.length === 0) return null;
@@ -303,7 +336,7 @@ function State({
   const line =
     said.runs === true
       ? t("stateSaving")
-      : typeof said.failed === "string"
+      : said.failed === true
         ? t("stateFailed")
         : typeof said.at === "number"
           ? t("stateSaved", clock(said.at))
@@ -321,10 +354,12 @@ export default defineFacet((_host, self) => {
     { kind: "pc.distill:saved" } as unknown as Entry<Saved>,
     Line,
   );
-  // The line under the message box, beside the timers and the subagents that stand there: this plugin's own (a row in
-  // their list needs an icon they don't have, and the state of a save is not a wait of the chat's).
+  // The line UNDER the message box, in the row of chips the composer's frame carries — where the timers' own line stands
+  // (pi-heartbeat, composer footer's "below"): every such part shows at every width, where a phone keeps only the first
+  // two of the composer's buttons and folds the rest into More. This plugin's own line, not a row in the subagents' list of
+  // waits: that list's rows carry an icon of two, and the state of a save is not a wait of the chat's.
   composerPart(self, {
-    slot: "footer",
+    slot: "below",
     part: distillPlugin.id("state"),
     component: StatePart,
   });
