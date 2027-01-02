@@ -326,10 +326,11 @@ function State({
     hold.kind === "ready" ? hold.held.can.read : undefined;
   const { overlap: ask } = useAction(reader);
   const [said, setSaid] = useState<Said>();
+  const owner = me?.kind === "person" && me.owner === true;
   // A run leaves no entry in the chat while it works, so the line asks: once, then at a distance, for as long as the
-  // chat is on the page.
+  // chat is on the page. The owner's page asks nothing: it has the line under the answer.
   useEffect(() => {
-    if (reader === undefined) return;
+    if (reader === undefined || owner) return;
     let current = true;
     const once = () =>
       void ask((ctx) => reader.said({}, ctx)).then((result) => {
@@ -341,9 +342,9 @@ function State({
       current = false;
       clearInterval(timer);
     };
-  }, [reader, ask, session, conversation]);
+  }, [reader, ask, owner, session, conversation]);
   // The owner has the line under the answer, and with more in it than this one says.
-  if (me?.kind === "person" && me.owner === true) return null;
+  if (owner) return null;
   if (said === undefined) return null;
   const line =
     said.runs === true
