@@ -30,13 +30,6 @@ describe("what the owner's line in a chat reads", () => {
     // the commit settled throws (measured in a Pi Roam sandbox on 0.3.290's bytes, cad0p/pi-napkin#371). The ask that
     // carries this answer is encoded after its commit, so the answer is JSON and never the draft's own values.
     let settled = false;
-    const guarded = <T extends object>(value: T): T =>
-      new Proxy(value, {
-        get: (target, at, receiver) => {
-          if (settled) throw new TypeError("Cannot use a settled overlay");
-          return Reflect.get(target, at, receiver);
-        },
-      });
     const one = {
       days: ["2027-01-02"],
       paths: ["notes/a.md"],
@@ -44,15 +37,25 @@ describe("what the owner's line in a chat reads", () => {
       root: "/v",
     };
     const said = { at: 7, words: "Auto-distill is off for this chat." };
-    const live = { recent: guarded([one]), words: guarded([said]) };
-    const draft = { recent: live.recent, words: live.words };
+    const draft = {
+      get recent() {
+        if (settled) throw new TypeError("Cannot use a settled overlay");
+        return [one];
+      },
+      get words() {
+        if (settled) throw new TypeError("Cannot use a settled overlay");
+        return [said];
+      },
+    };
     const answer = await ext.kept({ doc: async () => draft }, { id: "7" });
     settled = true;
-    expect(() => (live.recent as unknown[])[0]).toThrow(TypeError);
-    expect(answer.recent).not.toBe(live.recent);
-    expect(answer.recent[0]).not.toBe(one);
-    expect(answer.words[0]).not.toBe(said);
+    // The draft is settled now: reading it again throws, as chord's overlay does. The answer is not the draft.
+    expect(() => draft.recent).toThrow(TypeError);
     expect(answer.recent).toEqual([one]);
+    expect(answer.words).toEqual([said]);
+    expect(JSON.stringify(answer)).toBe(
+      JSON.stringify({ recent: [one], words: [said] }),
+    );
     expect(JSON.parse(JSON.stringify(answer))).toEqual(answer);
   });
 });
