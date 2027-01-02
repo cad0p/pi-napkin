@@ -554,6 +554,9 @@ export default function (pi: ExtensionAPI) {
 
       // Bounded tail of the child's stderr, appended to exit-before-result
       // errors (a node that cannot find the entry file reports it there).
+      // A failure to hand the child its input, kept for the exit line instead of
+      // settling on it (see the send below).
+      let sendError: Error | null = null;
       let stderrTail = "";
       child.stderr?.on("data", (chunk) => {
         stderrTail = (stderrTail + String(chunk)).slice(-8192);
@@ -608,19 +611,31 @@ export default function (pi: ExtensionAPI) {
           false,
           new Error(
             `overview child exited (code ${code}, signal ${signal}) before posting a result` +
+              (sendError
+                ? ` — the request could not be sent: ${sendError.message}`
+                : "") +
               (tail ? ` — stderr: ${tail}` : ""),
           ),
         );
       });
 
+      // A failure to hand the child its input is not, by itself, why no
+      // overview came: the child answers and exits on its own schedule, so a
+      // "write EPIPE" off the channel can land before the child's own message
+      // and hide what the child said (#161). Keep it for the exit line instead
+      // of settling on it, and end the child so this still settles at once.
+      const noteSendError = (err: unknown) => {
+        sendError = err instanceof Error ? err : new Error(String(err));
+        killChild();
+      };
       try {
         // The config folder of the vault the session resolved, for the same reason the tools get it: a
         // nested or BOM'd-config vault is not reachable from the session's folder (see getNapkin).
         child.send({ cwd: configDir ?? cwd }, (err) => {
-          if (err) settle(false, err);
+          if (err) noteSendError(err);
         });
       } catch (err) {
-        settle(false, err);
+        noteSendError(err);
       }
     });
   }
