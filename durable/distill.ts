@@ -1713,7 +1713,7 @@ export function distillExtension(app: App) {
             waits === undefined &&
             task.input?.now === true
           )
-            await say(tx, chat, "Distill found nothing to save.");
+            await sayWords(tx, chat, "Distill found nothing to save.");
           const kept = await tx.doc(KeptDoc, id);
           const further = keep && at > kept.through;
           if (keep) {
@@ -1881,6 +1881,28 @@ export function distillExtension(app: App) {
     });
     keepWords(await tx.doc(KeptDoc, chat.id), at, said);
   };
+  /**
+   * A COMMAND'S ANSWER GOES INTO ITS OWN LINE (2027-01-02, cad0p/pc-tenant#11833). A line whose words are only in the
+   * chat's document needs a second read to be said at all, and one chat that asked and never got the answer drew a typed
+   * "/distill-auto-this-session off" as NOTHING: a person believed the switch had not taken, and the notes said it had.
+   * What a command answers names no note, no folder and no path, so it can stand in the chat itself: the words are the
+   * app's own ("Auto-distill is off for this chat."), the same ones the pi CLI notifies. What can name the vault — a
+   * landing step's sentence, a failed run's reason, an approved change of NAPKIN.md — still travels only in the chat's
+   * document (keepWords, and say above).
+   */
+  const sayWords = async (
+    tx: Any,
+    chat: Any,
+    said: string,
+    at = Date.now(),
+  ): Promise<void> => {
+    if (chat === undefined) return;
+    await chat.admit(tx, {
+      type: "write",
+      entry: { kind: app.name + ":saved", data: { at, said: String(said).slice(0, 400) } },
+    });
+    keepWords(await tx.doc(KeptDoc, chat.id), at, said);
+  };
   const start = (tx: Any, id: unknown, input: object) =>
     tx.createTask(
       Distill,
@@ -1896,7 +1918,7 @@ export function distillExtension(app: App) {
     /** /distill: a run now, unless one is under way. `by` is the person who asks, where the app knows. */
     async run(tx: Any, chat: Any, _typed = "", by = ""): Promise<boolean> {
       if (await underWay(tx, chat.id)) {
-        await say(tx, chat, "Distill already running.");
+        await sayWords(tx, chat, "Distill already running.");
         return false;
       }
       await start(tx, chat.id, { now: true, at: Date.now(), by });
@@ -1908,7 +1930,7 @@ export function distillExtension(app: App) {
       const was = kept.off !== true;
       const to = typed.trim().toLowerCase();
       if (!["", "on", "off", "status"].includes(to)) {
-        await say(
+        await sayWords(
           tx,
           chat,
           "Usage: /distill-auto-this-session [on|off|status]",
@@ -1920,10 +1942,18 @@ export function distillExtension(app: App) {
         delete kept.off;
         kept.doneAt = Date.now();
       } else if (!on) kept.off = true;
-      await say(
+      // A run under way is not stopped: the pi CLI's own note says so ("/distill-auto-this-session off does not
+      // interrupt a distillation already in flight. It only suppresses future scheduled runs"), and this app keeps that
+      // rule. The sentence says so, because a person who reads "off" and then sees a save a minute later has been told
+      // something untrue.
+      const running = !on && (await underWay(tx, chat.id));
+      await sayWords(
         tx,
         chat,
-        "Auto-distill is " + (on ? "on" : "off") + " for this chat.",
+        "Auto-distill is " +
+          (on ? "on" : "off") +
+          " for this chat." +
+          (running ? " The run under way still finishes." : ""),
       );
       return on;
     },
