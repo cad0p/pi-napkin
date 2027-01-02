@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- *(roam)* A chat with no notes makes one for the machine, as the pi CLI does (closes #311)
+- *(napkin-context)* The machine's default follows a renamed vault (closes #320)
+
+### 🐛 Bug Fixes
+
+- *(napkin-context)* A chat whose agents run as another user gets the notes of the person's folders (closes #322)
+- *(napkin-context)* A chat without a machine is tried once more, not for 81 minutes (closes #328)
+- *(distill)* Notes keep their dollar signs, napkin 0.14.0-20261231.0 (closes #352)
+
+### 💼 Other
+
+- A page that writes needs a way for an agent to offer the same (closes #345)
+- A notes job ends at its own limit, not when its copy feels like it (closes #358)
+- A notes job a harness ends says its line and ends (closes #360)
+
+### 🧪 Testing
+
+- The trust fixtures commit on a machine that signs, and an overview skip names the child's reason (closes #364)
+
+### ⚙️ Miscellaneous Tasks
+
+- A new build starts pi-config's own-packages run (closes #324)
+
+
 ## [0.8.1] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
