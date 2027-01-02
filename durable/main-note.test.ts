@@ -10,6 +10,8 @@ function app(note: string, waits: Waits = "here") {
     github: undefined as string | undefined,
     asked: [] as { now: string; to: string }[],
     lines: [] as any[],
+    /** The names a save wrote, which the chat's line no longer carries (distill.ts, SavedNote). */
+    kept: [] as any[],
     logs: [] as string[],
     landings: 0,
     offline: false,
@@ -53,6 +55,9 @@ function app(note: string, waits: Waits = "here") {
     },
     tell: async (_tx, _chat, _runtime, about, line) =>
       here.lines.push({ about, ...line }),
+    keep: async (_tx, _chat, names) => {
+      here.kept.push(names);
+    },
     log: (message) => here.logs.push(message),
   });
   const tx = {
@@ -159,8 +164,15 @@ describe("after the owner's yes", () => {
     await it.run();
     expect(await it.yes(LATER)).toBe(false);
     expect(it.here).toMatchObject({ note: LATER, landings: 1 });
+    // The chat's line carries STATE ONLY (an entry reaches every browser that shows the chat); what was written, its
+    // commit and the repository's path are the owner's, in the chat's document.
     expect(it.here.lines).toMatchObject([
-      { about: "saved", starts: ["NAPKIN.md"], sha: "1" },
+      { about: "saved", at: expect.any(Number) },
+    ]);
+    expect(it.here.lines[0].paths).toBeUndefined();
+    expect(it.here.lines[0].root).toBeUndefined();
+    expect(it.here.kept).toMatchObject([
+      { paths: ["NAPKIN.md"], starts: ["NAPKIN.md"], sha: "1" },
     ]);
   });
 
