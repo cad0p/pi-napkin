@@ -9,7 +9,9 @@
 // AND WHO BEGAN THE CHAT: the owner can let a member into a project of theirs, where the thing does come down. A chat
 // a member began there isn't the owner's either (began.ts), and `isOwner` says so without naming anybody.
 import {
+  arr,
   bool,
+  int,
   method,
   obj,
   opt,
@@ -39,6 +41,57 @@ export const NotesKind = distillPlugin.thing("notes", {
     mayUse: method(obj({}), bool()),
     /** Whether this person is the owner; asked about nobody: whether nobody but the owner is let into this Pi Roam. */
     isOwner: method(obj({ person: opt(str({ max: 200 })) }), bool()),
+  },
+});
+
+/** The names one save wrote, and where they landed: paths inside the owner's vault. */
+const SavedNote = obj({
+  /** When it was saved, by the chat's own clock: the same instant the line in the chat carries. */
+  at: int(),
+  paths: arr(str({ max: 400 })),
+  days: opt(arr(str({ max: 400 }))),
+  starts: opt(arr(str({ max: 400 }))),
+  sha: opt(str({ max: 64 })),
+  root: opt(str({ max: 4_000 })),
+});
+
+/**
+ * What a person in a chat may read of its notes, and nothing they may press: whether a distill runs now, when the last one
+ * saved or why it didn't. For ANYBODY who may read the chat (viewer and up, patch 0152's guest list) — a guest of a shared
+ * chat is told that the chat's notes are being kept, and no note's name, path or link, which would say what stands in the
+ * owner's vault.
+ *
+ * WHY A TYPE OF ITS OWN: the press (`control` below) stays the owner's, and a slice lets a guest ask a type by name; this
+ * one asks nothing of theirs, and answers nothing of theirs but the state.
+ *
+ * THE NAMES: `saved` answers the owner alone, gated on the server (worker.ts, through the notes thing), because an entry's
+ * data reaches every browser that shows the chat and a chat can be shared.
+ */
+export const DistillState = distillPlugin.remote("state", {
+  version: 1,
+  params: { session: SessionId, conversation: ConversationKey },
+  hostAddress: ({ session }) => Session({ session }),
+  admission: obj({}),
+  methods: {
+    /** Whether a distill runs in this chat now, and when the last one saved or failed. State only. */
+    said: method(
+      obj({}),
+      obj({
+        runs: bool(),
+        at: opt(int()),
+        failed: opt(str({ max: 400 })),
+      }),
+    ),
+    /**
+     * The names of the last few saves, newest last, so the owner's own line can say them. Empty for anybody else: the
+     * worker asks the notes whether they come down to this chat, and they don't for a guest.
+     */
+    saved: method(obj({}), obj({ recent: arr(SavedNote) })),
+  },
+  // Named: a tick without `atLeast` is read as Admin's (a remote tick of a slice's own patch). Whoever may read the chat
+  // may ask; what a stranger is answered is the state, never a name.
+  ticks: {
+    read: { gives: ["said", "saved"], atLeast: viewer },
   },
 });
 

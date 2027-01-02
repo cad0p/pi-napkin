@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { mainNoteDoor } from "./asks.ts";
 import { beganBy } from "./began.ts";
-import { DistillControl, NotesKind } from "./contract.ts";
+import { DistillControl, DistillState, NotesKind } from "./contract.ts";
 import { distill } from "./distill.js";
 import { distillPlugin, PATCHED } from "./plugin.ts";
 import { typed } from "./typed.ts";
@@ -40,6 +40,16 @@ const NOT_THE_NOTES =
 /** The same in a chat the owner can press it in, because it is in a place of theirs. */
 const NOT_BEGUN =
   "The owner didn't begin this chat, or that can't be read just now, so nothing was saved.";
+
+/** The run's own task (durable/distill.ts: app.name + ":distill"), the one a save is made by. */
+const DISTILL_TASK = "pc.distill:distill";
+/** The line a run leaves in the chat when it saved, or when it couldn't (durable/distill.ts, `tell`). */
+const DISTILL_SAVED = "pc.distill:saved";
+/** How many entries back the newest state line is looked for: a chat writes many entries between two saves. */
+const LAST_PAGE = 50;
+/** A task the scheduler has awake: what it can be doing now. One that sleeps waits for the chat to be quiet or for its
+ *  next try, which is not a save under way. */
+const AWAKE = new Set(["running", "pending", "waiting", "completing"]);
 
 /** The extension's own shape, as much of it as the gate below reads: hooks whose handlers schedule tasks. */
 type Hooked = {
@@ -151,6 +161,8 @@ export default defineFacet((host, worker) => {
         ) => Promise<boolean>
       >
     | undefined;
+  /** The names of a chat's last saves, asked in a commit of the host's (durable/distill.ts, `recent`). */
+  let byRecent: ((tx: unknown, chat: unknown) => Promise<unknown[]>) | undefined;
   contribute(host, distillPlugin.id("task"), (self) => {
     const harness = self.registry(SessionHarness);
     const settings = self.registry(SessionSettings);
@@ -201,6 +213,7 @@ export default defineFacet((host, worker) => {
       log: (message: string) => console.log("pc.distill: " + message),
     });
     byHand = extension.byHand;
+    byRecent = (extension as { recent?: typeof byRecent }).recent;
     // Asked for from outside a run: the store may still be opening then, and the caller comes again.
     const store = () => {
       const open = harness.value?.durable;
@@ -254,5 +267,75 @@ export default defineFacet((host, worker) => {
       };
     },
     { admit: admitBySessionAccess(DistillControl) },
+  );
+  // WHAT ANYBODY WHO MAY READ THE CHAT IS TOLD OF ITS NOTES: that a save runs now, when the last one saved, or that it
+  // couldn't — STATE ONLY. A guest of a shared chat reads the chat, and the notes a save would name stand in the owner's
+  // vault, so no name, path or link is answered to anybody but the owner (`saved`, gated on this side through the notes
+  // thing: the same question the press asks). The state itself is the page's line under the message box (web.tsx).
+  host.serve(
+    DistillState,
+    ({ conversation }, _principal, _admitted, self) => {
+      const harness = self.registry(SessionHarness);
+      const worked = self.registry(WorkerRuntime);
+      /** The session's own store, asked at the call that needs it: a chat that is still starting has none yet. */
+      const store = () => {
+        const open = harness.value;
+        if (open === undefined || open.durable === undefined)
+          throw new Error("The chat is still starting. Try again in a moment.");
+        return open.durable;
+      };
+      const chatOf = async (ctx: any) => {
+        const chat = await store().conversation(
+          conversationId(conversation),
+          ctx,
+        );
+        if (chat === undefined) throw new Error("This chat is gone.");
+        return chat;
+      };
+      return {
+        said: async (_args: unknown, ctx: any) => {
+          const chat = await chatOf(ctx);
+          const durable = store();
+          // A run of its own, awake, in THIS conversation: another chat's save is not this chat's news.
+          const runs = (await durable.inspect(ctx)).tasks.some(
+            (one: any) =>
+              one.record.kind === DISTILL_TASK &&
+              one.record.conversationId === chat.id &&
+              AWAKE.has(one.state.kind),
+          );
+          const last = await durable.commit(async (tx: any) => {
+            const page = await tx.scanEntries(
+              { conversationId: chat.id, order: "descending" },
+              LAST_PAGE,
+            );
+            return (
+              page.items.find((one: any) => one?.kind === DISTILL_SAVED) ??
+              undefined
+            );
+          }, ctx);
+          const data = (last?.data ?? {}) as Record<string, unknown>;
+          return {
+            runs,
+            ...(typeof data.at === "number" ? { at: data.at } : {}),
+            ...(typeof data.failed === "string"
+              ? { failed: String(data.failed).slice(0, 400) }
+              : {}),
+          };
+        },
+        saved: async (_args: unknown, ctx: any) => {
+          // The names are the owner's, and the notes themselves say whether this chat has them (contract.ts).
+          const asking = inPress(worked.value.host, ctx);
+          if (byRecent === undefined || !(await may(asking)))
+            return { recent: [] as never[] };
+          const chat = await chatOf(ctx);
+          const recent: unknown[] = await store().commit(
+            (tx: any) => byRecent?.(tx, chat) ?? [],
+            ctx,
+          );
+          return { recent: (recent ?? []) as never[] };
+        },
+      };
+    },
+    { admit: admitBySessionAccess(DistillState) },
   );
 });
