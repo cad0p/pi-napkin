@@ -3,6 +3,9 @@
   "name": "pc.distill",
   "version": "0.7.3",
   "title": "Distill",
-  "description": "What is worth keeping from a chat of the owner's goes into your notes by itself, as in the pi CLI.",
-  "requires": ["pi.sessions", "pi.harness"]
+  "description": "Saves what is worth keeping from a chat into your notes. It asks before the first time.",
+  "requires": [
+    "pi.sessions",
+    "pi.harness"
+  ]
 }
