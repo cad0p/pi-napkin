@@ -16,6 +16,42 @@ import {
   workingOn,
 } from "./distill";
 
+describe("what the owner's line in a chat reads", () => {
+  it("answers plain copies, not the draft's values that throw once its commit settled", async () => {
+    const ext: any = distillExtension({
+      name: "pc.distill",
+      template: "",
+      allow: [],
+      person: () => true,
+      chat: (id: unknown) => ({ name: "a chat", id: String(id) }),
+      log: () => {},
+    } as never);
+    // A draft as chord hands one out: its array and its entries belong to the commit's overlay, and reading one after
+    // the commit settled throws (measured in a Pi Roam sandbox on 0.3.290's bytes, cad0p/pi-napkin#371). The ask that
+    // carries this answer is encoded after its commit, so the answer is JSON and never the draft's own values.
+    let settled = false;
+    const guarded = <T extends object>(value: T): T =>
+      new Proxy(value, {
+        get: (target, at, receiver) => {
+          if (settled) throw new TypeError("Cannot use a settled overlay");
+          return Reflect.get(target, at, receiver);
+        },
+      });
+    const one = { days: ["2027-01-02"], paths: ["notes/a.md"], starts: [], root: "/v" };
+    const said = { at: 7, words: "Auto-distill is off for this chat." };
+    const live = { recent: guarded([one]), words: guarded([said]) };
+    const draft = { recent: live.recent, words: live.words };
+    const answer = await ext.kept({ doc: async () => draft }, { id: "7" });
+    settled = true;
+    expect(() => (live.recent as unknown[])[0]).toThrow(TypeError);
+    expect(answer.recent).not.toBe(live.recent);
+    expect(answer.recent[0]).not.toBe(one);
+    expect(answer.words[0]).not.toBe(said);
+    expect(answer.recent).toEqual([one]);
+    expect(JSON.parse(JSON.stringify(answer))).toEqual(answer);
+  });
+});
+
 describe("when a chat is distilled", () => {
   const min = 60_000;
   it("counts the quiet time from the start of the last request, where the prompt cache counts from", () => {
