@@ -1899,7 +1899,10 @@ export function distillExtension(app: App) {
     if (chat === undefined) return;
     await chat.admit(tx, {
       type: "write",
-      entry: { kind: app.name + ":saved", data: { at, said: String(said).slice(0, 400) } },
+      entry: {
+        kind: app.name + ":saved",
+        data: { at, said: String(said).slice(0, 400) },
+      },
     });
     keepWords(await tx.doc(KeptDoc, chat.id), at, said);
   };

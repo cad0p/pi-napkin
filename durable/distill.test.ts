@@ -37,7 +37,12 @@ describe("what the owner's line in a chat reads", () => {
           return Reflect.get(target, at, receiver);
         },
       });
-    const one = { days: ["2027-01-02"], paths: ["notes/a.md"], starts: [], root: "/v" };
+    const one = {
+      days: ["2027-01-02"],
+      paths: ["notes/a.md"],
+      starts: [],
+      root: "/v",
+    };
     const said = { at: 7, words: "Auto-distill is off for this chat." };
     const live = { recent: guarded([one]), words: guarded([said]) };
     const draft = { recent: live.recent, words: live.words };
