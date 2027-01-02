@@ -2114,10 +2114,17 @@ export function distillExtension(app: App) {
       words?: { at: number; words: string }[];
     }> => {
       const doc = await tx.doc(KeptDoc, chat.id);
-      return {
-        recent: doc.recent ?? [],
-        ...(doc.words === undefined ? {} : { words: doc.words }),
-      };
+      // PLAIN COPIES, NEVER THE DRAFT'S OWN LIVE VALUES (2027-01-02, cad0p/pi-napkin#371). A draft's array and its
+      // entries belong to the commit's overlay: once the commit settles, reading one throws TypeError "Cannot use a
+      // settled overlay", and the answer is encoded after the commit. The answer travels to a page, so it is JSON
+      // first: a line in a chat that asks for its words (roam/distill/web.tsx) answered nothing at all before this,
+      // for good — a typed command looked like one that did not run.
+      return JSON.parse(
+        JSON.stringify({
+          recent: doc.recent ?? [],
+          ...(doc.words === undefined ? {} : { words: doc.words }),
+        }),
+      ) as { recent: SavedNote[]; words?: { at: number; words: string }[] };
     },
     /** The names a save wrote, into the chat's own document: a line in the chat carries state only (SavedNote). */
     keep: keepNames,
